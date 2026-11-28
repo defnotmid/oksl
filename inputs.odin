@@ -64,7 +64,7 @@ OFFSET_USER :: 192
 ODIN_OFFSET_USER :: 128
 
 @(rodata)
-ODIN_INPUT_OFFSETS := #partial [Input]int {
+ODIN_INPUT_OFFSETS := [Input]int {
 	.Resolution         = 0,
 	.Time               = 12,
 	.Time_Delta         = 16,
@@ -75,6 +75,10 @@ ODIN_INPUT_OFFSETS := #partial [Input]int {
 	.Date               = 48,
 	.Channel_Resolution = 64,
 	.Channel_Time       = 112,
+	.Channel0           = 0,
+	.Channel1           = 1,
+	.Channel2           = 2,
+	.Channel3           = 3,
 }
 
 @(rodata)
@@ -223,7 +227,7 @@ write_values :: proc(block: []u8, offset: int, t: Type, values: []f32) {
 			case .Uint, .Bool:
 				uv := u32(v) if t.base == .Uint else u32(v != 0)
 				copy(block[off:off + 4], ([^]u8)(&uv)[:4])
-			case .Void, .Sampler, .Image, .Struct:
+			case .Void, .Sampler, .Image, .Struct, .Texture, .Sampler_Handle:
 			}
 		}
 	}

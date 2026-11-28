@@ -409,9 +409,19 @@ module_emit :: proc(m: ^Module, u: ^Unit, c: ^Checked, options: Options) {
 		for sid, i in c.push.fields {
 			sym := u.syms[sid]
 			t := ty(u, sym.type)
-			kind := Push_Field_Kind.Pointer if sym.storage == .Push_Ptr else .Value
-			fsize := GPU_PTR_SIZE
-			if kind == .Value {
+			kind := Push_Field_Kind.Value
+			fsize := 0
+			#partial switch sym.storage {
+			case .Push_Ptr:
+				kind = .Pointer
+				fsize = GPU_PTR_SIZE
+			case .Push_Texture:
+				kind = .Texture
+				fsize = HANDLE_SIZE
+			case .Push_Sampler:
+				kind = .Sampler
+				fsize = HANDLE_SIZE
+			case:
 				fsize, _, _ = odin_layout(u, t)
 			}
 			fields[i] = {
@@ -529,7 +539,7 @@ format_odin_asserts :: proc(m: ^Module, allocator := context.allocator) -> strin
 		collect(m, f.type, seen)
 	}
 	for st, idx in m.structs {
-		if !seen[idx] {
+		if !seen[idx] || len(st.fields) == 0 {
 			continue
 		}
 		fmt.sbprintf(&b, "#assert(size_of(%s) == %d)\n", st.name, st.size)

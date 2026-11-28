@@ -75,6 +75,44 @@ Run_Options :: struct {
 	// (Channel_Image); the others, and entries without texels, call
 	// `sampler`.
 	channel_images: []Channel_Image,
+	// Texture and sampler tables under Layout.Oplat (indexed by handle & 0xFFFF).
+	// A texture entry's own filter and wrap are ignored; the sampler entry sets them.
+	textures:       []Channel_Image,
+	samplers:       []Gpu_Sampler,
+}
+
+// Sampler state entry in Run_Options.samplers under Layout.Oplat.
+Gpu_Sampler :: struct {
+	filter: Channel_Filter,
+	wrap:   [2]Channel_Wrap,
+}
+
+// Fixed 8-entry sampler table matching oplat's gpu/ encoding:
+// index = filter | (address_u << 1) | (address_v << 2),
+// where filter is Linear=0 / Nearest=1 and address is Clamp=0 / Repeat=1.
+@(rodata)
+OPLAT_SAMPLERS := [8]Gpu_Sampler {
+	0 = {filter = .Linear,  wrap = {.Clamp,  .Clamp}},
+	1 = {filter = .Nearest, wrap = {.Clamp,  .Clamp}},
+	2 = {filter = .Linear,  wrap = {.Repeat, .Clamp}},
+	3 = {filter = .Nearest, wrap = {.Repeat, .Clamp}},
+	4 = {filter = .Linear,  wrap = {.Clamp,  .Repeat}},
+	5 = {filter = .Nearest, wrap = {.Clamp,  .Repeat}},
+	6 = {filter = .Linear,  wrap = {.Repeat, .Repeat}},
+	7 = {filter = .Nearest, wrap = {.Repeat, .Repeat}},
+}
+
+@(private, rodata)
+oplat_zero_texel := [4]u8{0, 0, 0, 0}
+
+@(private)
+oplat_empty_channel :: proc "contextless" () -> Channel_Image {
+	return Channel_Image{
+		format = .Rgba8,
+		pixels = oplat_zero_texel[:],
+		width  = 1,
+		height = 1,
+	}
 }
 
 // A CPU-visible byte slice mapped at GPU base address `base`, used by the VM to
@@ -726,11 +764,12 @@ Reg :: [LANES]u32
 // own Scratch; it grows to the largest program it has run and is reused,
 // so runs allocate nothing once it has.
 Scratch :: struct {
-	regs:          [dynamic]Reg,
-	masks:         [dynamic]Lane_Mask,
-	shared:        [dynamic]u32,
-	chans:         [dynamic]Chan_Img,
-	resolved_bufs: [dynamic][]u32,
+	regs:           [dynamic]Reg,
+	masks:          [dynamic]Lane_Mask,
+	shared:         [dynamic]u32,
+	chans:          [dynamic]Chan_Img,
+	resolved_bufs:  [dynamic][]u32,
+	resolved_chans: [dynamic]Channel_Image,
 }
 
 scratch_destroy :: proc(s: ^Scratch) {
@@ -739,51 +778,87 @@ scratch_destroy :: proc(s: ^Scratch) {
 	delete(s.shared)
 	delete(s.chans)
 	delete(s.resolved_bufs)
+	delete(s.resolved_chans)
 }
 
-// Resolves 64-bit push-block pointer fields from `opts.spans` into
-// `scratch.resolved_bufs` once per run and publishes them as `opts.buffers`.
+// Resolves 64-bit push-block pointer fields from `opts.spans` and texture/sampler
+// handle pairs from `opts.textures`/`opts.samplers` into `scratch` once per run.
 @(private)
 resolve_run_buffers :: proc(p: ^Program, uniforms: []u8, scratch: ^Scratch, opts: ^Run_Options) {
 	if p.layout != .Oplat {
 		return
 	}
 	ensure(len(opts.buffers) == 0, "oksl: do not pass Run_Options.buffers under Layout.Oplat; use Run_Options.spans")
-	if len(p.ptr_offsets) == 0 {
-		return
-	}
-	if len(scratch.resolved_bufs) < len(p.ptr_offsets) {
-		resize(&scratch.resolved_bufs, len(p.ptr_offsets))
-	}
-	for sp in opts.spans {
-		if len(sp.bytes) > 0 {
-			ensure(uintptr(raw_data(sp.bytes)) & 3 == 0, "oksl: Gpu_Span.bytes must be 4-byte aligned")
-		}
-	}
-	for off, i in p.ptr_offsets {
-		scratch.resolved_bufs[i] = nil
-		if off + 8 > len(uniforms) {
-			continue
-		}
-		ptr := intrinsics.unaligned_load((^u64)(&uniforms[off]))
-		if ptr == 0 || (ptr & 3) != 0 {
-			continue
+	ensure(len(opts.channel_images) == 0, "oksl: do not pass Run_Options.channel_images under Layout.Oplat; use Run_Options.textures and Run_Options.samplers")
+	ensure(opts.sampler == nil, "oksl: do not pass Run_Options.sampler under Layout.Oplat; use Run_Options.textures and Run_Options.samplers")
+	if len(p.ptr_offsets) > 0 {
+		if len(scratch.resolved_bufs) < len(p.ptr_offsets) {
+			resize(&scratch.resolved_bufs, len(p.ptr_offsets))
 		}
 		for sp in opts.spans {
-			if len(sp.bytes) == 0 || ptr < sp.base {
-				continue
-			}
-			rel := ptr - sp.base
-			if rel < u64(len(sp.bytes)) {
-				nwords := int((u64(len(sp.bytes)) - rel) / 4)
-				if nwords > 0 {
-					scratch.resolved_bufs[i] = ([^]u32)(uintptr(raw_data(sp.bytes)) + uintptr(rel))[:nwords]
-				}
-				break
+			if len(sp.bytes) > 0 {
+				ensure(uintptr(raw_data(sp.bytes)) & 3 == 0, "oksl: Gpu_Span.bytes must be 4-byte aligned")
 			}
 		}
+		for off, i in p.ptr_offsets {
+			scratch.resolved_bufs[i] = nil
+			if off + 8 > len(uniforms) {
+				continue
+			}
+			ptr := intrinsics.unaligned_load((^u64)(&uniforms[off]))
+			if ptr == 0 || (ptr & 3) != 0 {
+				continue
+			}
+			for sp in opts.spans {
+				if len(sp.bytes) == 0 || ptr < sp.base {
+					continue
+				}
+				rel := ptr - sp.base
+				if rel < u64(len(sp.bytes)) {
+					nwords := int((u64(len(sp.bytes)) - rel) / 4)
+					if nwords > 0 {
+						scratch.resolved_bufs[i] = ([^]u32)(uintptr(raw_data(sp.bytes)) + uintptr(rel))[:nwords]
+					}
+					break
+				}
+			}
+		}
+		opts.buffers = scratch.resolved_bufs[:len(p.ptr_offsets)]
 	}
-	opts.buffers = scratch.resolved_bufs[:len(p.ptr_offsets)]
+	if len(p.oplat_channels) > 0 {
+		if len(scratch.resolved_chans) < len(p.oplat_channels) {
+			resize(&scratch.resolved_chans, len(p.oplat_channels))
+		}
+		for ch, i in p.oplat_channels {
+			scratch.resolved_chans[i] = oplat_empty_channel()
+			if ch.tex_offset < 0 || int(ch.tex_offset) + 4 > len(uniforms) {
+				continue
+			}
+			tex_h := intrinsics.unaligned_load((^u32)(&uniforms[ch.tex_offset]))
+			tex_idx := int(tex_h & 0xFFFF)
+			if tex_idx >= len(opts.textures) || !channel_bound(opts.textures[tex_idx]) {
+				continue
+			}
+			im := opts.textures[tex_idx]
+			im.filter = .Nearest
+			im.wrap = {.Clamp, .Clamp}
+			if ch.smp_offset >= 0 {
+				if int(ch.smp_offset) + 4 > len(uniforms) {
+					continue
+				}
+				smp_h := intrinsics.unaligned_load((^u32)(&uniforms[ch.smp_offset]))
+				smp_idx := int(smp_h & 0xFFFF)
+				if smp_idx >= len(opts.samplers) {
+					continue
+				}
+				sp := opts.samplers[smp_idx]
+				im.filter = sp.filter
+				im.wrap = sp.wrap
+			}
+			scratch.resolved_chans[i] = im
+		}
+		opts.channel_images = scratch.resolved_chans[:len(p.oplat_channels)]
+	}
 }
 
 @(private)

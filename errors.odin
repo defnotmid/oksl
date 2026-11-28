@@ -252,6 +252,11 @@ Error_Code :: enum u8 {
 	Push_Pointer_Element,
 	Oplat_Record_Type,
 	Oplat_Num_Work_Groups,
+	Handle_Not_Push,
+	Handle_Out_Param,
+	Texture_Handle,
+	Sampler_Handle,
+	Unsupported_Texture_Call,
 }
 
 // A diagnostic at `pos` (the user's line and column: macro expansions keep
@@ -491,6 +496,11 @@ ERROR_TEXT := [Error_Code]string {
 	.Push_Pointer_Element       = "push block pointer field {name} can not point to {a}",
 	.Oplat_Record_Type          = "uniform {name} of type {a} is not yet supported under the oplat layout",
 	.Oplat_Num_Work_Groups      = "num_work_groups_uniform is not supported under the oplat layout; gl_NumWorkGroups is built in",
+	.Handle_Not_Push            = "{a} can only be declared in a push block or as a function parameter",
+	.Handle_Out_Param           = "handle parameter {name} can not be {a}",
+	.Texture_Handle             = "{name} needs a texture2D or texture2DArray, not {a}",
+	.Sampler_Handle             = "{name} needs a sampler, not {a}",
+	.Unsupported_Texture_Call   = "{name}() is not supported under the oplat layout",
 }
 
 // The text of a diagnostic (without its position).

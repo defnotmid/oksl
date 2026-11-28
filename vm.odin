@@ -200,6 +200,11 @@ Uniform_Fill :: struct {
 	base:   Base,
 }
 
+Oplat_Channel_Bind :: struct {
+	tex_offset: i32,
+	smp_offset: i32,
+}
+
 Program :: struct {
 	code:       []Instr,
 	// code[:init_len] computes what is the same in every lane and batch
@@ -219,6 +224,7 @@ Program :: struct {
 	stage:          Stage,
 	layout:         Layout,
 	channel_arrays: bit_set[0 ..< SAMPLER_COUNT],
+	oplat_channels: []Oplat_Channel_Bind,
 	local_size:     [3]u32,
 	num_buffers:    int,
 	ptr_offsets:    []int,
@@ -274,9 +280,10 @@ Lower :: struct {
 	sym_slot:   []i32,
 	sym_shared: []i32,
 	has_barrier: bool,
-	// Channel / image index each sampler / image symbol refers to.
-	sym_chan:  []i32,
-	sym_img:   []i32,
+	// Channel / image index each sampler / image symbol refers to; push handle symbol for handles/params.
+	sym_chan:   []i32,
+	sym_img:    []i32,
+	sym_handle: []Sym_Id,
 	consts:    map[u32]i32,
 	const_list: [dynamic][2]u32,
 	fills:     [dynamic]Uniform_Fill,
@@ -321,9 +328,10 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 		code       = make([dynamic]Instr),
 		blocks     = make([dynamic]Slots, 0, len(u.exprs) + 32, heap),
 		next_mask  = 2,
-		sym_slot  = make([]i32, len(u.syms)),
-		sym_chan  = make([]i32, len(u.syms)),
-		sym_img   = make([]i32, len(u.syms)),
+		sym_slot    = make([]i32, len(u.syms)),
+		sym_chan    = make([]i32, len(u.syms)),
+		sym_img     = make([]i32, len(u.syms)),
+		sym_handle  = make([]Sym_Id, len(u.syms)),
 		switch_decl = make([]bool, len(u.syms)),
 		consts    = make(map[u32]i32),
 		const_list = make([dynamic][2]u32),
@@ -349,14 +357,27 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 	if u.layout == .Oplat && c.push.present {
 		offs := make([dynamic]int)
 		for sid in c.push.fields {
-			if u.syms[sid].storage == .Push_Ptr {
+			st := u.syms[sid].storage
+			if st == .Push_Ptr {
 				append(&offs, u.syms[sid].index)
+			} else if st == .Push_Texture || st == .Push_Sampler {
+				l.sym_handle[sid] = sid
 			}
 		}
 		p.ptr_offsets = offs[:]
 		p.num_buffers = len(p.ptr_offsets)
 	} else {
 		p.num_buffers = len(c.buffers)
+	}
+	if u.layout == .Oplat && len(c.oplat_channels) > 0 {
+		chans := make([]Oplat_Channel_Bind, len(c.oplat_channels))
+		for ch, i in c.oplat_channels {
+			chans[i] = {tex_offset = ch.tex_offset, smp_offset = ch.smp_offset}
+			if ch.arrayed {
+				p.channel_arrays += {i}
+			}
+		}
+		p.oplat_channels = chans
 	}
 	if len(c.shared_vars) > 0 {
 		l.sym_shared = make([]i32, len(u.syms))
@@ -392,6 +413,13 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 		case .Stage_In, .Frag_Coord, .Front_Facing, .Vertex_ID, .Instance_ID,
 		     .Global_Invocation_ID, .Local_Invocation_ID, .Work_Group_ID, .Num_Work_Groups, .Local_Invocation_Index:
 			append(&inputs, stage_var(&l, row))
+		}
+	}
+	if u.layout == .Oplat && c.push.fixed_rule {
+		for ch, i in c.channels {
+			if ch != 0 {
+				l.sym_chan[ch] = i32(i)
+			}
 		}
 	}
 	// Options.num_work_groups_uniform: the CPU knows the group count, and
@@ -662,7 +690,7 @@ const_val :: proc(l: ^Lower, base: Base, v: f64) -> Val {
 		bits = u32(i32(v))
 	case .Uint, .Bool:
 		bits = u32(v)
-	case .Void, .Sampler, .Image, .Struct:
+	case .Void, .Sampler, .Image, .Struct, .Texture, .Sampler_Handle:
 	}
 	return {const_slot(l, bits), {base = base, rows = 1}}
 }
@@ -1047,7 +1075,7 @@ addressable_vm :: proc(l: ^Lower, id: Expr_Id) -> bool {
 	#partial switch e.kind {
 	case .Ident:
 		st := l.u.syms[e.sym].storage
-		return st != .Channel && st != .Storage_Image
+		return st != .Channel && st != .Storage_Image && st != .Push_Texture && st != .Push_Sampler
 	case .Index:
 		return addressable_vm(l, e.a)
 	case .Field:
@@ -1403,6 +1431,10 @@ inline_call :: proc(l: ^Lower, f: Func_Id, vals: []Val, lvs: []LV, res_args: []i
 		}
 		if t.base == .Image {
 			l.sym_img[p.sym] = res_args[i] if res_args != nil else -1
+			continue
+		}
+		if is_handle(t) {
+			l.sym_handle[p.sym] = Sym_Id(res_args[i]) if res_args != nil else 0
 			continue
 		}
 		n := cc(l, t)
@@ -1916,6 +1948,8 @@ lower_user_call :: proc(l: ^Lower, id: Expr_Id) -> Val {
 			res_args[i] = l.sym_chan[u.exprs[args[i]].sym]
 		case t.base == .Image:
 			res_args[i] = l.sym_img[u.exprs[args[i]].sym]
+		case is_handle(t):
+			res_args[i] = i32(l.sym_handle[u.exprs[args[i]].sym])
 		case p.qual == .In:
 			mark := l.next_slot
 			v := lower_expr(l, args[i])
@@ -2755,6 +2789,17 @@ pack_slots :: proc(p: ^Program, blocks: []Slots) {
 }
 
 @(private)
+find_oplat_channel :: proc(c: ^Checked, tex_sym, smp_sym: Sym_Id) -> int {
+	for ch, i in c.oplat_channels {
+		if ch.tex_sym == tex_sym && ch.smp_sym == smp_sym {
+			return i
+		}
+	}
+	assert(false, "oksl: oplat texture/sampler pair missing from Checked.oplat_channels")
+	return 0
+}
+
+@(private)
 lower_builtin :: proc(l: ^Lower, id: Expr_Id) -> Val {
 	u := l.u
 	e := u.exprs[id]
@@ -2780,6 +2825,8 @@ lower_builtin :: proc(l: ^Lower, id: Expr_Id) -> Val {
 			vals[i] = {ch, T_SAMPLER}
 		} else if at.base == .Image {
 			vals[i] = {l.sym_img[u.exprs[a].sym], at}
+		} else if is_handle(at) {
+			vals[i] = {i32(l.sym_handle[u.exprs[a].sym]), at}
 		} else {
 			mark := l.next_slot
 			v := lower_expr(l, a)
@@ -2835,17 +2882,29 @@ lower_builtin :: proc(l: ^Lower, id: Expr_Id) -> Val {
 	case .Int_Bits_To_Float, .Uint_Bits_To_Float:
 		return {vals[0].slot, t}
 	case .Texture_Lod:
-		emit(l, .Texture, n = cc(l, vals[1].t), k = int(vals[0].slot), dst = s, a = vals[1].slot, b = vals[2].slot)
+		if at.base == .Texture {
+			ch := find_oplat_channel(l.checked, Sym_Id(vals[0].slot), Sym_Id(vals[1].slot))
+			emit(l, .Texture, n = cc(l, vals[2].t), k = ch, dst = s, a = vals[2].slot, b = vals[3].slot)
+		} else {
+			emit(l, .Texture, n = cc(l, vals[1].t), k = int(vals[0].slot), dst = s, a = vals[1].slot, b = vals[2].slot)
+		}
 	case .Texel_Fetch:
 		// n: 3 for a sampler2DArray's, its layer at a + 2. An int lod and
 		// a uint one are the same bits: a negative int is out of range as
 		// a huge uint.
-		emit(l, .Texel_Fetch, n = cc(l, vals[1].t), k = int(vals[0].slot), d = i32(PROFILE_RULES[u.profile].flip_y), dst = s, a = vals[1].slot, b = vals[2].slot)
+		ch := find_oplat_channel(l.checked, Sym_Id(vals[0].slot), 0) if at.base == .Texture else int(vals[0].slot)
+		emit(l, .Texel_Fetch, n = cc(l, vals[1].t), k = ch, d = i32(PROFILE_RULES[u.profile].flip_y), dst = s, a = vals[1].slot, b = vals[2].slot)
 	case .Texture:
-		emit(l, .Texture_Bias, n = cc(l, vals[1].t), k = int(vals[0].slot), dst = s, a = vals[1].slot, b = vals[2].slot)
+		if at.base == .Texture {
+			ch := find_oplat_channel(l.checked, Sym_Id(vals[0].slot), Sym_Id(vals[1].slot))
+			emit(l, .Texture_Bias, n = cc(l, vals[2].t), k = ch, dst = s, a = vals[2].slot, b = vals[3].slot)
+		} else {
+			emit(l, .Texture_Bias, n = cc(l, vals[1].t), k = int(vals[0].slot), dst = s, a = vals[1].slot, b = vals[2].slot)
+		}
 	case .Texture_Size:
 		// d: the lod is a uint (a bound channel clamps it unsigned).
-		emit(l, .Texture_Size, n = n, k = int(vals[0].slot), d = i32(vals[1].t.base == .Uint), dst = s, a = vals[1].slot)
+		ch := find_oplat_channel(l.checked, Sym_Id(vals[0].slot), 0) if at.base == .Texture else int(vals[0].slot)
+		emit(l, .Texture_Size, n = n, k = ch, d = i32(vals[1].t.base == .Uint), dst = s, a = vals[1].slot)
 	case .Image_Load:
 		emit(l, .Image_Load, n = 4, k = int(vals[0].slot), dst = s, a = vals[1].slot)
 	case .Image_Size:
@@ -2855,20 +2914,23 @@ lower_builtin :: proc(l: ^Lower, id: Expr_Id) -> Val {
 		// picks it from the quad's: half the log2 of the longer one's
 		// squared length.
 		// Each step its own temporary, as everywhere: one writer each.
-		ch := int(vals[0].slot)
+		ch := find_oplat_channel(l.checked, Sym_Id(vals[0].slot), Sym_Id(vals[1].slot)) if at.base == .Texture else int(vals[0].slot)
+		uv_v := vals[2] if at.base == .Texture else vals[1]
+		dx_v := vals[3] if at.base == .Texture else vals[2]
+		dy_v := vals[4] if at.base == .Texture else vals[3]
 		isize, size := alloc_slots(l, 2), alloc_slots(l, 2)
 		emit(l, .Texture_Size, n = 2, k = ch, dst = isize, a = const_val(l, .Int, 0).slot)
 		emit(l, .I_To_F, n = 2, dst = size, a = isize)
 		dx, dy := alloc_slots(l, 2), alloc_slots(l, 2)
-		emit(l, .F_Mul, n = 2, dst = dx, a = vals[2].slot, b = size)
-		emit(l, .F_Mul, n = 2, dst = dy, a = vals[3].slot, b = size)
+		emit(l, .F_Mul, n = 2, dst = dx, a = dx_v.slot, b = size)
+		emit(l, .F_Mul, n = 2, dst = dy, a = dy_v.slot, b = size)
 		lx, ly, longer, lg, lod := alloc_slots(l, 1), alloc_slots(l, 1), alloc_slots(l, 1), alloc_slots(l, 1), alloc_slots(l, 1)
 		emit(l, .Dot, n = 2, dst = lx, a = dx, b = dx)
 		emit(l, .Dot, n = 2, dst = ly, a = dy, b = dy)
 		emit(l, .F_Fn2, k = int(Builtin.Max), dst = longer, a = lx, b = ly)
 		emit(l, .F_Fn1, k = int(Builtin.Log2), dst = lg, a = longer)
 		emit(l, .F_Mul, dst = lod, a = lg, b = const_val(l, .Float, 0.5).slot)
-		emit(l, .Texture, n = cc(l, vals[1].t), k = ch, dst = s, a = vals[1].slot, b = lod)
+		emit(l, .Texture, n = cc(l, uv_v.t), k = ch, dst = s, a = uv_v.slot, b = lod)
 	}
 	return {s, t}
 }

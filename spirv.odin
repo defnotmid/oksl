@@ -25,6 +25,7 @@ Op :: enum u32 {
 	Type_Vector              = 23,
 	Type_Matrix              = 24,
 	Type_Image               = 25,
+	Type_Sampler             = 26,
 	Type_Sampled_Image       = 27,
 	Type_Array               = 28,
 	Type_Runtime_Array       = 29,
@@ -52,6 +53,7 @@ Op :: enum u32 {
 	Composite_Extract        = 81,
 	Composite_Insert         = 82,
 	Transpose                = 84,
+	Sampled_Image            = 86,
 	Image_Sample_Implicit_Lod = 87,
 	Image_Sample_Explicit_Lod = 88,
 	Image_Fetch              = 95,
@@ -226,6 +228,8 @@ SC_PUSH_CONSTANT :: 9
 SC_PHYSICAL_STORAGE_BUFFER :: 5349
 
 @(private)
+CAP_RUNTIME_DESCRIPTOR_ARRAY :: 5302
+@(private)
 CAP_PSB_ADDR :: 5347
 @(private)
 ADDR_MODEL_PSB64 :: 5348
@@ -320,10 +324,15 @@ Spv :: struct {
 	consts:      map[[3]u32]u32,
 	nulls:       map[u32]u32,
 	glsl:        u32,
-	// The 2D and 2D array (1) image and sampled image types.
+	// The 2D and 2D array (1) image, sampler and sampled image types.
 	t_image:     [2]u32,
 	t_sampled:   [2]u32,
+	t_sampler:   u32,
 	t_storage_image: [Image_Format]u32,
+	// Layout.Oplat descriptor table variables (set 0 bindings 0 and 2).
+	oplat_tex_var:      [2]u32,
+	oplat_smp_var:      u32,
+	runtime_desc_array: bool,
 	// The ImageQuery capability is declared (textureSize / imageSize).
 	image_query: bool,
 	// The DerivativeControl capability is declared (fine derivatives).
@@ -525,6 +534,9 @@ type_id :: proc(s: ^Spv, t: Type) -> u32 {
 		case .Image:
 			s.next_id -= 1
 			return storage_image_type(s, t)
+		case .Texture, .Sampler_Handle:
+			s.next_id -= 1
+			return type_id(s, T_UINT)
 		case .Struct:
 		}
 	}
@@ -557,17 +569,82 @@ storage_image_type :: proc(s: ^Spv, t: Type) -> u32 {
 }
 
 @(private)
+image_type :: proc(s: ^Spv, arrayed: bool) -> u32 {
+	a := int(arrayed)
+	if s.t_image[a] == 0 {
+		f := type_id(s, T_FLOAT)
+		s.t_image[a] = new_id(s)
+		inst(&s.globals, .Type_Image, s.t_image[a], f, 1, 0, u32(a), 0, 1, 0) // 2D, (arrayed,) sampled, unknown format
+	}
+	return s.t_image[a]
+}
+
+@(private)
 sampled_image_type :: proc(s: ^Spv, arrayed: bool) -> u32 {
 	a := int(arrayed)
 	if s.t_sampled[a] != 0 {
 		return s.t_sampled[a]
 	}
-	f := type_id(s, T_FLOAT)
-	s.t_image[a] = new_id(s)
-	inst(&s.globals, .Type_Image, s.t_image[a], f, 1, 0, u32(a), 0, 1, 0) // 2D, (arrayed,) sampled, unknown format
+	img := image_type(s, arrayed)
 	s.t_sampled[a] = new_id(s)
-	inst(&s.globals, .Type_Sampled_Image, s.t_sampled[a], s.t_image[a])
+	inst(&s.globals, .Type_Sampled_Image, s.t_sampled[a], img)
 	return s.t_sampled[a]
+}
+
+@(private)
+sampler_type :: proc(s: ^Spv) -> u32 {
+	if s.t_sampler == 0 {
+		s.t_sampler = new_id(s)
+		inst(&s.globals, .Type_Sampler, s.t_sampler)
+	}
+	return s.t_sampler
+}
+
+@(private)
+ensure_runtime_desc_cap :: proc(s: ^Spv) {
+	if !s.runtime_desc_array {
+		s.runtime_desc_array = true
+		inst(&s.caps, .Capability, CAP_RUNTIME_DESCRIPTOR_ARRAY)
+	}
+}
+
+@(private)
+oplat_tex_table :: proc(s: ^Spv, arrayed: bool) -> u32 {
+	a := int(arrayed)
+	if s.oplat_tex_var[a] != 0 {
+		return s.oplat_tex_var[a]
+	}
+	ensure_runtime_desc_cap(s)
+	img_t := image_type(s, arrayed)
+	arr_t := new_id(s)
+	inst(&s.globals, .Type_Runtime_Array, arr_t, img_t)
+	v := new_id(s)
+	inst(&s.globals, .Variable, ptr_type(s, SC_UNIFORM_CONSTANT, arr_t), v, SC_UNIFORM_CONSTANT)
+	inst(&s.annotations, .Decorate, v, DEC_DESCRIPTOR_SET, 0)
+	inst(&s.annotations, .Decorate, v, DEC_BINDING, 0)
+	name(s, v, "oksl_tex2d_array" if arrayed else "oksl_tex2d")
+	append(&s.header, v)
+	s.oplat_tex_var[a] = v
+	return v
+}
+
+@(private)
+oplat_smp_table :: proc(s: ^Spv) -> u32 {
+	if s.oplat_smp_var != 0 {
+		return s.oplat_smp_var
+	}
+	ensure_runtime_desc_cap(s)
+	smp_t := sampler_type(s)
+	arr_t := new_id(s)
+	inst(&s.globals, .Type_Runtime_Array, arr_t, smp_t)
+	v := new_id(s)
+	inst(&s.globals, .Variable, ptr_type(s, SC_UNIFORM_CONSTANT, arr_t), v, SC_UNIFORM_CONSTANT)
+	inst(&s.annotations, .Decorate, v, DEC_DESCRIPTOR_SET, 0)
+	inst(&s.annotations, .Decorate, v, DEC_BINDING, 2)
+	name(s, v, "oksl_samplers")
+	append(&s.header, v)
+	s.oplat_smp_var = v
+	return v
 }
 
 @(private)
@@ -609,7 +686,7 @@ const_bits :: proc(s: ^Spv, base: Base, bits: u32) -> u32 {
 		inst(&s.globals, .Constant_True if bits != 0 else .Constant_False, type_id(s, T_BOOL), id)
 	case .Int, .Uint, .Float:
 		inst(&s.globals, .Constant, type_id(s, Type{base = base, rows = 1}), id, bits)
-	case .Void, .Sampler, .Image, .Struct:
+	case .Void, .Sampler, .Image, .Struct, .Texture, .Sampler_Handle:
 	}
 	s.consts[key] = id
 	return id
@@ -653,7 +730,7 @@ const_of :: proc(s: ^Spv, base: Base, v: f64) -> u32 {
 		return const_u32(s, u32(v))
 	case .Bool:
 		return const_bits(s, .Bool, u32(v != 0))
-	case .Void, .Sampler, .Image, .Struct:
+	case .Void, .Sampler, .Image, .Struct, .Texture, .Sampler_Handle:
 	}
 	return 0
 }
@@ -1074,6 +1151,8 @@ declare_push_block :: proc(s: ^Spv) {
 		sym := s.u.syms[id]
 		if sym.storage == .Push_Ptr {
 			append(&member_types, ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, psb_buffer_type(s)))
+		} else if sym.storage == .Push_Texture || sym.storage == .Push_Sampler {
+			append(&member_types, type_id(s, T_UINT))
 		} else {
 			append(&member_types, push_type_id(s, ty(s.u, sym.type)))
 		}
@@ -1159,6 +1238,10 @@ emit_function :: proc(s: ^Spv, fid: Func_Id) {
 	for p in ps {
 		pt := ty(u, p.type)
 		switch {
+		case is_handle(pt):
+			append(&param_types, type_id(s, T_UINT))
+		case pt.base == .Sampler && u.layout == .Oplat:
+			append(&param_types, type_id(s, vec_type(.Uint, 2)))
 		case pt.base == .Sampler || pt.base == .Image:
 			append(&param_types, ptr_type(s, SC_UNIFORM_CONSTANT, type_id(s, pt)))
 		case p.qual != .In:
@@ -1191,7 +1274,7 @@ emit_function :: proc(s: ^Spv, fid: Func_Id) {
 			continue
 		}
 		pt := ty(u, p.type)
-		if pt.base == .Sampler || pt.base == .Image || p.qual != .In {
+		if pt.base == .Sampler || pt.base == .Image || is_handle(pt) || p.qual != .In {
 			s.sym_ids[p.sym] = param_ids[i]
 			continue
 		}

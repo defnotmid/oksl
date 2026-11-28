@@ -282,7 +282,7 @@ emit_lvalue :: proc(s: ^Spv, id: Expr_Id) -> LValue {
 			return {ptr = s.sym_ids[e.sym], type = t, storage = SC_OUTPUT}
 		case .Local, .Param:
 			return {ptr = local_sym(s, e.sym), type = t, storage = SC_FUNCTION}
-		case .Channel, .Buffer, .Storage_Image, .Work_Group_Size, .Push_Block, .Push_Ptr:
+		case .Channel, .Buffer, .Storage_Image, .Work_Group_Size, .Push_Block, .Push_Ptr, .Push_Texture, .Push_Sampler:
 		}
 	case .Index:
 		base := emit_lvalue(s, e.a)
@@ -729,6 +729,88 @@ emit_short_circuit :: proc(s: ^Spv, e: Expr) -> u32 {
 // ---- calls -----------------------------------------------------------------------------
 
 @(private)
+emit_oplat_push_u32 :: proc(s: ^Spv, sym: Sym_Id) -> u32 {
+	t_uint := type_id(s, T_UINT)
+	idx := s.members[sym]
+	ptr := new_id(s)
+	inst(&s.body, .Access_Chain, ptr_type(s, SC_PUSH_CONSTANT, t_uint), ptr, s.block_var, const_u32(s, idx))
+	val := new_id(s)
+	inst(&s.body, .Load, t_uint, val, ptr)
+	return val
+}
+
+@(private)
+emit_oplat_handle_u32 :: proc(s: ^Spv, sym: Sym_Id) -> u32 {
+	if s.u.syms[sym].storage == .Param {
+		return s.sym_ids[sym]
+	}
+	return emit_oplat_push_u32(s, sym)
+}
+
+@(private)
+emit_oplat_channel_handles :: proc(s: ^Spv, sym: Sym_Id) -> (tex_u32, smp_u32: u32) {
+	u := s.u
+	if u.syms[sym].storage == .Param {
+		v := s.sym_ids[sym]
+		t_uint := type_id(s, T_UINT)
+		return extract(s, t_uint, v, 0), extract(s, t_uint, v, 1)
+	}
+	ch := u.syms[sym].index
+	return emit_oplat_push_u32(s, s.checked.push.channel_tex[ch]), emit_oplat_push_u32(s, s.checked.push.channel_smp[ch])
+}
+
+@(private)
+emit_oplat_image :: proc(s: ^Spv, tex_u32: u32, arrayed: bool) -> u32 {
+	t_uint := type_id(s, T_UINT)
+	idx := binop_raw(s, .Bitwise_And, t_uint, tex_u32, const_u32(s, 0xFFFF))
+	tbl := oplat_tex_table(s, arrayed)
+	img_t := image_type(s, arrayed)
+	ptr := new_id(s)
+	inst(&s.body, .Access_Chain, ptr_type(s, SC_UNIFORM_CONSTANT, img_t), ptr, tbl, idx)
+	img := new_id(s)
+	inst(&s.body, .Load, img_t, img, ptr)
+	return img
+}
+
+@(private)
+emit_oplat_sampled_image :: proc(s: ^Spv, tex_u32, smp_u32: u32, arrayed: bool) -> u32 {
+	t_uint := type_id(s, T_UINT)
+	img := emit_oplat_image(s, tex_u32, arrayed)
+	sidx := binop_raw(s, .Bitwise_And, t_uint, smp_u32, const_u32(s, 0xFFFF))
+	stbl := oplat_smp_table(s)
+	smp_t := sampler_type(s)
+	sptr := new_id(s)
+	inst(&s.body, .Access_Chain, ptr_type(s, SC_UNIFORM_CONSTANT, smp_t), sptr, stbl, sidx)
+	smp := new_id(s)
+	inst(&s.body, .Load, smp_t, smp, sptr)
+	sampled := new_id(s)
+	inst(&s.body, .Sampled_Image, sampled_image_type(s, arrayed), sampled, img, smp)
+	return sampled
+}
+
+@(private)
+emit_oplat_pair_from_args :: proc(s: ^Spv, at: Type, argx: []Expr_Id) -> u32 {
+	u := s.u
+	arrayed := at == T_TEXTURE_2D_ARRAY || at == T_SAMPLER_ARRAY
+	if at.base == .Texture {
+		return emit_oplat_sampled_image(s, emit_oplat_handle_u32(s, u.exprs[argx[0]].sym), emit_oplat_handle_u32(s, u.exprs[argx[1]].sym), arrayed)
+	}
+	th, sh := emit_oplat_channel_handles(s, u.exprs[argx[0]].sym)
+	return emit_oplat_sampled_image(s, th, sh, arrayed)
+}
+
+@(private)
+emit_oplat_img_from_arg :: proc(s: ^Spv, at: Type, arg: Expr_Id) -> u32 {
+	u := s.u
+	arrayed := at == T_TEXTURE_2D_ARRAY || at == T_SAMPLER_ARRAY
+	if at.base == .Texture {
+		return emit_oplat_image(s, emit_oplat_handle_u32(s, u.exprs[arg].sym), arrayed)
+	}
+	th, _ := emit_oplat_channel_handles(s, u.exprs[arg].sym)
+	return emit_oplat_image(s, th, arrayed)
+}
+
+@(private)
 emit_user_call :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 	u := s.u
 	f := u.exprs[id].func
@@ -742,6 +824,16 @@ emit_user_call :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 	for p, i in ps {
 		pt := ty(u, p.type)
 		switch {
+		case is_handle(pt):
+			vals[i] = emit_oplat_handle_u32(s, u.exprs[args[i]].sym)
+		case pt.base == .Sampler && u.layout == .Oplat:
+			asym := u.exprs[args[i]].sym
+			if u.syms[asym].storage == .Param {
+				vals[i] = s.sym_ids[asym]
+			} else {
+				th, sh := emit_oplat_channel_handles(s, asym)
+				vals[i] = construct(s, type_id(s, vec_type(.Uint, 2)), th, sh)
+			}
 		case pt.base == .Sampler || pt.base == .Image:
 			vals[i] = s.sym_ids[u.exprs[args[i]].sym]
 		case p.qual == .In:
@@ -926,7 +1018,7 @@ emit_builtin :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 	types := make([]Type, len(argx), context.temp_allocator)
 	for a, i in argx {
 		types[i] = expr_type(u, a)
-		if types[i].base == .Sampler || types[i].base == .Image {
+		if types[i].base == .Sampler || types[i].base == .Image || is_handle(types[i]) {
 			args[i] = s.sym_ids[u.exprs[a].sym]
 		} else {
 			args[i] = emit_expr(s, a)
@@ -977,10 +1069,19 @@ emit_builtin :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 	case .Matrix_Comp_Mult:
 		return per_column(s, t, args[0], args[1], proc(s: ^Spv, ct: u32, a, b: u32) -> u32 {return binop_raw(s, .F_Mul, ct, a, b)})
 	case .Texture_Lod:
-		img := new_id(s)
-		inst(&s.body, .Load, type_id(s, at), img, args[0])
+		img: u32
+		uv, lod := args[1], args[2]
+		if u.layout == .Oplat {
+			img = emit_oplat_pair_from_args(s, at, argx)
+			if at.base == .Texture {
+				uv, lod = args[2], args[3]
+			}
+		} else {
+			img = new_id(s)
+			inst(&s.body, .Load, type_id(s, at), img, args[0])
+		}
 		r := new_id(s)
-		inst(&s.body, .Image_Sample_Explicit_Lod, rt, r, img, args[1], 0x2, args[2]) // Lod
+		inst(&s.body, .Image_Sample_Explicit_Lod, rt, r, img, uv, 0x2, lod) // Lod
 		return r
 	case .Texel_Fetch:
 		// One texel, whatever the sampler: OpImageFetch of texel p (its
@@ -995,10 +1096,15 @@ emit_builtin :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 		}
 		pt, lt := types[1], types[2]
 		pti, lti, bt := type_id(s, pt), type_id(s, lt), type_id(s, T_BOOL)
-		sampled := new_id(s)
-		inst(&s.body, .Load, type_id(s, at), sampled, args[0])
-		img := new_id(s)
-		inst(&s.body, .Image, s.t_image[int(at == T_SAMPLER_ARRAY)], img, sampled)
+		img: u32
+		if u.layout == .Oplat {
+			img = emit_oplat_img_from_arg(s, at, argx[0])
+		} else {
+			sampled := new_id(s)
+			inst(&s.body, .Load, type_id(s, at), sampled, args[0])
+			img = new_id(s)
+			inst(&s.body, .Image, s.t_image[int(at == T_SAMPLER_ARRAY)], img, sampled)
+		}
 		levels := new_id(s)
 		inst(&s.body, .Image_Query_Levels, lti, levels, img)
 		// A negative int lod is out of range as a huge uint.
@@ -1028,26 +1134,49 @@ emit_builtin :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 		inst(&s.body, .Select, rt, r, construct(s, type_id(s, vec_type(.Bool, 4)), ok, ok, ok, ok), texel, splat_const(s, t, 0))
 		return r
 	case .Texture:
-		img := new_id(s)
-		inst(&s.body, .Load, type_id(s, at), img, args[0])
+		img: u32
+		uv, bias := args[1], args[2]
+		if u.layout == .Oplat {
+			img = emit_oplat_pair_from_args(s, at, argx)
+			if at.base == .Texture {
+				uv, bias = args[2], args[3]
+			}
+		} else {
+			img = new_id(s)
+			inst(&s.body, .Load, type_id(s, at), img, args[0])
+		}
 		r := new_id(s)
-		inst(&s.body, .Image_Sample_Implicit_Lod, rt, r, img, args[1], 0x1, args[2]) // Bias
+		inst(&s.body, .Image_Sample_Implicit_Lod, rt, r, img, uv, 0x1, bias) // Bias
 		return r
 	case .Texture_Grad:
-		img := new_id(s)
-		inst(&s.body, .Load, type_id(s, at), img, args[0])
+		img: u32
+		uv, ddx, ddy := args[1], args[2], args[3]
+		if u.layout == .Oplat {
+			img = emit_oplat_pair_from_args(s, at, argx)
+			if at.base == .Texture {
+				uv, ddx, ddy = args[2], args[3], args[4]
+			}
+		} else {
+			img = new_id(s)
+			inst(&s.body, .Load, type_id(s, at), img, args[0])
+		}
 		r := new_id(s)
-		inst(&s.body, .Image_Sample_Explicit_Lod, rt, r, img, args[1], 0x4, args[2], args[3]) // Grad
+		inst(&s.body, .Image_Sample_Explicit_Lod, rt, r, img, uv, 0x4, ddx, ddy) // Grad
 		return r
 	case .Texture_Size:
 		if !s.image_query {
 			inst(&s.caps, .Capability, 50) // ImageQuery
 			s.image_query = true
 		}
-		sampled := new_id(s)
-		inst(&s.body, .Load, type_id(s, at), sampled, args[0])
-		img := new_id(s)
-		inst(&s.body, .Image, s.t_image[int(at == T_SAMPLER_ARRAY)], img, sampled)
+		img: u32
+		if u.layout == .Oplat {
+			img = emit_oplat_img_from_arg(s, at, argx[0])
+		} else {
+			sampled := new_id(s)
+			inst(&s.body, .Load, type_id(s, at), sampled, args[0])
+			img = new_id(s)
+			inst(&s.body, .Image, s.t_image[int(at == T_SAMPLER_ARRAY)], img, sampled)
+		}
 		r := new_id(s)
 		inst(&s.body, .Image_Query_Size_Lod, rt, r, img, args[1])
 		return r

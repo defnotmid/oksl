@@ -15,6 +15,8 @@ Base :: enum u8 {
 	Sampler,
 	Struct,
 	Image,
+	Texture,
+	Sampler_Handle,
 }
 
 // Storage image texel formats (GLSL ES 3.10 layout qualifiers).
@@ -64,7 +66,15 @@ T_SAMPLER_ARRAY :: Type{base = .Sampler, rows = 2}
 T_IMAGE_2D :: Type{base = .Image, rows = u8(Base.Float)}
 T_UIMAGE_2D :: Type{base = .Image, rows = u8(Base.Uint)}
 T_IIMAGE_2D :: Type{base = .Image, rows = u8(Base.Int)}
+// Oplat handle types (u32 in push block / Odin struct).
+T_TEXTURE_2D :: Type{base = .Texture, rows = 1}
+T_TEXTURE_2D_ARRAY :: Type{base = .Texture, rows = 2}
+T_SAMPLER_HANDLE :: Type{base = .Sampler_Handle, rows = 1}
 T_ERROR :: Type{base = .Void, rows = 255}
+
+is_handle :: #force_inline proc "contextless" (t: Type) -> bool {
+	return t.base == .Texture || t.base == .Sampler_Handle
+}
 
 image_texel_base :: #force_inline proc "contextless" (t: Type) -> Base {
 	return Base(t.rows)
@@ -191,7 +201,7 @@ with_base :: proc "contextless" (t: Type, b: Base) -> Type {
 component_count :: proc(u: ^Unit, t: Type) -> int {
 	n := 0
 	switch t.base {
-	case .Void, .Sampler, .Image:
+	case .Void, .Sampler, .Image, .Texture, .Sampler_Handle:
 		n = 0 if t.base == .Void else 1
 	case .Struct:
 		for f in struct_fields(u, t.strukt) {
@@ -227,6 +237,10 @@ type_name :: proc(u: ^Unit, t: Type, allocator := context.temp_allocator) -> str
 			strings.write_string(&b, "writeonly ")
 		}
 		strings.write_string(&b, image_base_name(t))
+	case .Texture:
+		strings.write_string(&b, "texture2DArray" if t.rows == 2 else "texture2D")
+	case .Sampler_Handle:
+		strings.write_string(&b, "sampler")
 	case .Struct:
 		strings.write_string(&b, u.structs[t.strukt].name if int(t.strukt) < len(u.structs) else "struct")
 	case .Bool, .Int, .Uint, .Float:
@@ -258,7 +272,7 @@ type_name :: proc(u: ^Unit, t: Type, allocator := context.temp_allocator) -> str
 // (`vec3`, `ivec2`, `mat2x4`, ...) in both, and in SkSL also `float3`,
 // `half4`, `float2x3`, `shader`, ... (`half` is `float`: oksl computes
 // everything in 32 bits); GLSL has `sampler2D`.
-builtin_type :: proc(name: string, dialect := Dialect.SkSL) -> (Type, bool) {
+builtin_type :: proc(name: string, dialect := Dialect.SkSL, allow_handles := false) -> (Type, bool) {
 	has := DIALECT_RULES[dialect].has
 	switch name {
 	case "void":
@@ -283,6 +297,12 @@ builtin_type :: proc(name: string, dialect := Dialect.SkSL) -> (Type, bool) {
 		return T_SAMPLER, .Samplers in has
 	case "sampler2DArray":
 		return T_SAMPLER_ARRAY, .Samplers in has
+	case "texture2D":
+		return T_TEXTURE_2D, allow_handles
+	case "texture2DArray":
+		return T_TEXTURE_2D_ARRAY, allow_handles
+	case "sampler":
+		return T_SAMPLER_HANDLE, allow_handles
 	case "image2D":
 		return T_IMAGE_2D, .Storage_Images in has
 	case "uimage2D":
@@ -480,6 +500,8 @@ shared_type_layout :: proc(u: ^Unit, t: Type) -> (size, align: int, ok: bool) {
 PUSH_MAX_BYTES :: 128
 GPU_PTR_SIZE :: 8
 GPU_PTR_ALIGN :: 8
+HANDLE_SIZE :: 4
+HANDLE_ALIGN :: 4
 
 // Size and alignment in bytes of a value type under Odin's struct layout:
 // 32-bit scalars and vectors align to 4, mat2 to 8, mat3 to 4 (36 B), mat4

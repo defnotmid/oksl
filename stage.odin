@@ -371,7 +371,7 @@ stage_entry :: proc(c: ^Checker, main: Func_Id, funcs: ^[dynamic]Func_Id) -> (en
 		res := c.input_syms[.Resolution]
 		if res == 0 {
 			info := INPUTS[.Resolution]
-			res = add_sym(c, Symbol{name = info.name, type = intern(u, info.type), storage = .Builtin_Uniform, index = info.offset, is_const = true})
+			res = add_sym(c, Symbol{name = info.name, type = intern(u, info.type), storage = .Builtin_Uniform, index = input_offset(.Resolution, u.layout), is_const = true})
 		}
 		hidden["$uv"], hidden["$color"], hidden["$resolution"] = uv, color, res
 		append(&rows, Interface_Var{kind = .Stage_In, sym = uv, binding = 0})

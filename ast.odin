@@ -303,6 +303,8 @@ Storage :: enum u8 {
 	Push_Block,
 	Push_Field,
 	Push_Ptr,
+	Push_Texture,
+	Push_Sampler,
 }
 
 Symbol :: struct {

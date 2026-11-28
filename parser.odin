@@ -105,7 +105,7 @@ is_type_name :: proc(p: ^Parser, off := 0) -> bool {
 	if t.kind != .Ident {
 		return false
 	}
-	if _, ok := builtin_type(t.text, p.u.dialect); ok {
+	if _, ok := builtin_type(t.text, p.u.dialect, p.u.layout == .Oplat && p.u.profile == .Glsl); ok {
 		return true
 	}
 	return t.text == "struct" || p.struct_names[t.text]
@@ -528,7 +528,7 @@ parse_push_block :: proc(p: ^Parser, pos: Pos) {
 		spec: Spec_Id
 		handle_kind := ""
 		t := tok(p)
-		if t.kind == .Ident && (t.text == "texture2D" || t.text == "texture2DArray" || t.text == "itexture2D" || t.text == "utexture2D" || t.text == "sampler" || t.text == "image2DArray" || t.text == "uimage2DArray" || t.text == "iimage2DArray") {
+		if t.kind == .Ident && (t.text == "texture2D" || t.text == "texture2DArray" || t.text == "itexture2D" || t.text == "utexture2D" || t.text == "textureCube" || t.text == "texture3D" || t.text == "sampler" || t.text == "sampler2DShadow" || t.text == "samplerShadow" || t.text == "image2DArray" || t.text == "uimage2DArray" || t.text == "iimage2DArray") {
 			handle_kind = t.text
 			p.i += 1
 		} else {

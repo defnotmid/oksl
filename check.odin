@@ -49,6 +49,16 @@ Checked :: struct {
 	// Floats in the varyings' record (Interface_Var.offset).
 	varying_floats: int,
 	push:           Push_Checked,
+	// Static (tex, smp) handle pairs / fixed-rule channels resolved for VM & backends.
+	oplat_channels: []Oplat_Channel,
+}
+
+Oplat_Channel :: struct {
+	tex_sym:    Sym_Id,
+	smp_sym:    Sym_Id,
+	tex_offset: i32,
+	smp_offset: i32,
+	arrayed:    bool,
 }
 
 Push_Checked :: struct {
@@ -61,6 +71,8 @@ Push_Checked :: struct {
 	size:          int,
 	align:         int,
 	fields:        []Sym_Id,
+	channel_tex:   [SAMPLER_COUNT]Sym_Id,
+	channel_smp:   [SAMPLER_COUNT]Sym_Id,
 }
 
 @(private)
@@ -226,8 +238,14 @@ check :: proc(u: ^Unit) -> (out: Checked, ok: bool) {
 				add_error(&c, u.syms[id].pos, .Push_Mixed_Decl, u.syms[id].name, a = "uniform")
 			}
 		} else {
-			diagnose_oplat_channels(&c)
-			if c.rules.header || len(c.uniforms) > 0 {
+			has_channels := false
+			for ch in c.channels {
+				if ch != 0 {
+					has_channels = true
+					break
+				}
+			}
+			if c.rules.header || len(c.uniforms) > 0 || has_channels {
 				layout_oplat_fixed_rule(&c)
 			}
 		}
@@ -240,6 +258,9 @@ check :: proc(u: ^Unit) -> (out: Checked, ok: bool) {
 		if len(u.errors) == error_count && out.entry != 0 {
 			append(&reached, out.entry)
 			out.funcs = reached[:]
+			if u.layout == .Oplat {
+				out.oplat_channels = collect_oplat_channels(&c, out.entry)
+			}
 		}
 	}
 	out.globals = c.globals[:]
@@ -532,7 +553,7 @@ builtin_symbol :: proc(c: ^Checker, name: string) -> Sym_Id {
 		in_ := Input.Channel_Resolution
 		if c.input_syms[in_] == 0 {
 			info := INPUTS[in_]
-			c.input_syms[in_] = add_sym(c, Symbol{name = name, type = intern(c.u, info.type), storage = .Builtin_Uniform, index = info.offset, is_const = true})
+			c.input_syms[in_] = add_sym(c, Symbol{name = name, type = intern(c.u, info.type), storage = .Builtin_Uniform, index = input_offset(in_, c.u.layout), is_const = true})
 		}
 		c.inputs_used += {in_}
 		return c.input_syms[in_]
@@ -552,7 +573,7 @@ resolve_type :: proc(c: ^Checker, spec_id: Spec_Id, array_size: Expr_Id = 0, uns
 	}
 	spec := u.specs[spec_id]
 	t: Type
-	if bt, is_builtin := builtin_type(spec.name, u.dialect); is_builtin {
+	if bt, is_builtin := builtin_type(spec.name, u.dialect, u.layout == .Oplat && u.profile == .Glsl); is_builtin {
 		t = bt
 	} else if idx, is_struct := c.struct_index[spec.name]; is_struct {
 		t = Type{base = .Struct, strukt = idx}
@@ -595,8 +616,9 @@ declare_struct :: proc(c: ^Checker, sd_id: Struct_Decl_Id) {
 	for i in sd.fields.start ..< sd.fields.start + sd.fields.count {
 		f := u.vars[i]
 		ft := resolve_type(c, f.spec, f.array_size)
-		if ft.base == .Sampler || ft.base == .Image {
-			add_error(c, f.pos, .Struct_Sampler, a = tn(c, T_SAMPLER) if ft.base == .Sampler else image_base_name(ft))
+		if ft.base == .Sampler || ft.base == .Image || is_handle(ft) {
+			a := image_base_name(ft) if ft.base == .Image else tn(c, ft)
+			add_error(c, f.pos, .Struct_Sampler, a = a)
 		}
 		append(&fields, Struct_Field{f.name, intern(u, ft)})
 	}
@@ -718,7 +740,7 @@ validate_push_field_type :: proc(c: ^Checker, pos: Pos, field_name: string, t: T
 			}
 		}
 		return ok
-	case .Sampler:
+	case .Sampler, .Texture, .Sampler_Handle:
 		add_error(c, pos, .Push_Unsupported_Field, field_name, a = tn(c, t))
 		return false
 	case .Image:
@@ -767,7 +789,7 @@ validate_pointer_pointee :: proc(c: ^Checker, pos: Pos, field_name: string, t: T
 			}
 		}
 		return ok
-	case .Bool, .Sampler, .Void:
+	case .Bool, .Sampler, .Void, .Texture, .Sampler_Handle:
 		add_error(c, pos, .Push_Pointer_Element, field_name, a = tn(c, t))
 		return false
 	case .Image:
@@ -869,6 +891,38 @@ declare_push :: proc(c: ^Checker, id: Push_Decl_Id) {
 			continue
 		}
 		if f.handle_kind != "" {
+			if f.handle_kind == "texture2D" || f.handle_kind == "texture2DArray" || f.handle_kind == "sampler" {
+				if f.readonly || f.writeonly || f.other_qual {
+					add_error(c, f.pos, .Push_Unsupported_Field, f.name, a = f.handle_kind)
+					layout_ok = false
+					continue
+				}
+				if f.array_size != 0 || f.unsized {
+					add_error(c, f.pos, .Sampler_Array, a = f.handle_kind)
+					layout_ok = false
+					continue
+				}
+				ht := T_SAMPLER_HANDLE if f.handle_kind == "sampler" else (T_TEXTURE_2D_ARRAY if f.handle_kind == "texture2DArray" else T_TEXTURE_2D)
+				hs := Storage.Push_Sampler if f.handle_kind == "sampler" else .Push_Texture
+				off = round_up(off, HANDLE_ALIGN)
+				sym := Symbol {
+					name     = f.name,
+					type     = intern(u, ht),
+					storage  = hs,
+					is_const = true,
+					pos      = f.pos,
+					index    = off,
+				}
+				sid := add_sym(c, sym)
+				f.sym = sid
+				append(&c.push_fields, sid)
+				if pd.instance == "" {
+					declare(c, sid)
+				}
+				off += HANDLE_SIZE
+				max_align = max(max_align, HANDLE_ALIGN)
+				continue
+			}
 			add_error(c, f.pos, .Push_Unsupported_Field, f.name, a = f.handle_kind)
 			layout_ok = false
 			continue
@@ -1187,6 +1241,10 @@ declare_global :: proc(c: ^Checker, v: Var_Id) {
 		return
 	}
 	if d.is_uniform {
+		if is_handle(t) {
+			add_error(c, d.pos, .Handle_Not_Push, d.name, a = tn(c, t))
+			return
+		}
 		if u.layout == .Oplat {
 			if c.has_push_top {
 				if t.base == .Sampler || t.base == .Image || !is_prelude_src(d.pos.src) {
@@ -1195,10 +1253,6 @@ declare_global :: proc(c: ^Checker, v: Var_Id) {
 					return
 				}
 			} else {
-				if t.base == .Sampler {
-					add_error(c, d.pos, .Oplat_Unsupported_Resource, a = "sampler")
-					return
-				}
 				if t.base == .Image {
 					add_error(c, d.pos, .Oplat_Unsupported_Resource, a = "image")
 					return
@@ -1312,6 +1366,10 @@ declare_global :: proc(c: ^Checker, v: Var_Id) {
 		add_error(c, d.pos, .Sampler_Not_Uniform, a = tn(c, T_SAMPLER))
 		return
 	}
+	if is_handle(t) {
+		add_error(c, d.pos, .Handle_Not_Push, d.name, a = tn(c, t))
+		return
+	}
 	if t.base == .Image {
 		bname := image_base_name(t)
 		if .Storage_Images not_in u.features {
@@ -1350,8 +1408,9 @@ resolve_func_decl :: proc(c: ^Checker, fd_id: Func_Decl_Id) -> Func_Id {
 	u := c.u
 	fd := u.func_decls[fd_id]
 	ret := resolve_type(c, fd.ret)
-	if ret.base == .Sampler || ret.base == .Image {
-		add_error(c, fd.pos, .Opaque_Return, a = tn(c, ret) if ret.base == .Sampler else image_base_name(ret))
+	if ret.base == .Sampler || ret.base == .Image || is_handle(ret) {
+		a := image_base_name(ret) if ret.base == .Image else tn(c, ret)
+		add_error(c, fd.pos, .Opaque_Return, a = a)
 		ret = T_ERROR
 	}
 	params := make([dynamic]Func_Param, context.temp_allocator)
@@ -1360,6 +1419,17 @@ resolve_func_decl :: proc(c: ^Checker, fd_id: Func_Decl_Id) -> Func_Id {
 		t := resolve_type(c, prm.spec, prm.array_size)
 		if t.base == .Sampler && .Sampler_Params not_in c.u.features {
 			add_error(c, prm.pos, missing_feature(c.u.profile, c.u.stage, .Sampler_Params))
+		}
+		if is_handle(t) {
+			pname := prm.name if prm.name != "" else tn(c, elem_type(t))
+			if t.array != 0 {
+				add_error(c, prm.pos, .Sampler_Array, a = tn(c, elem_type(t)))
+				t = T_ERROR
+			} else if prm.qual != .In {
+				add_error(c, prm.pos, .Handle_Out_Param, pname, a = "out" if prm.qual == .Out else "inout")
+			} else if prm.readonly || prm.writeonly {
+				add_error(c, prm.pos, .Push_Unsupported_Field, pname, a = tn(c, t))
+			}
 		}
 		if t.base == .Image {
 			pname := prm.name if prm.name != "" else image_base_name(t)
@@ -1537,7 +1607,7 @@ check_body :: proc(c: ^Checker, f: Func_Id, fd_id: Func_Decl_Id) {
 			continue
 		}
 		prm := u.params[int(fd.params.start) + i]
-		s := Symbol{name = p.name, type = p.type, storage = .Param, qual = p.qual, pos = prm.pos, is_const = prm.is_const}
+		s := Symbol{name = p.name, type = p.type, storage = .Param, qual = p.qual, pos = prm.pos, is_const = prm.is_const || is_handle(ty(u, p.type))}
 		p.sym = add_sym(c, s)
 		declare(c, p.sym)
 	}
@@ -1792,6 +1862,10 @@ check_local :: proc(c: ^Checker, v: Var_Id) {
 	}
 	if t.base == .Sampler {
 		add_error(c, d.pos, .Sampler_Not_Uniform, a = tn(c, T_SAMPLER))
+		return
+	}
+	if is_handle(t) {
+		add_error(c, d.pos, .Handle_Not_Push, d.name, a = tn(c, t))
 		return
 	}
 	if t.base == .Image {
@@ -2158,7 +2232,7 @@ check_expr_inner :: proc(c: ^Checker, id: Expr_Id) -> Type {
 		if is_error(tb) || is_error(tc) {
 			return T_ERROR
 		}
-		if tb.base == .Sampler || tb.base == .Image {
+		if tb.base == .Sampler || tb.base == .Image || is_handle(tb) {
 			add_error(c, e.pos, .Opaque_Ternary, a = tn(c, tb))
 			return T_ERROR
 		}
@@ -2478,7 +2552,7 @@ check_binary :: proc(c: ^Checker, op: Token_Kind, a, b: ^Expr_Id, pos: Pos) -> T
 		if ta != tb {
 			return bad(c, op, ta, tb, pos)
 		}
-		if ta.base == .Struct || is_array(ta) || ta.base == .Sampler || ta.base == .Image {
+		if ta.base == .Struct || is_array(ta) || ta.base == .Sampler || ta.base == .Image || is_handle(ta) {
 			add_error(c, pos, .Compare_Unsupported, a = tn(c, ta))
 			return T_ERROR
 		}
@@ -2618,7 +2692,7 @@ check_lvalue :: proc(c: ^Checker, id: Expr_Id) -> bool {
 		}
 		s := u.syms[e.sym]
 		switch s.storage {
-		case .Uniform, .Builtin_Uniform, .Channel, .Storage_Image, .Stage_In, .Buffer, .Push_Field, .Push_Block, .Push_Ptr:
+		case .Uniform, .Builtin_Uniform, .Channel, .Storage_Image, .Stage_In, .Buffer, .Push_Field, .Push_Block, .Push_Ptr, .Push_Texture, .Push_Sampler:
 			add_error(c, e.pos, .Read_Only, s.name)
 			return false
 		case .Work_Group_Size:
@@ -2630,7 +2704,7 @@ check_lvalue :: proc(c: ^Checker, id: Expr_Id) -> bool {
 			}
 		case .Local, .Param, .Global:
 			if s.is_const && !(c.entry_writes && (e.sym == c.gl_frag_coord || e.sym == c.frag_coord)) {
-				add_error(c, e.pos, .Is_Const, s.name)
+				add_error(c, e.pos, .Read_Only if is_handle(ty(u, s.type)) else .Is_Const, s.name)
 				return false
 			}
 			if s.storage == .Global && c.cur_func != 0 {
@@ -2704,8 +2778,17 @@ check_call :: proc(c: ^Checker, id: Expr_Id) -> Type {
 			return check_texture(c, id)
 		}
 	case "textureProj":
+		if u.layout == .Oplat && u.dialect == .GLSL {
+			add_error(c, e.pos, .Unsupported_Texture_Call, e.name)
+			return T_ERROR
+		}
 		if .Implicit_Lod not_in c.u.features {
 			add_error(c, e.pos, missing_feature(c.u.profile, c.u.stage, .Implicit_Lod), e.name)
+			return T_ERROR
+		}
+	case "textureGather", "textureGatherOffset", "textureGatherOffsets", "textureProjLod", "textureProjGrad", "textureProjOffset", "textureProjLodOffset", "textureProjGradOffset", "textureOffset", "textureLodOffset", "textureGradOffset", "texelFetchOffset", "textureQueryLod", "textureQueryLevels", "shadow2D", "shadow2DProj":
+		if u.layout == .Oplat && u.dialect == .GLSL {
+			add_error(c, e.pos, .Unsupported_Texture_Call, e.name)
 			return T_ERROR
 		}
 	case "imageLoad", "imageStore", "imageSize":
@@ -2863,7 +2946,7 @@ check_eval :: proc(c: ^Checker, id: Expr_Id) -> Type {
 // A sampler's coordinate: uv, and the layer of a sampler2DArray.
 @(private)
 texture_coord :: proc "contextless" (sampler: Type) -> Type {
-	return vec_type(.Float, 3 if sampler == T_SAMPLER_ARRAY else 2)
+	return vec_type(.Float, 3 if sampler == T_SAMPLER_ARRAY || sampler == T_TEXTURE_2D_ARRAY else 2)
 }
 
 @(private)
@@ -2874,6 +2957,9 @@ check_texture :: proc(c: ^Checker, id: Expr_Id) -> Type {
 	if e.name == "texture" && .Implicit_Lod not_in c.u.features {
 		add_error(c, e.pos, missing_feature(c.u.profile, c.u.stage, .Implicit_Lod), e.name)
 		return T_ERROR
+	}
+	if u.layout == .Oplat && u.profile == .Glsl && (len(args) == 0 || expr_type(u, args[0]).base != .Sampler) {
+		return check_texture_handles(c, id)
 	}
 	want := 3 if e.name == "textureLod" || e.name == "texelFetch" else (4 if e.name == "textureGrad" else 2)
 	if len(args) != want && !(e.name == "texture" && len(args) == 3) {
@@ -3008,6 +3094,88 @@ check_texture :: proc(c: ^Checker, id: Expr_Id) -> Type {
 	u.exprs[id].args = sample_args
 	u.exprs[id].call = .Builtin
 	return check_builtin(c, id, b)
+}
+
+@(private)
+check_texture_handles :: proc(c: ^Checker, id: Expr_Id) -> Type {
+	u := c.u
+	e := u.exprs[id]
+	args := args_of(u, id)
+	want := 4 if e.name == "textureLod" else (5 if e.name == "textureGrad" else (2 if e.name == "textureSize" else 3))
+	if len(args) != want && !(e.name == "texture" && len(args) == 4) {
+		add_error(c, e.pos, .Arg_Count, e.name, n = i64(want), m = i64(len(args)))
+		return T_ERROR
+	}
+	tt := expr_type(u, args[0])
+	tex_e := u.exprs[args[0]]
+	if tt.base != .Texture || tex_e.kind != .Ident || tex_e.sym == 0 {
+		add_error(c, tex_e.pos, .Texture_Handle, e.name, a = tn(c, tt))
+		return T_ERROR
+	}
+	v2 := vec_type(.Float, 2)
+	iv2 := vec_type(.Int, 2)
+	tex := args[0]
+	if e.name == "textureSize" {
+		if lt := expr_type(u, args[1]); lt != T_INT && lt != T_UINT {
+			return no_overload(c, e, args)
+		}
+		u.exprs[id].call = .Builtin
+		u.exprs[id].builtin = .Texture_Size
+		return vec_type(.Int, 3 if tt == T_TEXTURE_2D_ARRAY else 2)
+	}
+	if e.name == "texelFetch" {
+		p, ok := coerce(c, args[1], vec_type(.Int, 3) if tt == T_TEXTURE_2D_ARRAY else iv2)
+		lt := expr_type(u, args[2])
+		if !ok || !is_integer_base(lt.base) || !is_scalar(lt) {
+			return no_overload(c, e, args)
+		}
+		u.exprs[id].args = push_ids(u, {u32(tex), u32(p), u32(args[2])})
+		u.exprs[id].call = .Builtin
+		u.exprs[id].builtin = .Texel_Fetch
+		return vec_type(.Float, 4)
+	}
+	st := expr_type(u, args[1])
+	smp_e := u.exprs[args[1]]
+	if st != T_SAMPLER_HANDLE || smp_e.kind != .Ident || smp_e.sym == 0 {
+		add_error(c, smp_e.pos, .Sampler_Handle, e.name, a = tn(c, st))
+		return T_ERROR
+	}
+	smp := args[1]
+	if e.name == "textureGrad" {
+		uv, ok := coerce(c, args[2], texture_coord(tt))
+		ddx, dok := coerce(c, args[3], v2)
+		ddy, eok := coerce(c, args[4], v2)
+		if !ok || !dok || !eok {
+			return no_overload(c, e, args)
+		}
+		u.exprs[id].args = push_ids(u, {u32(tex), u32(smp), u32(uv), u32(ddx), u32(ddy)})
+		u.exprs[id].call = .Builtin
+		u.exprs[id].builtin = .Texture_Grad
+		return vec_type(.Float, 4)
+	}
+	uv, ok := coerce(c, args[2], texture_coord(tt))
+	if !ok {
+		return no_overload(c, e, args)
+	}
+	lod := Expr_Id(0)
+	if len(args) == 4 {
+		lt := expr_type(u, args[3])
+		if !is_scalar(lt) {
+			return no_overload(c, e, args)
+		}
+		lconv, lok := coerce(c, args[3], T_FLOAT)
+		if !lok {
+			return no_overload(c, e, args)
+		}
+		lod = lconv
+	} else {
+		lod = add_lit(c, 0, e.pos)
+	}
+	b := Builtin.Texture if e.name == "texture" && .Derivatives in c.u.features else Builtin.Texture_Lod
+	u.exprs[id].args = push_ids(u, {u32(tex), u32(smp), u32(uv), u32(lod)})
+	u.exprs[id].call = .Builtin
+	u.exprs[id].builtin = b
+	return vec_type(.Float, 4)
 }
 
 @(private)
@@ -3251,6 +3419,10 @@ finish_user_call :: proc(c: ^Checker, id: Expr_Id, f: Func_Id) -> Type {
 				}
 			}
 		} else {
+			if is_handle(pt) && (u.exprs[args[i]].kind != .Ident || u.exprs[args[i]].sym == 0) {
+				code := Error_Code.Texture_Handle if pt.base == .Texture else .Sampler_Handle
+				add_error(c, u.exprs[args[i]].pos, code, u.funcs[f].name, a = tn(c, expr_type(u, args[i])))
+			}
 			args[i], _ = coerce(c, args[i], pt)
 		}
 	}
@@ -3268,7 +3440,7 @@ check_constructor :: proc(c: ^Checker, id: Expr_Id) -> Type {
 	if is_error(t) {
 		return t
 	}
-	if t.base == .Void || t.base == .Sampler || t.base == .Image {
+	if t.base == .Void || t.base == .Sampler || t.base == .Image || is_handle(t) {
 		add_error(c, e.pos, .Not_Constructible, e.name)
 		return T_ERROR
 	}
@@ -3423,28 +3595,158 @@ layout_used_uniforms :: proc(c: ^Checker) {
 	c.uniforms = used
 }
 
-// Diagnoses any Shadertoy iChannel use under Layout.Oplat (rung 2 rejects channels).
+// Collects all static (texture, sampler) pairs (for push-handle shaders) or
+// active fixed-rule channel slots (for Shadertoy / SkSL) in the call graph.
 @(private)
-diagnose_oplat_channels :: proc(c: ^Checker) {
+collect_oplat_channels :: proc(c: ^Checker, entry: Func_Id) -> []Oplat_Channel {
 	u := c.u
-	for ch in 0 ..< CHANNEL_COUNT {
-		in_ch := Input(int(Input.Channel0) + ch)
-		if in_ch not_in c.inputs_used || c.channels[ch] == 0 {
-			continue
+	fixed := c.push.fixed_rule
+	pairs := make([dynamic]Oplat_Channel, context.temp_allocator)
+	pair_set := make(map[[2]Sym_Id]int, context.temp_allocator)
+	fixed_used: [SAMPLER_COUNT]bool
+	fixed_sampled: [SAMPLER_COUNT]bool
+	too_many := false
+
+	resolve_sym :: proc(sym: Sym_Id, env: ^map[Sym_Id]Sym_Id) -> Sym_Id {
+		if sym == 0 {
+			return 0
 		}
-		sid := c.channels[ch]
-		pos := u.syms[sid].pos
-		for e in u.exprs {
-			if e.kind == .Ident && e.sym == sid {
-				pos = e.pos
-				break
+		if mapped, ok := env[sym]; ok {
+			return mapped
+		}
+		return sym
+	}
+
+	visit_expr :: proc(c: ^Checker, e_id: Expr_Id, env: ^map[Sym_Id]Sym_Id, fixed: bool, pairs: ^[dynamic]Oplat_Channel, pair_set: ^map[[2]Sym_Id]int, fixed_used, fixed_sampled: ^[SAMPLER_COUNT]bool, too_many: ^bool) {
+		if e_id == 0 {
+			return
+		}
+		u := c.u
+		ex := u.exprs[e_id]
+		visit_expr(c, ex.a, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_expr(c, ex.b, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_expr(c, ex.c, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		for a in list(u, ex.args) {
+			visit_expr(c, Expr_Id(a), env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		}
+		if ex.kind != .Call {
+			return
+		}
+		if ex.call == .User && ex.func != 0 {
+			fn := u.funcs[ex.func]
+			ps := fparams(u, ex.func)
+			args := args_of(u, e_id)
+			child_env := make(map[Sym_Id]Sym_Id, len(ps), context.temp_allocator)
+			for p, i in ps {
+				pt := ty(u, p.type)
+				if p.sym != 0 && (is_handle(pt) || pt.base == .Sampler) && i < len(args) {
+					child_env[p.sym] = resolve_sym(u.exprs[args[i]].sym, env)
+				}
+			}
+			body := u.func_decls[fn.decl].body
+			visit_stmt(c, body, &child_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+			return
+		}
+		if ex.call == .Builtin {
+			args := args_of(u, e_id)
+			#partial switch ex.builtin {
+			case .Texture, .Texture_Lod, .Texture_Grad, .Texel_Fetch, .Texture_Size:
+				if fixed {
+					ch_sym := resolve_sym(u.exprs[args[0]].sym, env)
+					if ch_sym != 0 && u.syms[ch_sym].storage == .Channel {
+						ch := u.syms[ch_sym].index
+						fixed_used[ch] = true
+						if ex.builtin != .Texel_Fetch && ex.builtin != .Texture_Size {
+							fixed_sampled[ch] = true
+						}
+					}
+				} else if c.push.present {
+					tex_sym := resolve_sym(u.exprs[args[0]].sym, env)
+					smp_sym := Sym_Id(0)
+					if ex.builtin == .Texture || ex.builtin == .Texture_Lod || ex.builtin == .Texture_Grad {
+						smp_sym = resolve_sym(u.exprs[args[1]].sym, env)
+					}
+					key := [2]Sym_Id{tex_sym, smp_sym}
+					if _, seen := pair_set[key]; !seen {
+						if len(pairs) >= SAMPLER_COUNT {
+							if !too_many^ {
+								too_many^ = true
+								add_error(c, ex.pos, .Too_Many_Channels, a = "texture/sampler pair", n = SAMPLER_COUNT)
+							}
+							return
+						}
+						pair_set[key] = len(pairs)
+						append(pairs, Oplat_Channel{
+							tex_sym    = tex_sym,
+							smp_sym    = smp_sym,
+							tex_offset = i32(u.syms[tex_sym].index),
+							smp_offset = i32(u.syms[smp_sym].index) if smp_sym != 0 else -1,
+							arrayed    = ty(u, u.syms[tex_sym].type) == T_TEXTURE_2D_ARRAY,
+						})
+					}
+				}
 			}
 		}
-		add_error(c, pos, .Oplat_Unsupported_Resource, a = u.syms[sid].name)
 	}
+
+	visit_stmt :: proc(c: ^Checker, s_id: Stmt_Id, env: ^map[Sym_Id]Sym_Id, fixed: bool, pairs: ^[dynamic]Oplat_Channel, pair_set: ^map[[2]Sym_Id]int, fixed_used, fixed_sampled: ^[SAMPLER_COUNT]bool, too_many: ^bool) {
+		if s_id == 0 {
+			return
+		}
+		u := c.u
+		st := u.stmts[s_id]
+		for b in list(u, st.body) {
+			visit_stmt(c, Stmt_Id(b), env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		}
+		for d in list(u, st.decls) {
+			visit_expr(c, u.vars[d].init, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		}
+		visit_expr(c, st.expr, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_stmt(c, st.init, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_expr(c, st.step, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_stmt(c, st.then_, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_stmt(c, st.else_, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+	}
+
+	env := make(map[Sym_Id]Sym_Id, 0, context.temp_allocator)
+	visit_stmt(c, u.func_decls[u.funcs[entry].decl].body, &env, fixed, &pairs, &pair_set, &fixed_used, &fixed_sampled, &too_many)
+	if fixed {
+		max_ch := -1
+		for ch in 0 ..< SAMPLER_COUNT {
+			if fixed_used[ch] {
+				max_ch = ch
+			}
+		}
+		if max_ch < 0 {
+			return nil
+		}
+		out := make([]Oplat_Channel, max_ch + 1, u.allocator)
+		for ch in 0 ..= max_ch {
+			if !fixed_used[ch] {
+				out[ch] = {tex_offset = -1, smp_offset = -1}
+				continue
+			}
+			tex_sym := c.push.channel_tex[ch]
+			smp_sym := c.push.channel_smp[ch] if fixed_sampled[ch] else Sym_Id(0)
+			out[ch] = {
+				tex_sym    = tex_sym,
+				smp_sym    = smp_sym,
+				tex_offset = i32(u.syms[tex_sym].index),
+				smp_offset = i32(u.syms[smp_sym].index) if smp_sym != 0 else -1,
+				arrayed    = ty(u, u.syms[tex_sym].type) == T_TEXTURE_2D_ARRAY,
+			}
+		}
+		return out
+	}
+	if len(pairs) == 0 {
+		return nil
+	}
+	res := make([]Oplat_Channel, len(pairs), u.allocator)
+	copy(res, pairs[:])
+	return res
 }
 
-// Lays out loose uniforms under Layout.Oplat as `push Oksl_Push { readonly Oksl_Uniforms* u; }`.
+// Lays out loose uniforms under Layout.Oplat as `push Oksl_Push { readonly Oksl_Uniforms* u; ... }`.
 @(private)
 layout_oplat_fixed_rule :: proc(c: ^Checker) {
 	u := c.u
@@ -3508,11 +3810,71 @@ layout_oplat_fixed_rule :: proc(c: ^Checker) {
 		record_struct = st_id,
 		name          = "Oksl_Push",
 		pos           = {line = 1, col = 1},
-		size          = GPU_PTR_SIZE,
-		align         = GPU_PTR_ALIGN,
 	}
 	append(&c.push_fields, u_sym)
 	bit_array.set(&c.used, int(u_sym))
+
+	push_off := GPU_PTR_SIZE
+	tex_t := intern(u, T_TEXTURE_2D)
+	smp_t := intern(u, T_SAMPLER_HANDLE)
+	if u.profile == .Shadertoy {
+		for ch in 0 ..< CHANNEL_COUNT {
+			tex_sym := add_sym(c, Symbol{
+				name     = fmt.aprintf("iChannel%d_tex", ch),
+				type     = tex_t,
+				storage  = .Push_Texture,
+				is_const = true,
+				pos      = {line = 1, col = 1},
+				index    = push_off,
+			})
+			smp_sym := add_sym(c, Symbol{
+				name     = fmt.aprintf("iChannel%d_smp", ch),
+				type     = smp_t,
+				storage  = .Push_Sampler,
+				is_const = true,
+				pos      = {line = 1, col = 1},
+				index    = push_off + HANDLE_SIZE,
+			})
+			c.push.channel_tex[ch] = tex_sym
+			c.push.channel_smp[ch] = smp_sym
+			append(&c.push_fields, tex_sym, smp_sym)
+			push_off += 2 * HANDLE_SIZE
+		}
+	} else {
+		tex_arr_t := intern(u, T_TEXTURE_2D_ARRAY)
+		for ch in 0 ..< SAMPLER_COUNT {
+			if c.channels[ch] == 0 {
+				continue
+			}
+			ch_sym := u.syms[c.channels[ch]]
+			this_tex_t := tex_arr_t if ty(u, ch_sym.type) == T_SAMPLER_ARRAY else tex_t
+			tex_sym := add_sym(c, Symbol{
+				name     = fmt.aprintf("%s_tex", ch_sym.name),
+				type     = this_tex_t,
+				storage  = .Push_Texture,
+				is_const = true,
+				pos      = ch_sym.pos,
+				index    = push_off,
+			})
+			smp_sym := add_sym(c, Symbol{
+				name     = fmt.aprintf("%s_smp", ch_sym.name),
+				type     = smp_t,
+				storage  = .Push_Sampler,
+				is_const = true,
+				pos      = ch_sym.pos,
+				index    = push_off + HANDLE_SIZE,
+			})
+			c.push.channel_tex[ch] = tex_sym
+			c.push.channel_smp[ch] = smp_sym
+			append(&c.push_fields, tex_sym, smp_sym)
+			push_off += 2 * HANDLE_SIZE
+		}
+	}
+	c.push.align = GPU_PTR_ALIGN
+	c.push.size = round_up(push_off, GPU_PTR_ALIGN)
+	if c.push.size > PUSH_MAX_BYTES {
+		add_error(c, c.push.pos, .Push_Too_Large, c.push.name, n = i64(c.push.size), m = PUSH_MAX_BYTES)
+	}
 }
 
 // "no overload of f takes (types)", with the arguments' current types.

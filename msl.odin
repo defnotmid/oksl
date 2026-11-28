@@ -39,6 +39,8 @@ Msl :: struct {
 	// Layout.Oplat terminating discard tracking (`g._discarded`).
 	may_discard:   []bool,
 	has_discard:   bool,
+	uses_tables:   bool,
+	uses_samplers: bool,
 	cur_ret:       Type,
 	in_entry:      bool,
 }
@@ -118,13 +120,25 @@ msl_array_helper :: proc(m: ^Msl, b: Builtin) -> string {
 }
 
 emit_msl :: proc(u: ^Unit, c: ^Checked) -> string {
+	uses_tables := u.layout == .Oplat && len(c.oplat_channels) > 0
+	uses_samplers := false
+	if uses_tables {
+		for ch in c.oplat_channels {
+			if ch.smp_offset >= 0 {
+				uses_samplers = true
+				break
+			}
+		}
+	}
 	m := Msl {
-		u            = u,
-		c            = c,
-		b            = strings.builder_make(),
-		helpers      = strings.builder_make(),
-		fn_vars      = strings.builder_make(),
-		ctor_helpers = make(map[string]string),
+		u             = u,
+		c             = c,
+		b             = strings.builder_make(),
+		helpers       = strings.builder_make(),
+		fn_vars       = strings.builder_make(),
+		ctor_helpers  = make(map[string]string),
+		uses_tables   = uses_tables,
+		uses_samplers = uses_samplers,
 	}
 	// Shared parameters: uniforms, globals and the channels in use.
 	pb := strings.builder_make()
@@ -142,6 +156,14 @@ emit_msl :: proc(u: ^Unit, c: ^Checked) -> string {
 	} else {
 		strings.write_string(&pb, "constant Oksl_Uniforms& u, thread Oksl_Globals& g" if has_block else "thread Oksl_Globals& g")
 		strings.write_string(&ab, "u, g" if has_block else "g")
+	}
+	if m.uses_tables {
+		strings.write_string(&pb, ", constant Tables& tables")
+		strings.write_string(&ab, ", tables")
+	}
+	if m.uses_samplers {
+		strings.write_string(&pb, ", constant Smp* oksl_smp")
+		strings.write_string(&ab, ", oksl_smp")
 	}
 	for row in c.interface {
 		#partial switch row.kind {
@@ -239,6 +261,9 @@ emit_msl :: proc(u: ^Unit, c: ^Checked) -> string {
 	out := strings.builder_make()
 	strings.write_string(&out, MSL_PRELUDE)
 	if u.layout == .Oplat {
+		if m.uses_tables {
+			strings.write_string(&out, MSL_OPLAT_TABLES)
+		}
 		if has_push {
 			emit_push_struct(&m, &out)
 		}
@@ -249,6 +274,46 @@ emit_msl :: proc(u: ^Unit, c: ^Checked) -> string {
 	strings.write_string(&out, strings.to_string(m.b))
 	return strings.to_string(out)
 }
+
+@(private)
+MSL_OPLAT_TABLES :: `
+struct Tex2D       { texture2d<float> t; };
+struct Tex2DArray  { texture2d_array<float> t; };
+struct ITex2D      { texture2d<int> t; };
+struct UTex2D      { texture2d<uint> t; };
+struct Img2DW      { texture2d<float, access::write> t; };
+struct Img2DRW     { texture2d<float, access::read_write> t; };
+struct Img2DArrayW { texture2d_array<float, access::write> t; };
+struct Img2DArrayRW{ texture2d_array<float, access::read_write> t; };
+struct UImg2DRW    { texture2d<uint, access::read_write> t; };
+struct IImg2DRW    { texture2d<int, access::read_write> t; };
+struct Smp         { sampler s; };
+
+struct Tables {
+	constant Tex2D        *tex2d;
+	constant Tex2DArray   *tex2d_array;
+	constant ITex2D       *itex2d;
+	constant UTex2D       *utex2d;
+	constant Img2DW       *img2d_w;
+	constant Img2DRW      *img2d_rw;
+	constant Img2DArrayW  *img2d_array_w;
+	constant Img2DArrayRW *img2d_array_rw;
+	constant UImg2DRW     *uimg2d_rw;
+	constant IImg2DRW     *iimg2d_rw;
+};
+static_assert(sizeof(Tables) == 80, "");
+static_assert(__builtin_offsetof(Tables, tex2d) == 0, "");
+static_assert(__builtin_offsetof(Tables, tex2d_array) == 8, "");
+static_assert(__builtin_offsetof(Tables, itex2d) == 16, "");
+static_assert(__builtin_offsetof(Tables, utex2d) == 24, "");
+static_assert(__builtin_offsetof(Tables, img2d_w) == 32, "");
+static_assert(__builtin_offsetof(Tables, img2d_rw) == 40, "");
+static_assert(__builtin_offsetof(Tables, img2d_array_w) == 48, "");
+static_assert(__builtin_offsetof(Tables, img2d_array_rw) == 56, "");
+static_assert(__builtin_offsetof(Tables, uimg2d_rw) == 64, "");
+static_assert(__builtin_offsetof(Tables, iimg2d_rw) == 72, "");
+
+`
 
 @(private)
 w :: proc(m: ^Msl, format: string, args: ..any) {
@@ -446,6 +511,10 @@ msl_push_field_decl :: proc(out: ^strings.Builder, u: ^Unit, name: string, t: Ty
 		fmt.sbprintf(out, "\tconst device uint* ok_%s;\n", name)
 		return
 	}
+	if is_handle(t) {
+		fmt.sbprintf(out, "\tuint ok_%s;\n", name)
+		return
+	}
 	if t.array > 0 {
 		e := elem_type(t)
 		if e.base == .Struct {
@@ -554,7 +623,7 @@ emit_push_struct :: proc(m: ^Msl, out: ^strings.Builder) {
 		}
 	}
 	for sid in c.push.fields {
-		if u.syms[sid].storage == .Push_Ptr {
+		if u.syms[sid].storage != .Push_Field {
 			continue
 		}
 		scan_push(u, sym_type(u, sid), seen_structs, &has_mat3)
@@ -608,8 +677,13 @@ emit_push_struct :: proc(m: ^Msl, out: ^strings.Builder) {
 		sym := u.syms[sid]
 		t := ty(u, sym.type)
 		is_ptr := sym.storage == .Push_Ptr
-		fsize := GPU_PTR_SIZE
-		if !is_ptr {
+		fsize: int
+		#partial switch sym.storage {
+		case .Push_Ptr:
+			fsize = GPU_PTR_SIZE
+		case .Push_Texture, .Push_Sampler:
+			fsize = HANDLE_SIZE
+		case:
 			fsize, _, _ = odin_layout(u, t)
 		}
 		if sym.index > cur {
@@ -633,7 +707,7 @@ emit_push_struct :: proc(m: ^Msl, out: ^strings.Builder) {
 
 	for sid in c.push.fields {
 		sym := u.syms[sid]
-		if sym.storage == .Push_Ptr {
+		if sym.storage != .Push_Field {
 			continue
 		}
 		t := ty(u, sym.type)
@@ -807,6 +881,11 @@ emit_msl_function :: proc(m: ^Msl, f: Func_Id) {
 		pt := ty(u, p.type)
 		name := p.name if p.name != "" else fmt.tprintf("_unnamed%d", i)
 		switch {
+		case is_handle(pt):
+			w(m, "uint ok_%s", name)
+		case pt.base == .Sampler && u.layout == .Oplat:
+			pfx := "okp" if msl_shadows_channel(m, name) else "ok"
+			w(m, "uint %s_%s_tex, uint %s_%s_smp", pfx, name, pfx, name)
 		case pt.base == .Sampler:
 			pfx := "okp" if msl_shadows_channel(m, name) else "ok"
 			w(m, "%s %s_%s_tex, sampler %s_%s_smp", msl_texture_type(pt), pfx, name, pfx, name)
@@ -1012,6 +1091,14 @@ emit_msl_entry :: proc(m: ^Msl) {
 			w(m, "%s%s oksl_buf_%s [[buffer(%d)]]", sep, qual, sym.name, sym.index + (1 if has_block else 0))
 			sep = ", "
 		}
+	}
+	if m.uses_tables {
+		w(m, "%sconstant Tables& tables [[buffer(1)]]", sep)
+		sep = ", "
+	}
+	if m.uses_samplers {
+		w(m, "%sconstant Smp* oksl_smp [[buffer(2)]]", sep)
+		sep = ", "
 	}
 	w(m, ") {{\n")
 	m.indent = 1
@@ -1382,6 +1469,41 @@ msl_sampler :: proc(m: ^Msl, id: Expr_Id) -> (tex, smp: string) {
 	name := m.u.syms[e.sym].name if e.sym != 0 else e.name
 	pfx := "okp" if e.sym != 0 && m.u.syms[e.sym].storage == .Param && msl_shadows_channel(m, name) else "ok"
 	return fmt.aprintf("%s_%s_tex", pfx, name), fmt.aprintf("%s_%s_smp", pfx, name)
+}
+
+@(private)
+msl_handle_u32 :: proc(m: ^Msl, id: Expr_Id) -> string {
+	e := m.u.exprs[id]
+	sym := m.u.syms[e.sym]
+	if sym.storage == .Param {
+		return fmt.aprintf("ok_%s", sym.name)
+	}
+	return fmt.aprintf("u.ok_%s", sym.name)
+}
+
+@(private)
+msl_oplat_channel_u32 :: proc(m: ^Msl, id: Expr_Id) -> (tex_u32, smp_u32: string) {
+	u := m.u
+	e := u.exprs[id]
+	sym := u.syms[e.sym]
+	if sym.storage == .Param {
+		pfx := "okp" if msl_shadows_channel(m, sym.name) else "ok"
+		return fmt.aprintf("%s_%s_tex", pfx, sym.name), fmt.aprintf("%s_%s_smp", pfx, sym.name)
+	}
+	ch := sym.index
+	tsym := u.syms[m.c.push.channel_tex[ch]]
+	ssym := u.syms[m.c.push.channel_smp[ch]]
+	return fmt.aprintf("u.ok_%s", tsym.name), fmt.aprintf("u.ok_%s", ssym.name)
+}
+
+@(private)
+msl_oplat_tex_ref :: proc(tex_u32: string, arrayed: bool) -> string {
+	return fmt.aprintf("tables.%s[(%s) & 0xFFFFu].t", "tex2d_array" if arrayed else "tex2d", tex_u32)
+}
+
+@(private)
+msl_oplat_smp_ref :: proc(smp_u32: string) -> string {
+	return fmt.aprintf("oksl_smp[(%s) & 0xFFFFu].s", smp_u32)
 }
 
 // Text of a storage image argument.
@@ -1811,7 +1933,7 @@ msl_expr :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 		case .Shared:
 			sp, _ := msl_sh_path(m, id)
 			return msl_sh_read(m, sp, "")
-		case .Local, .Param, .Channel, .Buffer, .Storage_Image, .Push_Block, .Push_Ptr:
+		case .Local, .Param, .Channel, .Buffer, .Storage_Image, .Push_Block, .Push_Ptr, .Push_Texture, .Push_Sampler:
 		}
 		return fmt.aprintf("ok_%s", sym.name)
 	case .Convert:
@@ -2150,12 +2272,22 @@ msl_user_call :: proc(m: ^Msl, id: Expr_Id) -> string {
 		if i > 0 {
 			strings.write_string(&b, ", ")
 		}
-		if expr_type(u, a).base == .Sampler {
-			tex, smp := msl_sampler(m, a)
-			fmt.sbprintf(&b, "%s, %s", tex, smp)
+		at_arg := expr_type(u, a)
+		if is_handle(at_arg) {
+			strings.write_string(&b, msl_handle_u32(m, a))
 			continue
 		}
-		if expr_type(u, a).base == .Image {
+		if at_arg.base == .Sampler {
+			if u.layout == .Oplat {
+				tex, smp := msl_oplat_channel_u32(m, a)
+				fmt.sbprintf(&b, "%s, %s", tex, smp)
+			} else {
+				tex, smp := msl_sampler(m, a)
+				fmt.sbprintf(&b, "%s, %s", tex, smp)
+			}
+			continue
+		}
+		if at_arg.base == .Image {
 			strings.write_string(&b, msl_image(m, a))
 			continue
 		}
@@ -2401,7 +2533,7 @@ msl_builtin :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 	a := make([]string, len(args), context.temp_allocator)
 	for x, i in args {
 		at := expr_type(u, x)
-		if at.base != .Sampler && at.base != .Image {
+		if at.base != .Sampler && at.base != .Image && !is_handle(at) {
 			s := msl_expr(m, x)
 			if need_seq {
 				tmp := msl_temp(m, at)
@@ -2440,25 +2572,67 @@ msl_builtin :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 	case .Float_Bits_To_Int, .Float_Bits_To_Uint, .Int_Bits_To_Float, .Uint_Bits_To_Float:
 		return wrap_pre(pre[:], fmt.aprintf("as_type<%s>(%s)", msl_type(m, t), a[0]))
 	case .Texture_Lod, .Texture, .Texture_Grad:
-		tex, smp := msl_sampler(m, args[0])
-		if expr_type(u, args[0]) == T_SAMPLER_ARRAY {
-			extra := fmt.aprintf(", %s, %s", a[2], a[3]) if b == .Texture_Grad else fmt.aprintf(", %s", a[2])
-			return wrap_pre(pre[:], fmt.aprintf("%s(%s, %s, %s%s)", msl_array_helper(m, b), tex, smp, a[1], extra))
+		t0 := expr_type(u, args[0])
+		arrayed := t0 == T_SAMPLER_ARRAY || t0 == T_TEXTURE_2D_ARRAY
+		tex, smp: string
+		uv_i := 1
+		if u.layout == .Oplat {
+			if t0.base == .Texture {
+				tex = msl_oplat_tex_ref(msl_handle_u32(m, args[0]), arrayed)
+				smp = msl_oplat_smp_ref(msl_handle_u32(m, args[1]))
+				uv_i = 2
+			} else {
+				th, sh := msl_oplat_channel_u32(m, args[0])
+				tex = msl_oplat_tex_ref(th, arrayed)
+				smp = msl_oplat_smp_ref(sh)
+			}
+		} else {
+			tex, smp = msl_sampler(m, args[0])
+		}
+		if arrayed {
+			extra := fmt.aprintf(", %s, %s", a[uv_i + 1], a[uv_i + 2]) if b == .Texture_Grad else fmt.aprintf(", %s", a[uv_i + 1])
+			return wrap_pre(pre[:], fmt.aprintf("%s(%s, %s, %s%s)", msl_array_helper(m, b), tex, smp, a[uv_i], extra))
 		}
 		#partial switch b {
 		case .Texture_Lod:
-			return wrap_pre(pre[:], fmt.aprintf("%s.sample(%s, %s, level(%s))", tex, smp, a[1], a[2]))
+			return wrap_pre(pre[:], fmt.aprintf("%s.sample(%s, %s, level(%s))", tex, smp, a[uv_i], a[uv_i + 1]))
 		case .Texture:
-			return wrap_pre(pre[:], fmt.aprintf("%s.sample(%s, %s, bias(%s))", tex, smp, a[1], a[2]))
+			return wrap_pre(pre[:], fmt.aprintf("%s.sample(%s, %s, bias(%s))", tex, smp, a[uv_i], a[uv_i + 1]))
 		}
-		return wrap_pre(pre[:], fmt.aprintf("%s.sample(%s, %s, gradient2d(%s, %s))", tex, smp, a[1], a[2], a[3]))
+		return wrap_pre(pre[:], fmt.aprintf("%s.sample(%s, %s, gradient2d(%s, %s))", tex, smp, a[uv_i], a[uv_i + 1], a[uv_i + 2]))
 	case .Texel_Fetch:
-		tex, _ := msl_sampler(m, args[0])
-		k := Msl_Fetch.Array if expr_type(u, args[0]) == T_SAMPLER_ARRAY else (.Flip if PROFILE_RULES[u.profile].flip_y else .Plain)
+		t0 := expr_type(u, args[0])
+		arrayed := t0 == T_SAMPLER_ARRAY || t0 == T_TEXTURE_2D_ARRAY
+		tex: string
+		if u.layout == .Oplat {
+			th: string
+			if t0.base == .Texture {
+				th = msl_handle_u32(m, args[0])
+			} else {
+				th, _ = msl_oplat_channel_u32(m, args[0])
+			}
+			tex = msl_oplat_tex_ref(th, arrayed)
+		} else {
+			tex, _ = msl_sampler(m, args[0])
+		}
+		k := Msl_Fetch.Array if arrayed else (.Flip if PROFILE_RULES[u.profile].flip_y else .Plain)
 		return wrap_pre(pre[:], fmt.aprintf("%s(%s, %s, uint(%s))", msl_fetch_helper(m, k), tex, a[1], a[2]))
 	case .Texture_Size:
-		tex, _ := msl_sampler(m, args[0])
-		if expr_type(u, args[0]) == T_SAMPLER_ARRAY {
+		t0 := expr_type(u, args[0])
+		arrayed := t0 == T_SAMPLER_ARRAY || t0 == T_TEXTURE_2D_ARRAY
+		tex: string
+		if u.layout == .Oplat {
+			th: string
+			if t0.base == .Texture {
+				th = msl_handle_u32(m, args[0])
+			} else {
+				th, _ = msl_oplat_channel_u32(m, args[0])
+			}
+			tex = msl_oplat_tex_ref(th, arrayed)
+		} else {
+			tex, _ = msl_sampler(m, args[0])
+		}
+		if arrayed {
 			return wrap_pre(pre[:], fmt.aprintf("int3(%s.get_width(uint(%s)), %s.get_height(uint(%s)), %s.get_array_size())", tex, a[1], tex, a[1], tex))
 		}
 		return wrap_pre(pre[:], fmt.aprintf("int2(%s.get_width(uint(%s)), %s.get_height(uint(%s)))", tex, a[1], tex, a[1]))
