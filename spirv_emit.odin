@@ -498,11 +498,6 @@ emit_buf_lvalue :: proc(s: ^Spv, p: Buf_Path) -> Spv_Buf_LV {
 		}
 		base = binop_raw(s, .I_Add, t_uint, base, cu)
 	}
-	sym := u.syms[p.sym]
-	if sym.storage == .Push_Ptr {
-		buf_var := load_push_psb_ptr(s, s.members[p.sym], sym.readonly, sym.writeonly)
-		return {path = p, buf_var = buf_var, base_word = base, sc = SC_PHYSICAL_STORAGE_BUFFER, aligned = 4}
-	}
 	return {path = p, buf_var = s.sym_ids[p.sym], base_word = base, sc = SC_UNIFORM}
 }
 
@@ -538,13 +533,254 @@ store_buf_lvalue :: proc(s: ^Spv, blv: Spv_Buf_LV, val: u32) {
 // ---- expressions -----------------------------------------------------------------------
 
 @(private)
-load_push_psb_ptr :: proc(s: ^Spv, member_idx: u32, readonly := true, writeonly := false) -> u32 {
-	psb_ptr_ty := ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, psb_buffer_type(s, readonly, writeonly))
+Spv_Psb_LV :: struct {
+	ptr:     u32,
+	type:    Type,
+	swz:     [4]u8,
+	swz_len: int,
+}
+
+@(private)
+load_push_psb_ptr :: proc(s: ^Spv, member_idx: u32) -> u32 {
+	psb_ptr_ty := s.member_types[member_idx]
 	push_member_ptr := new_id(s)
 	inst(&s.body, .Access_Chain, ptr_type(s, SC_PUSH_CONSTANT, psb_ptr_ty), push_member_ptr, s.block_var, const_u32(s, member_idx))
 	psb_ptr := new_id(s)
 	inst(&s.body, .Load, psb_ptr_ty, psb_ptr, push_member_ptr)
 	return psb_ptr
+}
+
+@(private)
+emit_psb_clamped_index :: proc(s: ^Spv, expr: Expr_Id, limit: int) -> u32 {
+	u := s.u
+	ix := u.exprs[expr]
+	if ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
+		return const_u32(s, u32(clamp(int(ix.value), 0, limit - 1)))
+	}
+	t_int := type_id(s, T_INT)
+	ci := emit_expr(s, expr)
+	if expr_type(u, expr).base == .Uint {
+		ci = unop(s, .Bitcast, t_int, ci)
+	}
+	clamped := ext(s, t_int, .S_Clamp, ci, const_i32(s, 0), const_i32(s, i32(limit - 1)))
+	return unop(s, .Bitcast, type_id(s, T_UINT), clamped)
+}
+
+@(private)
+emit_psb_lvalue :: proc(s: ^Spv, id: Expr_Id) -> (lv: Spv_Psb_LV, ok: bool) {
+	u := s.u
+	steps := make([dynamic]Expr_Id, 0, 8, context.temp_allocator)
+	cur := id
+	root: Expr
+	for cur != 0 {
+		ce := u.exprs[cur]
+		if ce.kind == .Buffer_Load {
+			if u.syms[ce.sym].storage != .Push_Ptr {
+				return {}, false
+			}
+			root = ce
+			ok = true
+			break
+		}
+		if ce.kind == .Field || ce.kind == .Index {
+			append(&steps, cur)
+			cur = ce.a
+		} else {
+			return {}, false
+		}
+	}
+	if !ok {
+		return {}, false
+	}
+
+	t_uint := type_id(s, T_UINT)
+	psb_ptr := load_push_psb_ptr(s, s.members[root.sym])
+	elem_idx: u32
+	if ix := u.exprs[root.b]; ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
+		elem_idx = const_u32(s, u32(ix.value))
+	} else {
+		elem_idx = emit_expr(s, root.b)
+		if expr_type(u, root.b).base == .Int {
+			elem_idx = unop(s, .Bitcast, t_uint, elem_idx)
+		}
+	}
+
+	indices := make([dynamic]u32, 0, len(steps) + 2, context.temp_allocator)
+	append(&indices, const_u32(s, 0), elem_idx)
+	cur_t := ty(u, root.type)
+	swz: [4]u8
+	swz_len := 0
+
+	#reverse for step in steps {
+		se := u.exprs[step]
+		#partial switch se.kind {
+		case .Field:
+			if se.swizzle_len == 0 {
+				append(&indices, const_u32(s, u32(se.field)))
+				cur_t = ty(u, se.type)
+			} else if is_scalar(cur_t) {
+				swz = {}
+				swz_len = int(se.swizzle_len) if se.swizzle_len > 1 else 0
+			} else if se.swizzle_len == 1 {
+				c := int(se.swizzle[0])
+				comp := int(swz[c]) if swz_len > 0 else c
+				append(&indices, const_u32(s, u32(comp)))
+				swz_len = 0
+				cur_t = scalar_of(cur_t)
+			} else {
+				if swz_len == 0 {
+					swz = se.swizzle
+				} else {
+					composed: [4]u8
+					for k in 0 ..< int(se.swizzle_len) {
+						composed[k] = swz[se.swizzle[k]]
+					}
+					swz = composed
+				}
+				swz_len = int(se.swizzle_len)
+			}
+		case .Index:
+			if swz_len > 0 && is_scalar(cur_t) {
+				ix := u.exprs[se.b]
+				if ix.kind != .Int_Lit && ix.kind != .Uint_Lit {
+					emit_expr(s, se.b)
+				}
+				swz_len = 0
+			} else if swz_len > 0 {
+				ix := u.exprs[se.b]
+				if ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
+					c := clamp(int(ix.value), 0, swz_len - 1)
+					append(&indices, const_u32(s, u32(swz[c])))
+				} else {
+					cu := emit_psb_clamped_index(s, se.b, swz_len)
+					mapped := const_u32(s, u32(swz[0]))
+					for k in 1 ..< swz_len {
+						cond := binop_raw(s, .I_Equal, type_id(s, T_BOOL), cu, const_u32(s, u32(k)))
+						sel := new_id(s)
+						inst(&s.body, .Select, t_uint, sel, cond, const_u32(s, u32(swz[k])), mapped)
+						mapped = sel
+					}
+					append(&indices, mapped)
+				}
+				swz_len = 0
+				cur_t = scalar_of(cur_t)
+			} else {
+				limit := int(cur_t.array) if cur_t.array > 0 else (int(cur_t.cols) if is_matrix(cur_t) else int(cur_t.rows))
+				append(&indices, emit_psb_clamped_index(s, se.b, limit))
+				cur_t = ty(u, se.type)
+			}
+		}
+	}
+
+	ptr := new_id(s)
+	words := make([dynamic]u32, 0, len(indices) + 3, context.temp_allocator)
+	append(&words, ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, push_type_id(s, cur_t)), ptr, psb_ptr)
+	append(&words, ..indices[:])
+	inst_words(&s.body, .Access_Chain, words[:])
+	return {ptr = ptr, type = cur_t, swz = swz, swz_len = swz_len}, true
+}
+
+@(private)
+psb_load :: proc(s: ^Spv, ptr: u32, t: Type) -> u32 {
+	if t.array > 0 {
+		et := elem_type(t)
+		pt := ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, push_type_id(s, et))
+		parts := make([]u32, int(t.array), context.temp_allocator)
+		for &p, i in parts {
+			ep := new_id(s)
+			inst(&s.body, .Access_Chain, pt, ep, ptr, const_u32(s, u32(i)))
+			p = psb_load(s, ep, et)
+		}
+		return construct(s, type_id(s, t), ..parts)
+	}
+	if t.base == .Struct {
+		fields := struct_fields(s.u, t.strukt)
+		parts := make([]u32, len(fields), context.temp_allocator)
+		for f, i in fields {
+			ft := ty(s.u, f.type)
+			pt := ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, push_type_id(s, ft))
+			fp := new_id(s)
+			inst(&s.body, .Access_Chain, pt, fp, ptr, const_u32(s, u32(i)))
+			parts[i] = psb_load(s, fp, ft)
+		}
+		return construct(s, type_id(s, t), ..parts)
+	}
+	if is_matrix(t) {
+		ct := column_type(t)
+		pt := ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, type_id(s, ct))
+		cols: [4]u32
+		for c in 0 ..< int(t.cols) {
+			cp := new_id(s)
+			inst(&s.body, .Access_Chain, pt, cp, ptr, const_u32(s, u32(c)))
+			cols[c] = psb_load(s, cp, ct)
+		}
+		return construct(s, type_id(s, t), ..cols[:t.cols])
+	}
+	v := new_id(s)
+	inst(&s.body, .Load, type_id(s, t), v, ptr, MEM_ALIGNED, 4)
+	return v
+}
+
+@(private)
+load_psb_lvalue :: proc(s: ^Spv, lv: Spv_Psb_LV) -> u32 {
+	v := psb_load(s, lv.ptr, lv.type)
+	if lv.swz_len > 0 {
+		return swizzle_value(s, v, lv.type, lv.swz, lv.swz_len)
+	}
+	return v
+}
+
+@(private)
+psb_store :: proc(s: ^Spv, ptr: u32, t: Type, val: u32) {
+	if t.array > 0 {
+		et := elem_type(t)
+		et_id := type_id(s, et)
+		pt := ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, push_type_id(s, et))
+		for i in 0 ..< int(t.array) {
+			ep := new_id(s)
+			inst(&s.body, .Access_Chain, pt, ep, ptr, const_u32(s, u32(i)))
+			psb_store(s, ep, et, extract(s, et_id, val, u32(i)))
+		}
+		return
+	}
+	if t.base == .Struct {
+		for f, i in struct_fields(s.u, t.strukt) {
+			ft := ty(s.u, f.type)
+			pt := ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, push_type_id(s, ft))
+			fp := new_id(s)
+			inst(&s.body, .Access_Chain, pt, fp, ptr, const_u32(s, u32(i)))
+			psb_store(s, fp, ft, extract(s, type_id(s, ft), val, u32(i)))
+		}
+		return
+	}
+	if is_matrix(t) {
+		ct := column_type(t)
+		ct_id := type_id(s, ct)
+		pt := ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, ct_id)
+		for c in 0 ..< int(t.cols) {
+			cp := new_id(s)
+			inst(&s.body, .Access_Chain, pt, cp, ptr, const_u32(s, u32(c)))
+			psb_store(s, cp, ct, extract(s, ct_id, val, u32(c)))
+		}
+		return
+	}
+	inst(&s.body, .Store, ptr, val, MEM_ALIGNED, 4)
+}
+
+@(private)
+store_psb_lvalue :: proc(s: ^Spv, lv: Spv_Psb_LV, val: u32) {
+	if lv.swz_len == 0 || is_scalar(lv.type) {
+		psb_store(s, lv.ptr, lv.type, val)
+		return
+	}
+	sc := scalar_of(lv.type)
+	st := type_id(s, sc)
+	pt := ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, st)
+	for k in 0 ..< lv.swz_len {
+		cp := new_id(s)
+		inst(&s.body, .Access_Chain, pt, cp, lv.ptr, const_u32(s, u32(lv.swz[k])))
+		inst(&s.body, .Store, cp, extract(s, st, val, u32(k)), MEM_ALIGNED, 4)
+	}
 }
 
 @(private)
@@ -573,12 +809,19 @@ emit_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 		}
 		if u.layout == .Oplat && (st == .Uniform || st == .Builtin_Uniform) {
 			psb_ptr := load_push_psb_ptr(s, 0)
-			return buffer_value(s, psb_ptr, t, const_u32(s, 0), u.syms[e.sym].index / 4, SC_PHYSICAL_STORAGE_BUFFER, 4)
+			fi := oplat_uniform_field_index(s, u.syms[e.sym].index)
+			ptr := new_id(s)
+			inst(&s.body, .Access_Chain, ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, push_type_id(s, t)), ptr, psb_ptr, const_u32(s, 0), const_u32(s, 0), const_u32(s, fi))
+			return psb_load(s, ptr, t)
 		}
 		return load_lvalue(s, emit_lvalue(s, id))
 	case .Convert:
 		return convert(s, emit_expr(s, e.a), expr_type(u, e.a), t)
 	case .Buffer_Load:
+		if u.syms[e.sym].storage == .Push_Ptr {
+			plv, _ := emit_psb_lvalue(s, id)
+			return load_psb_lvalue(s, plv)
+		}
 		t_uint := type_id(s, T_UINT)
 		idx := emit_expr(s, e.b)
 		if expr_type(u, e.b).base == .Int {
@@ -586,11 +829,6 @@ emit_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 		}
 		stride := buf_stride(u, t)
 		base := binop_raw(s, .I_Mul, t_uint, idx, const_u32(s, u32(stride / 4)))
-		if u.syms[e.sym].storage == .Push_Ptr {
-			sym := u.syms[e.sym]
-			psb_ptr := load_push_psb_ptr(s, s.members[e.sym], sym.readonly, sym.writeonly)
-			return buffer_value(s, psb_ptr, t, base, 0, SC_PHYSICAL_STORAGE_BUFFER, 4)
-		}
 		return buffer_value(s, s.sym_ids[e.sym], t, base, 0)
 	case .Comma:
 		emit_expr(s, e.a)
@@ -623,6 +861,16 @@ emit_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 		b := emit_expr(s, e.b)
 		return binop(s, e.op, a, expr_type(u, e.a), b, expr_type(u, e.b), t)
 	case .Assign:
+		if plv, is_psb := emit_psb_lvalue(s, e.a); is_psb {
+			v := emit_expr(s, e.b)
+			if e.op != .Eq {
+				old := load_psb_lvalue(s, plv)
+				lt := expr_type(u, e.a)
+				v = binop(s, compound_op(e.op), old, lt, v, expr_type(u, e.b), lt)
+			}
+			store_psb_lvalue(s, plv, v)
+			return v
+		}
 		if bp, is_buf := buf_path(u, e.a); is_buf {
 			blv := emit_buf_lvalue(s, bp)
 			v := emit_expr(s, e.b)
@@ -644,6 +892,13 @@ emit_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 		store_lvalue(s, lv, v)
 		return v
 	case .Pre_Inc, .Pre_Dec, .Post_Inc, .Post_Dec:
+		if plv, is_psb := emit_psb_lvalue(s, e.a); is_psb {
+			old := load_psb_lvalue(s, plv)
+			inc := e.kind == .Pre_Inc || e.kind == .Post_Inc
+			nv := binop(s, .Plus if inc else .Minus, old, t, const_of(s, t.base, 1), scalar_of(t), t)
+			store_psb_lvalue(s, plv, nv)
+			return nv if e.kind == .Pre_Inc || e.kind == .Pre_Dec else old
+		}
 		if bp, is_buf := buf_path(u, e.a); is_buf {
 			blv := emit_buf_lvalue(s, bp)
 			old := load_buf_lvalue(s, blv)
@@ -684,18 +939,18 @@ emit_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 			if sym.storage == .Uniform || sym.storage == .Builtin_Uniform {
 				at := ty(u, sym.type)
 				if at.array > 0 {
-					t_uint := type_id(s, T_UINT)
-					idx := emit_expr(s, e.b)
-					if expr_type(u, e.b).base == .Int {
-						idx = unop(s, .Bitcast, t_uint, idx)
-					}
 					et := elem_type(at)
-					step := buf_stride(u, et) / 4
-					base := idx if step == 1 else binop_raw(s, .I_Mul, t_uint, idx, const_u32(s, u32(step)))
 					psb_ptr := load_push_psb_ptr(s, 0)
-					return buffer_value(s, psb_ptr, et, base, sym.index / 4, SC_PHYSICAL_STORAGE_BUFFER, 4)
+					fi := oplat_uniform_field_index(s, sym.index)
+					idx := emit_psb_clamped_index(s, e.b, int(at.array))
+					ptr := new_id(s)
+					inst(&s.body, .Access_Chain, ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, push_type_id(s, et)), ptr, psb_ptr, const_u32(s, 0), const_u32(s, 0), const_u32(s, fi), idx)
+					return psb_load(s, ptr, et)
 				}
 			}
+		}
+		if plv, is_psb := emit_psb_lvalue(s, id); is_psb {
+			return load_psb_lvalue(s, plv)
 		}
 		if addressable(u, id) {
 			return load_lvalue(s, emit_lvalue(s, id))
@@ -721,6 +976,9 @@ emit_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 		inst(&s.body, .Load, type_id(s, t), r, ptr)
 		return r
 	case .Field:
+		if plv, is_psb := emit_psb_lvalue(s, id); is_psb {
+			return load_psb_lvalue(s, plv)
+		}
 		if addressable(u, id) {
 			return load_lvalue(s, emit_lvalue(s, id))
 		}
@@ -829,9 +1087,8 @@ emit_oplat_sampled_image :: proc(s: ^Spv, tex_u32, smp_u32: u32, arrayed: bool) 
 @(private)
 emit_oplat_handle_u32_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 	if ref, ok := s.checked.oplat_handle_exprs[id]; ok && ref.ptr_sym != 0 {
-		sym := s.u.syms[ref.ptr_sym]
-		psb_ptr := load_push_psb_ptr(s, s.members[ref.ptr_sym], sym.readonly, sym.writeonly)
-		return buffer_value(s, psb_ptr, T_UINT, const_u32(s, 0), int(ref.offset) / 4, SC_PHYSICAL_STORAGE_BUFFER, 4)
+		plv, _ := emit_psb_lvalue(s, id)
+		return load_psb_lvalue(s, plv)
 	}
 	return emit_oplat_handle_u32(s, s.u.exprs[id].sym)
 }
@@ -883,6 +1140,8 @@ emit_user_call :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 	lvs := make([]LValue, len(args), context.temp_allocator)
 	buf_lvs := make([]Spv_Buf_LV, len(args), context.temp_allocator)
 	is_buf_lv := make([]bool, len(args), context.temp_allocator)
+	psb_lvs := make([]Spv_Psb_LV, len(args), context.temp_allocator)
+	is_psb_lv := make([]bool, len(args), context.temp_allocator)
 	for p, i in ps {
 		pt := ty(u, p.type)
 		switch {
@@ -904,7 +1163,15 @@ emit_user_call :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 			vals[i] = emit_expr(s, args[i])
 		case:
 			tmp := local_var(s, pt)
-			if bp, is_buf := buf_path(u, args[i]); is_buf {
+			if plv, is_psb := emit_psb_lvalue(s, args[i]); is_psb {
+				psb_lvs[i] = plv
+				is_psb_lv[i] = true
+				if p.qual == .Inout {
+					inst(&s.body, .Store, tmp, load_psb_lvalue(s, plv))
+				} else {
+					inst(&s.body, .Store, tmp, const_null(s, type_id(s, pt)))
+				}
+			} else if bp, is_buf := buf_path(u, args[i]); is_buf {
 				buf_lvs[i] = emit_buf_lvalue(s, bp)
 				is_buf_lv[i] = true
 				if p.qual == .Inout {
@@ -934,7 +1201,9 @@ emit_user_call :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 		if p.qual != .In && pt.base != .Sampler && pt.base != .Image {
 			v := new_id(s)
 			inst(&s.body, .Load, type_id(s, pt), v, temps[i])
-			if is_buf_lv[i] {
+			if is_psb_lv[i] {
+				store_psb_lvalue(s, psb_lvs[i], v)
+			} else if is_buf_lv[i] {
 				store_buf_lvalue(s, buf_lvs[i], v)
 			} else {
 				store_lvalue(s, lvs[i], v)
@@ -1296,7 +1565,9 @@ emit_atomic :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 	argx := args_of(u, id)
 	ptr: u32
 	pointee_uint := false
-	if bp, is_buf := buf_path(u, argx[0]); is_buf {
+	if plv, is_psb := emit_psb_lvalue(s, argx[0]); is_psb {
+		ptr = plv.ptr
+	} else if bp, is_buf := buf_path(u, argx[0]); is_buf {
 		blv := emit_buf_lvalue(s, bp)
 		w := blv.base_word
 		if bp.swz_len == 1 {

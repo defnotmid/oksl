@@ -294,6 +294,13 @@ Loop_Target :: struct {
 	continued:   bool,
 }
 
+@(private)
+Psb_Key :: struct {
+	elem:      Type,
+	readonly:  bool,
+	writeonly: bool,
+}
+
 // A place values can be loaded from or stored to.
 @(private)
 LValue :: struct {
@@ -345,9 +352,7 @@ Spv :: struct {
 	buffer_type:    u32,
 	rw_buffer_type: u32,
 	wo_buffer_type: u32,
-	psb_type:       u32,
-	psb_rw_type:    u32,
-	psb_wo_type:    u32,
+	psb_types:      map[Psb_Key]u32,
 	workgroup_size_id: u32,
 	// Member index of each user uniform symbol in the block.
 	members:     map[Sym_Id]u32,
@@ -386,6 +391,7 @@ emit_spirv :: proc(u: ^Unit, c: ^Checked) -> []u32 {
 	s.nulls = make(map[u32]u32)
 	s.members = make(map[Sym_Id]u32)
 	s.push_types = make(map[Type]u32)
+	s.psb_types = make(map[Psb_Key]u32)
 	s.loops = make([dynamic]Loop_Target)
 
 	inst(&s.caps, .Capability, 1) // Shader
@@ -985,42 +991,39 @@ wo_buffer_type :: proc(s: ^Spv) -> u32 {
 	return s.wo_buffer_type
 }
 
-// A PhysicalStorageBuffer words block: `struct { uint w[]; }`, Block +
-// Offset 0 + ArrayStride 4 (+ NonWritable / NonReadable).
+// A typed PhysicalStorageBuffer block: `struct { T w[]; }`, Block +
+// Offset 0 + ArrayStride buf_stride(u, T) (+ NonWritable / NonReadable).
 @(private)
-make_psb_type :: proc(s: ^Spv, type_name: string, dec := u32(0)) -> u32 {
-	words := new_id(s)
-	inst(&s.globals, .Type_Runtime_Array, words, type_id(s, T_UINT))
-	inst(&s.annotations, .Decorate, words, DEC_ARRAY_STRIDE, 4)
-	t := new_id(s)
-	inst(&s.globals, .Type_Struct, t, words)
-	inst(&s.annotations, .Decorate, t, DEC_BLOCK)
-	inst(&s.annotations, .Member_Decorate, t, 0, DEC_OFFSET, 0)
-	if dec != 0 {
-		inst(&s.annotations, .Member_Decorate, t, 0, dec)
+psb_block_type :: proc(s: ^Spv, elem_t: Type, readonly := true, writeonly := false) -> u32 {
+	et := elem_t
+	if et.array == 0 && et.base == .Struct && len(struct_fields(s.u, et.strukt)) == 0 {
+		et = T_UINT
 	}
-	name(s, t, type_name)
-	return t
-}
-
-@(private)
-psb_buffer_type :: proc(s: ^Spv, readonly := true, writeonly := false) -> u32 {
+	key := Psb_Key{elem = et, readonly = readonly, writeonly = writeonly}
+	if id, ok := s.psb_types[key]; ok {
+		return id
+	}
+	el_id := push_type_id(s, et)
+	arr := new_id(s)
+	inst(&s.globals, .Type_Runtime_Array, arr, el_id)
+	inst(&s.annotations, .Decorate, arr, DEC_ARRAY_STRIDE, u32(buf_stride(s.u, et)))
+	blk := new_id(s)
+	inst(&s.globals, .Type_Struct, blk, arr)
+	inst(&s.annotations, .Decorate, blk, DEC_BLOCK)
+	inst(&s.annotations, .Member_Decorate, blk, 0, DEC_OFFSET, 0)
 	if readonly {
-		if s.psb_type == 0 {
-			s.psb_type = make_psb_type(s, "Oksl_Psb_Words", DEC_NON_WRITABLE)
-		}
-		return s.psb_type
+		inst(&s.annotations, .Member_Decorate, blk, 0, DEC_NON_WRITABLE)
+	} else if writeonly {
+		inst(&s.annotations, .Member_Decorate, blk, 0, DEC_NON_READABLE)
 	}
-	if writeonly {
-		if s.psb_wo_type == 0 {
-			s.psb_wo_type = make_psb_type(s, "Oksl_Psb_Words_WO", DEC_NON_READABLE)
-		}
-		return s.psb_wo_type
+	if is_matrix(elem_type(et)) {
+		inst(&s.annotations, .Member_Decorate, blk, 0, DEC_COL_MAJOR)
+		inst(&s.annotations, .Member_Decorate, blk, 0, DEC_MATRIX_STRIDE, u32(odin_matrix_stride(elem_type(et))))
 	}
-	if s.psb_rw_type == 0 {
-		s.psb_rw_type = make_psb_type(s, "Oksl_Psb_Words_RW")
-	}
-	return s.psb_rw_type
+	tag := "RO" if readonly else ("WO" if writeonly else "RW")
+	name(s, blk, fmt.tprintf("Oksl_Psb_%s_%d", tag, len(s.psb_types)))
+	s.psb_types[key] = blk
+	return blk
 }
 
 // The value of type `t` at `word` words past word `base` of buffer `v`:
@@ -1232,7 +1235,7 @@ declare_push_block :: proc(s: ^Spv) {
 	for id in c.push.fields {
 		sym := s.u.syms[id]
 		if sym.storage == .Push_Ptr {
-			append(&member_types, ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, psb_buffer_type(s, sym.readonly, sym.writeonly)))
+			append(&member_types, ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, psb_block_type(s, ty(s.u, sym.type), sym.readonly, sym.writeonly)))
 		} else if sym.storage == .Push_Texture || sym.storage == .Push_Sampler || sym.storage == .Push_Image {
 			append(&member_types, type_id(s, T_UINT))
 		} else {
@@ -1262,6 +1265,17 @@ declare_push_block :: proc(s: ^Spv) {
 	inst(&s.globals, .Variable, ptr_type(s, SC_PUSH_CONSTANT, s.block_type), s.block_var, SC_PUSH_CONSTANT)
 	name(s, s.block_var, c.push.instance if c.push.instance != "" else "push_block")
 	append(&s.header, s.block_var)
+}
+
+@(private)
+oplat_uniform_field_index :: proc(s: ^Spv, offset: int) -> u32 {
+	st := s.checked.push.record_struct
+	for _, i in struct_fields(s.u, st) {
+		if odin_field_offset(s.u, st, i32(i)) == offset {
+			return u32(i)
+		}
+	}
+	return 0
 }
 
 // ---- functions -------------------------------------------------------------------------

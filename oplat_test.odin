@@ -3893,15 +3893,20 @@ void main() {
 	for f in ([6]Image_Format{.Rgba8, .Rgba16f, .Rgba32f, .R32f, .R32ui, .R32i}) {
 		testing.expectf(t, seen_img_fmts[f], "missing SPIR-V OpTypeImage format %v", f)
 	}
+	seen_ro, seen_rw, seen_wo := false, false, false
 	for id, nm in names {
-		if nm == "Oksl_Psb_Words" {
+		if strings.has_prefix(nm, "Oksl_Psb_RO_") {
+			seen_ro = true
 			testing.expect(t, psb_has_non_writable[id], "readonly PSB missing NonWritable")
-		} else if nm == "Oksl_Psb_Words_RW" {
+		} else if strings.has_prefix(nm, "Oksl_Psb_RW_") {
+			seen_rw = true
 			testing.expect(t, !psb_has_non_writable[id] && !psb_has_non_readable[id], "read-write PSB has unexpected access decoration")
-		} else if nm == "Oksl_Psb_Words_WO" {
+		} else if strings.has_prefix(nm, "Oksl_Psb_WO_") {
+			seen_wo = true
 			testing.expect(t, psb_has_non_readable[id], "writeonly PSB missing NonReadable")
 		}
 	}
+	testing.expect(t, seen_ro && seen_rw && seen_wo, "missing Oksl_Psb RO/RW/WO block type names")
 	testing.expect(t, has_mask_ffff, "missing 0xFFFF image handle mask in SPIR-V")
 	testing.expect(t, has_psb_aligned_load && has_psb_aligned_store, "missing Aligned 4 on PhysicalStorageBuffer load/store")
 
@@ -6837,6 +6842,142 @@ void main() {
 					px_x, py, comp, out_j[px], ref,
 				)
 			}
+		}
+	}
+}
+
+// Inspects PhysicalStorageBuffer OpLoad instructions in SPIR-V: confirms no Int64 capability,
+// and records the vector width (2, 3, or 4) of every vector OpLoad whose source is a PSB pointer.
+@(private = "file")
+spirv_psb_wide_loads :: proc(words: []u32) -> (has_int64: bool, widths: [5]int) {
+	vec_widths := make(map[u32]int, context.temp_allocator)
+	psb_ptr_types := make(map[u32]bool, context.temp_allocator)
+	psb_ptrs := make(map[u32]bool, context.temp_allocator)
+	i := 5
+	for i < len(words) {
+		wc := int(words[i] >> 16)
+		op := u16(words[i] & 0xffff)
+		if wc <= 0 {
+			break
+		}
+		switch op {
+		case 17: // OpCapability
+			if wc >= 2 && words[i + 1] == 11 { // Int64
+				has_int64 = true
+			}
+		case 23: // OpTypeVector id comp count
+			if wc >= 4 && words[i + 3] <= 4 {
+				vec_widths[words[i + 1]] = int(words[i + 3])
+			}
+		case 32: // OpTypePointer id sc base
+			if wc >= 4 && words[i + 2] == SC_PHYSICAL_STORAGE_BUFFER {
+				psb_ptr_types[words[i + 1]] = true
+			}
+		case 65: // OpAccessChain rtype rid base ...
+			if wc >= 4 && psb_ptr_types[words[i + 1]] {
+				psb_ptrs[words[i + 2]] = true
+			}
+		case 61: // OpLoad rtype rid ptr ...
+			if wc >= 4 && psb_ptrs[words[i + 3]] {
+				w := vec_widths[words[i + 1]]
+				if w >= 2 && w <= 4 {
+					widths[w] += 1
+				} else {
+					widths[1] += 1
+				}
+			}
+		}
+		i += wc
+	}
+	return
+}
+
+// Oplat SPIR-V emits single wide OpLoad Aligned 4 instructions through typed PhysicalStorageBuffer
+// blocks without Int64 capability across vertex, fragment, and compute stages.
+@(test)
+test_oplat_wide_psb_loads :: proc(t: ^testing.T) {
+	vert_src := `#version 300 es
+struct Vert { float tag; vec4 pos; vec3 nrm; vec2 uv; };
+push Push { readonly Vert* verts; readonly mat4* mats; int mat_idx; } u;
+layout(location = 0) out vec4 v_out;
+void main() {
+	int vid = gl_VertexID;
+	vec4 p = u.verts[vid].pos;
+	vec3 n = u.verts[vid].nrm;
+	vec2 uv = u.verts[vid].uv;
+	vec4 c1 = u.mats[u.mat_idx][1];
+	gl_Position = p + vec4(n, uv.x) + c1;
+	v_out = u.verts[vid].tag.xxxx + uv.xyxy;
+}`
+	frag_src := `#version 300 es
+precision highp float;
+struct Item { float tag; vec4 col; float mid; vec3 nrm; vec2 uv; float arr[4]; };
+struct Mat { texture2D tex; };
+push Push { readonly Item* items; readonly Mat* mat; readonly mat2* m2s; readonly mat3* m3s; readonly mat4* m4s; sampler smp; uint idx; } u;
+layout(location = 0) in vec4 v_out;
+out vec4 frag_col;
+void main() {
+	int i = int(gl_FragCoord.x) & 3;
+	int j = int(gl_FragCoord.y) & 3;
+	Item it = u.items[i];
+	vec3 rgb = u.items[i].col.rgb;
+	vec3 zyx = u.items[i].col.zyx;
+	float a = u.items[i].col.a;
+	vec2 nxy = u.items[i].nrm.xy;
+	float comp = u.items[i].col.xy[j & 1];
+	float arrv = u.items[i].arr[j];
+	vec4 tx = it.tag.xxxx + u.items[i].tag.xxxx;
+	vec2 c2 = u.m2s[i][1];
+	vec3 c3 = u.m3s[i][2];
+	mat3 m3w = u.m3s[0];
+	vec4 c4 = u.m4s[0][3];
+	vec4 smp_c = texture(u.mat[0].tex, u.smp, u.items[i].uv);
+	frag_col = vec4(rgb + zyx + m3w * c3, a + comp + arrv) + v_out + tx + vec4(c2, nxy) + c4 + smp_c;
+}`
+	comp_src := `#version 310 es
+layout(local_size_x = 4, local_size_y = 1) in;
+struct RW { vec4 v; int count; uint ucount; };
+push Push { readonly vec4* ro; RW* rw; writeonly vec4* wo; } u;
+void main() {
+	uint id = gl_GlobalInvocationID.x;
+	vec4 v = u.ro[id];
+	u.rw[id].v = v * 2.0;
+	u.wo[id] = u.rw[id].v;
+	u.wo[id + 1u].xw = v.yz;
+	atomicAdd(u.rw[id].count, 1);
+	atomicAdd(u.rw[id].ucount, 2u);
+}`
+
+	cases := [3]struct {
+		name:  string,
+		stage: Stage,
+		src:   string,
+		need:  [3]bool, // need vec2, vec3, vec4 wide PSB loads
+	}{
+		{"vert", .Vertex, vert_src, {true, true, true}},
+		{"frag", .Fragment, frag_src, {true, true, true}},
+		{"comp", .Compute, comp_src, {false, false, true}},
+	}
+	for c in cases {
+		m, errs, ok := compile(c.src, {profile = .Glsl, stage = c.stage, layout = .Oplat})
+		defer destroy(m)
+		testing.expectf(t, ok && len(errs) == 0, "%s: compile failed: %s", c.name, format_errors(errs, context.temp_allocator))
+		if !ok {
+			continue
+		}
+		expect_spirv_v13(t, c.name, m.spirv)
+		_, all_aligned := spirv_psb_loads_aligned(m.spirv)
+		testing.expectf(t, all_aligned, "%s: expected Aligned 4 on every PSB OpLoad", c.name)
+		has_i64, widths := spirv_psb_wide_loads(m.spirv)
+		testing.expectf(t, !has_i64, "%s: unexpected OpCapability Int64", c.name)
+		if c.need[0] {
+			testing.expectf(t, widths[2] > 0, "%s: expected wide vec2 PSB OpLoad, got %v", c.name, widths)
+		}
+		if c.need[1] {
+			testing.expectf(t, widths[3] > 0, "%s: expected wide vec3 PSB OpLoad, got %v", c.name, widths)
+		}
+		if c.need[2] {
+			testing.expectf(t, widths[4] > 0, "%s: expected wide vec4 PSB OpLoad, got %v", c.name, widths)
 		}
 	}
 }
