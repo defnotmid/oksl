@@ -1667,11 +1667,12 @@ test_oplat_rung2_layout_and_msl :: proc(t: ^testing.T) {
 	#assert(size_of(Outer) == 44 && align_of(Outer) == 4 && offset_of(Outer, in_s) == 4 && offset_of(Outer, tail) == 32)
 
 	Layout_Case :: struct {
-		name:     string,
-		src:      string,
-		want_sz:  int,
-		want_al:  int,
-		want_off: int,
+		name:      string,
+		src:       string,
+		want_sz:   int,
+		want_al:   int,
+		want_off:  int,
+		want_decl: string,
 	}
 	cases := [?]Layout_Case{
 		{
@@ -1681,6 +1682,7 @@ precision highp float;
 push PtrAfterFloat { float f; readonly float* p; } u;
 out vec4 c; void main() { c = vec4(u.f + u.p[0]); }`,
 			size_of(PtrAfterFloat), align_of(PtrAfterFloat), int(offset_of(PtrAfterFloat, p)),
+			"const device float* ok_p;",
 		},
 		{
 			"after_vec3",
@@ -1689,6 +1691,7 @@ precision highp float;
 push PtrAfterVec3 { vec3 v; readonly vec2* p; } u;
 out vec4 c; void main() { c = vec4(u.v, u.p[0].x); }`,
 			size_of(PtrAfterVec3), align_of(PtrAfterVec3), int(offset_of(PtrAfterVec3, p)),
+			"const device packed_float2* ok_p;",
 		},
 		{
 			"after_mat4",
@@ -1697,6 +1700,7 @@ precision highp float;
 push PtrAfterMat4 { mat4 m; readonly float* p; } u;
 out vec4 c; void main() { c = u.m[0] * u.p[0]; }`,
 			size_of(PtrAfterMat4), align_of(PtrAfterMat4), int(offset_of(PtrAfterMat4, p)),
+			"const device float* ok_p;",
 		},
 		{
 			"tail_pad",
@@ -1705,6 +1709,7 @@ precision highp float;
 push PtrTailPad { readonly float* p; float f; } u;
 out vec4 c; void main() { c = vec4(u.p[0], u.f, 0.0, 1.0); }`,
 			size_of(PtrTailPad), align_of(PtrTailPad), int(offset_of(PtrTailPad, p)),
+			"const device float* ok_p;",
 		},
 	}
 	for lc in cases {
@@ -1718,7 +1723,8 @@ out vec4 c; void main() { c = vec4(u.p[0], u.f, 0.0, 1.0); }`,
 			testing.expect_value(t, pf.kind, Push_Field_Kind.Pointer)
 			testing.expect_value(t, pf.offset, lc.want_off)
 			testing.expect_value(t, pf.size, 8)
-			testing.expect(t, strings.contains(m.msl, "const device uint* ok_p;"), lc.name)
+			testing.expect(t, strings.contains(m.msl, lc.want_decl), lc.name)
+			testing.expect(t, !strings.contains(m.msl, "const device uint*"), lc.name)
 		}
 		destroy(m)
 	}
@@ -1774,11 +1780,16 @@ void main() {
 		testing.expect(t, strings.contains(asserts, "#assert(offset_of(P, verts) == 64)"), asserts)
 		testing.expect(t, strings.contains(asserts, "#assert(size_of(Outer) == 44)"), asserts)
 
-		// MSL must declare const device uint* and use Odin stride (20/4 = 5u) and field offset (12/4 = 3u).
-		testing.expectf(t, strings.contains(ms.msl, "const device uint* ok_verts;"), "%s", ms.msl)
-		testing.expectf(t, strings.contains(ms.msl, "uint b = i * 5u;"), "%s", ms.msl)
-		testing.expectf(t, strings.contains(ms.msl, "as_type<float>(w[b + 3u])"), "%s", ms.msl)
+		// MSL must declare typed pointee structs with static_asserts and unpackers (no const device uint* or oksl_buffer_*).
+		testing.expectf(t, strings.contains(ms.msl, "const device oksl_push_Vertex* ok_verts;"), "%s", ms.msl)
+		testing.expectf(t, strings.contains(ms.msl, "const device oksl_push_Outer* ok_outers;"), "%s", ms.msl)
+		testing.expectf(t, strings.contains(ms.msl, "static_assert(sizeof(oksl_push_Vertex) == 20, \"\");"), "%s", ms.msl)
+		testing.expectf(t, strings.contains(ms.msl, "static_assert(alignof(oksl_push_Vertex) == 4, \"\");"), "%s", ms.msl)
+		testing.expectf(t, strings.contains(ms.msl, "static_assert(__builtin_offsetof(oksl_push_Vertex, ok_uv) == 12, \"\");"), "%s", ms.msl)
+		testing.expectf(t, strings.contains(ms.msl, "inline ok_Vertex oksl_unpack_Vertex(const device oksl_push_Vertex& p)"), "%s", ms.msl)
 		testing.expectf(t, strings.contains(ms.msl, "__builtin_offsetof(ok_P, ok_verts) == 64"), "%s", ms.msl)
+		testing.expectf(t, !strings.contains(ms.msl, "const device uint*"), "%s", ms.msl)
+		testing.expectf(t, !strings.contains(ms.msl, "oksl_buffer_verts"), "%s", ms.msl)
 	}
 }
 
@@ -2156,7 +2167,9 @@ void main() {
 				testing.expect(t, strings.contains(asserts, "#assert(offset_of(Oksl_Uniforms, u_arr) == 20)"), asserts)
 			}
 			testing.expect(t, !strings.contains(m_op.msl, "oksl_ur_"), m_op.msl)
-			testing.expect(t, strings.contains(m_op.msl, "u.ok_u["), m_op.msl)
+			testing.expect(t, strings.contains(m_op.msl, "const device oksl_push_Oksl_Uniforms* ok_u;"), m_op.msl)
+			testing.expect(t, strings.contains(m_op.msl, "u.ok_u->ok_u_scale"), m_op.msl)
+			testing.expect(t, !strings.contains(m_op.msl, "const device uint*"), m_op.msl)
 
 			// Populate both blocks identically and verify bit-identical VM parity in both JIT and interpreter.
 			rec_op := slice.to_bytes(make([]u32, (m_op.block_size + 3) / 4, context.temp_allocator))[:m_op.block_size]
@@ -3914,7 +3927,10 @@ void main() {
 	for sub in ([?]string{
 		"const device uint* ok_ro_src;",
 		"device uint* ok_wo_dst;",
-		"device uint* ok_rw_items;",
+		"device oksl_push_Item* ok_rw_items;",
+		"static_assert(sizeof(oksl_push_Item) == 24, \"\");",
+		"(device atomic_int*)&(u.ok_rw_items[0u].ok_si)",
+		"(device atomic_uint*)&(u.ok_rw_items[0u].ok_ui)",
 		"uint ok_dst_rgba8;",
 		"constant ok_AllCompute& u [[buffer(0)]]",
 		"constant Tables& tables [[buffer(1)]]",
@@ -6963,5 +6979,183 @@ void main() {
 		if c.need[2] {
 			testing.expectf(t, widths[4] > 0, "%s: expected wide vec4 PSB OpLoad, got %v", c.name, widths)
 		}
+	}
+}
+
+@(test)
+test_oplat_typed_msl_ptrs :: proc(t: ^testing.T) {
+	frag_struct_src := `#version 300 es
+precision highp float;
+struct Inner { vec3 p; mat3 m3; };
+struct Outer { float tag; Inner sub[2]; vec4 col; vec2 uv; float arr[4]; };
+struct Mat { texture2D tex; };
+push Push {
+	Inner inline_in;
+	readonly Outer* outers;
+	readonly Mat* mats;
+	readonly vec3* v3s;
+	sampler smp;
+} u;
+out vec4 frag_col;
+void main() {
+	int i = int(gl_FragCoord.x) & 3;
+	int j = int(gl_FragCoord.y) & 3;
+	Outer o = u.outers[i];
+	Inner sub0 = u.outers[i].sub[j & 1];
+	mat3 rm = u.outers[i].sub[0].m3;
+	vec3 rgb = u.outers[i].col.rgb;
+	float comp = u.outers[i].col.xy[j & 1];
+	float arrv = u.outers[i].arr[j];
+	vec3 v3 = u.v3s[i];
+	vec4 tx = texture(u.mats[0].tex, u.smp, u.outers[i].uv);
+	frag_col = vec4(rgb + sub0.p + rm * v3 + u.inline_in.p, comp + arrv + o.tag) + tx;
+}`
+	frag_vec_mat_src := `#version 300 es
+precision highp float;
+push Push {
+	readonly vec2* v2s;
+	readonly vec3* v3s;
+	readonly vec4* v4s;
+	readonly mat2* m2s;
+	readonly mat3* m3s;
+	readonly mat4* m4s;
+} u;
+out vec4 frag_col;
+void main() {
+	int i = int(gl_FragCoord.x) & 3;
+	vec2 v2 = u.v2s[i];
+	vec3 v3 = u.v3s[i];
+	vec4 v4 = u.v4s[i];
+	vec2 c2 = u.m2s[i][1];
+	vec3 c3 = u.m3s[i][2];
+	mat3 w3 = u.m3s[0];
+	vec4 c4 = u.m4s[0][3];
+	frag_col = vec4(w3 * (v3 + c3), 1.0) + vec4(v2, c2) + v4 + c4;
+}`
+	comp_src := `#version 310 es
+layout(local_size_x = 4, local_size_y = 1) in;
+struct RW { vec4 v; ivec4 iv; mat3 m; int count; uint ucount; };
+push Push { readonly vec4* ro; RW* rw; writeonly vec4* wo; } u;
+void bump(inout vec4 x, out vec2 y) {
+	x += vec4(1.0);
+	y = x.zw;
+}
+void main() {
+	uint id = gl_GlobalInvocationID.x;
+	vec4 v = u.ro[id];
+	u.rw[id].v = v * 2.0;
+	u.rw[id].v += vec4(0.5);
+	u.rw[id].m[1] = v.xyz;
+	vec2 out2;
+	bump(u.rw[id].v, out2);
+	u.wo[id] = u.rw[id].v + out2.xyxy;
+	u.wo[id + 1u].xw = v.yz;
+	u.rw[id].count++;
+	atomicAdd(u.rw[id].count, 1);
+	atomicAdd(u.rw[id].ucount, 2u);
+	atomicAdd(u.rw[id].iv.z, 3);
+}`
+	fixed_src := `uniform float u_gain;
+uniform vec4 u_tint[2];
+void mainImage(out vec4 c, in vec2 p) {
+	int i = int(p.x) & 1;
+	vec2 uv = p / iResolution.xy;
+	c = texture(iChannel0, uv) * u_gain + u_tint[i];
+}`
+	empty_fixed_src := `void mainImage(out vec4 c, in vec2 p) {
+	c = vec4(p, 0.0, 1.0);
+}`
+
+	fsm, fserrs, fsok := compile(frag_struct_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, fsok, "frag struct compile: %s", format_errors(fserrs, context.temp_allocator))
+	defer destroy(fsm)
+	if fsok {
+		for sub in ([?]string{
+			"inline float3x3 oksl_unpack_mat3(constant packed_float3* m)",
+			"inline float3x3 oksl_unpack_mat3(const device packed_float3* m)",
+			"inline ok_Inner oksl_unpack_Inner(constant oksl_push_Inner& p)",
+			"inline ok_Inner oksl_unpack_Inner(const device oksl_push_Inner& p)",
+			"inline ok_Outer oksl_unpack_Outer(const device oksl_push_Outer& p)",
+			"inline ok_Outer oksl_unpack_Outer(const device oksl_push_Outer& p)",
+			"const device oksl_push_Outer* ok_outers;",
+			"const device oksl_push_Mat* ok_mats;",
+			"const device packed_float3* ok_v3s;",
+			"oksl_unpack_mat3(u.ok_outers[",
+			"float3(u.ok_v3s[",
+		}) {
+			testing.expectf(t, strings.contains(fsm.msl, sub), "frag struct missing %q:\n%s", sub, fsm.msl)
+		}
+		for bad in ([?]string{"const device uint*", "oksl_buffer_", "as_type<float>(u.ok_"}) {
+			testing.expectf(t, !strings.contains(fsm.msl, bad), "frag struct unexpected %q", bad)
+		}
+	}
+
+	fm, ferrs, fok := compile(frag_vec_mat_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, fok, "frag vec/mat compile: %s", format_errors(ferrs, context.temp_allocator))
+	defer destroy(fm)
+	if fok {
+		for sub in ([?]string{
+			"struct oksl_push_mat3 {",
+			"packed_float3 c[3];",
+			"static_assert(sizeof(oksl_push_mat3) == 36, \"\");",
+			"static_assert(alignof(oksl_push_mat3) == 4, \"\");",
+			"inline float3x3 oksl_unpack_mat3(const device packed_float3* m)",
+			"const device packed_float2* ok_v2s;",
+			"const device packed_float3* ok_v3s;",
+			"const device packed_float4* ok_v4s;",
+			"const device float2x2* ok_m2s;",
+			"const device oksl_push_mat3* ok_m3s;",
+			"const device float4x4* ok_m4s;",
+		}) {
+			testing.expectf(t, strings.contains(fm.msl, sub), "frag vec/mat missing %q:\n%s", sub, fm.msl)
+		}
+		for bad in ([?]string{"const device uint*", "oksl_buffer_", "as_type<float>(u.ok_"}) {
+			testing.expectf(t, !strings.contains(fm.msl, bad), "frag vec/mat unexpected %q", bad)
+		}
+	}
+
+	cm, cerrs, cok := compile(comp_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, cok, "comp compile: %s", format_errors(cerrs, context.temp_allocator))
+	defer destroy(cm)
+	if cok {
+		for sub in ([?]string{
+			"const device packed_float4* ok_ro;",
+			"device oksl_push_RW* ok_rw;",
+			"device packed_float4* ok_wo;",
+			"static_assert(sizeof(oksl_push_RW) == 76, \"\");",
+			"static_assert(alignof(oksl_push_RW) == 4, \"\");",
+			"(device atomic_int*)&(u.ok_rw[",
+			"(device atomic_uint*)&(u.ok_rw[",
+			"packed_float3(",
+		}) {
+			testing.expectf(t, strings.contains(cm.msl, sub), "comp missing %q:\n%s", sub, cm.msl)
+		}
+		for bad in ([?]string{"const device uint*", "device uint*", "oksl_buffer_"}) {
+			testing.expectf(t, !strings.contains(cm.msl, bad), "comp unexpected %q", bad)
+		}
+	}
+
+	stm, sterrs, stok := compile(fixed_src, {profile = .Shadertoy, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, stok, "shadertoy compile: %s", format_errors(sterrs, context.temp_allocator))
+	defer destroy(stm)
+	if stok {
+		for sub in ([?]string{
+			"struct oksl_push_Oksl_Uniforms {",
+			"const device oksl_push_Oksl_Uniforms* ok_u;",
+			"u.ok_u->ok_u_gain",
+			"float4(u.ok_u->ok_u_tint[",
+			"float3(u.ok_u->ok_iResolution)",
+		}) {
+			testing.expectf(t, strings.contains(stm.msl, sub), "shadertoy missing %q:\n%s", sub, stm.msl)
+		}
+		testing.expect(t, !strings.contains(stm.msl, "const device uint*"), "shadertoy unexpected const device uint*")
+	}
+
+	em, eerrs, eok := compile(empty_fixed_src, {profile = .Shadertoy, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, eok, "empty fixed compile: %s", format_errors(eerrs, context.temp_allocator))
+	defer destroy(em)
+	if eok {
+		testing.expect(t, strings.contains(em.msl, "const device oksl_push_Oksl_Uniforms* ok_u;"), em.msl)
+		testing.expect(t, !strings.contains(em.msl, "const device uint*"), "empty fixed unexpected const device uint*")
 	}
 }

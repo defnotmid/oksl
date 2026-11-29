@@ -253,14 +253,6 @@ emit_msl :: proc(u: ^Unit, c: ^Checked) -> string {
 			emit_buffer_load(&m, b)
 		}
 	}
-	if u.layout == .Oplat && !c.push.fixed_rule {
-		for sid in c.push.fields {
-			sym := u.syms[sid]
-			if sym.storage == .Push_Ptr && !sym.writeonly {
-				emit_buffer_load(&m, sid)
-			}
-		}
-	}
 	for f in c.funcs {
 		if f != c.entry {
 			emit_msl_function(&m, f)
@@ -519,10 +511,28 @@ emit_uniform_struct :: proc(m: ^Msl, out: ^strings.Builder) {
 // ---- push block (Layout.Oplat) ---------------------------------------------------------
 
 @(private)
+msl_push_ptr_pointee_type :: proc(u: ^Unit, t: Type) -> string {
+	if t.base == .Struct {
+		return fmt.aprintf("oksl_push_%s", u.structs[t.strukt].name)
+	}
+	if is_matrix(t) {
+		if t.cols == 3 && t.rows == 3 {
+			return "oksl_push_mat3"
+		}
+		return fmt.aprintf("float%dx%d", t.cols, t.rows)
+	}
+	sb := msl_scalar(t.base)
+	if t.rows > 1 {
+		return fmt.aprintf("packed_%s%d", sb, t.rows)
+	}
+	return sb
+}
+
+@(private)
 msl_push_field_decl :: proc(out: ^strings.Builder, u: ^Unit, name: string, t: Type, is_ptr := false, readonly := true) {
 	if is_ptr {
-		qual := "const device uint*" if readonly else "device uint*"
-		fmt.sbprintf(out, "\t%s ok_%s;\n", qual, name)
+		qual := "const device" if readonly else "device"
+		fmt.sbprintf(out, "\t%s %s* ok_%s;\n", qual, msl_push_ptr_pointee_type(u, t), name)
 		return
 	}
 	if is_handle(t) || t.base == .Image {
@@ -621,8 +631,11 @@ emit_push_struct :: proc(m: ^Msl, out: ^strings.Builder) {
 		strings.write_string(out, "};\n\n")
 	}
 
-	seen_structs := make([]bool, len(u.structs), context.temp_allocator)
-	has_mat3 := false
+	seen_const := make([]bool, len(u.structs), context.temp_allocator)
+	seen_dev := make([]bool, len(u.structs), context.temp_allocator)
+	has_mat3_const := false
+	has_mat3_dev := false
+	has_ptr_mat3 := false
 	scan_push :: proc(u: ^Unit, t: Type, seen: []bool, has_mat3: ^bool) {
 		if t.array > 0 {
 			scan_push(u, elem_type(t), seen, has_mat3)
@@ -645,22 +658,44 @@ emit_push_struct :: proc(m: ^Msl, out: ^strings.Builder) {
 		}
 	}
 	for sid in c.push.fields {
-		if u.syms[sid].storage != .Push_Field {
-			continue
+		sym := u.syms[sid]
+		st := sym_type(u, sid)
+		if sym.storage == .Push_Field {
+			scan_push(u, st, seen_const, &has_mat3_const)
+		} else if sym.storage == .Push_Ptr {
+			if !sym.writeonly {
+				scan_push(u, st, seen_dev, &has_mat3_dev)
+			} else {
+				// Still emit the pointee struct definition even for writeonly pointers.
+				dummy := false
+				scan_push(u, st, seen_dev, &dummy)
+			}
+			if is_matrix(st) && st.cols == 3 && st.rows == 3 {
+				has_ptr_mat3 = true
+			}
 		}
-		scan_push(u, sym_type(u, sid), seen_structs, &has_mat3)
 	}
-	if has_mat3 {
+	if has_ptr_mat3 {
+		strings.write_string(out, "struct oksl_push_mat3 {\n\tpacked_float3 c[3];\n};\nstatic_assert(sizeof(oksl_push_mat3) == 36, \"\");\nstatic_assert(alignof(oksl_push_mat3) == 4, \"\");\n\n")
+	}
+	if has_mat3_const {
 		strings.write_string(out, "inline float3x3 oksl_unpack_mat3(constant packed_float3* m) {\n\treturn float3x3(float3(m[0]), float3(m[1]), float3(m[2]));\n}\n\n")
+	}
+	if has_mat3_dev {
+		strings.write_string(out, "inline float3x3 oksl_unpack_mat3(const device packed_float3* m) {\n\treturn float3x3(float3(m[0]), float3(m[1]), float3(m[2]));\n}\n\n")
 	}
 
 	for sd, st_idx in u.structs {
-		if !seen_structs[st_idx] {
+		if !seen_const[st_idx] && !seen_dev[st_idx] {
 			continue
 		}
 		pname := fmt.tprintf("oksl_push_%s", sd.name)
-		st_size, st_align, _ := odin_layout(u, Type{base = .Struct, strukt = i32(st_idx)})
 		fields := struct_fields(u, i32(st_idx))
+		if len(fields) == 0 {
+			fmt.sbprintf(out, "struct %s {{\n\tuint _unused;\n}};\n\n", pname)
+			continue
+		}
+		st_size, st_align, _ := odin_layout(u, Type{base = .Struct, strukt = i32(st_idx)})
 		fmt.sbprintf(out, "struct %s {{\n", pname)
 		cur := 0
 		pad := 0
@@ -685,11 +720,21 @@ emit_push_struct :: proc(m: ^Msl, out: ^strings.Builder) {
 			off := odin_field_offset(u, i32(st_idx), i32(fi))
 			fmt.sbprintf(out, "static_assert(__builtin_offsetof(%s, ok_%s) == %d, \"\");\n", pname, f.name, off)
 		}
+		if i32(st_idx) == c.push.record_struct {
+			strings.write_string(out, "\n")
+			continue
+		}
 		parts := make([dynamic]string, 0, len(fields), context.temp_allocator)
 		for f in fields {
 			append(&parts, msl_push_unpack(m, fmt.aprintf("p.ok_%s", f.name), ty(u, f.type)))
 		}
-		fmt.sbprintf(out, "inline ok_%s oksl_unpack_%s(constant %s& p) {{\n\treturn ok_%s{{%s}};\n}}\n\n", sd.name, sd.name, pname, sd.name, strings.join(parts[:], ", "))
+		body := strings.join(parts[:], ", ")
+		if seen_const[st_idx] {
+			fmt.sbprintf(out, "inline ok_%s oksl_unpack_%s(constant %s& p) {{\n\treturn ok_%s{{%s}};\n}}\n\n", sd.name, sd.name, pname, sd.name, body)
+		}
+		if seen_dev[st_idx] {
+			fmt.sbprintf(out, "inline ok_%s oksl_unpack_%s(const device %s& p) {{\n\treturn ok_%s{{%s}};\n}}\n\n", sd.name, sd.name, pname, sd.name, body)
+		}
 	}
 
 	fmt.sbprintf(out, "struct ok_%s {{\n", c.push.name)
@@ -757,6 +802,16 @@ uniform_member_name :: proc(sym: Symbol, layout := Layout.Sdl_Gpu) -> string {
 	return fmt.aprintf("ok_%s", sym.name)
 }
 
+@(private)
+msl_oplat_record_field :: proc(u: ^Unit, st: i32, offset: int) -> string {
+	for f, fi in struct_fields(u, st) {
+		if odin_field_offset(u, st, i32(fi)) == offset {
+			return f.name
+		}
+	}
+	return ""
+}
+
 // How to read uniform `sym` as a value of its GLSL type, and element `i`
 // of a uniform array (`idx` is the index expression text, or `const_idx >= 0`).
 @(private)
@@ -764,24 +819,19 @@ uniform_read :: proc(m: ^Msl, sym: Symbol, idx: string = "", const_idx := -1) ->
 	t := ty(m.u, sym.type)
 	name := uniform_member_name(sym, m.u.layout)
 	if m.c.push.fixed_rule {
-		base_word := sym.index / 4
+		fname := msl_oplat_record_field(m.u, m.c.push.record_struct, sym.index)
 		if t.array > 0 {
 			if idx == "" && const_idx < 0 {
 				return fmt.aprintf("oksl_array_%s(u)", name)
 			}
 			et := elem_type(t)
-			step := buf_stride(m.u, et) / 4
 			if const_idx >= 0 {
-				return msl_buf_read_at(m, "u.ok_u", "", et, base_word + const_idx * step)
+				ci := clamp(const_idx, 0, int(t.array) - 1)
+				return msl_push_unpack(m, fmt.aprintf("u.ok_u->ok_%s[%d]", fname, ci), et)
 			}
-			if et.rows == 1 {
-				base := fmt.aprintf("uint(%s)", idx) if step == 1 else fmt.aprintf("uint(%s) * %du", idx, step)
-				return msl_buf_read_at(m, "u.ok_u", base, et, base_word)
-			}
-			b := msl_temp(m, T_UINT)
-			return fmt.aprintf("((%s = %du + uint(%s) * %du), %s)", b, base_word, idx, step, msl_buf_read_at(m, "u.ok_u", b, et, 0))
+			return msl_push_unpack(m, fmt.aprintf("u.ok_u->ok_%s[uint(clamp(int(%s), 0, %d))]", fname, idx, int(t.array) - 1), et)
 		}
-		return msl_buf_read_at(m, "u.ok_u", "", t, base_word)
+		return msl_push_unpack(m, fmt.aprintf("u.ok_u->ok_%s", fname), t)
 	}
 	ref := fmt.aprintf("u.%s", name)
 	elem := t
@@ -1507,7 +1557,9 @@ msl_sampler :: proc(m: ^Msl, id: Expr_Id) -> (tex, smp: string) {
 @(private)
 msl_handle_u32 :: proc(m: ^Msl, id: Expr_Id) -> string {
 	if ref, ok := m.c.oplat_handle_exprs[id]; ok && ref.ptr_sym != 0 {
-		return fmt.aprintf("u.ok_%s[%du]", m.u.syms[ref.ptr_sym].name, u32(ref.offset) / 4)
+		pre := make([dynamic]string, context.temp_allocator)
+		plv, _ := msl_ptr_prepare(m, id, &pre)
+		return wrap_pre(pre[:], msl_ptr_read(m, plv))
 	}
 	e := m.u.exprs[id]
 	sym := m.u.syms[e.sym]
@@ -1567,10 +1619,231 @@ msl_image :: proc(m: ^Msl, id: Expr_Id) -> string {
 }
 
 @(private)
+Msl_Ptr_LV :: struct {
+	ref:       string,
+	type:      Type,
+	swz:       [4]u8,
+	swz_len:   int,
+	is_packed: bool,
+	vec_ref:   string,
+	vec_idx:   string,
+}
+
+@(private)
+msl_ptr_clamped_index :: proc(m: ^Msl, expr: Expr_Id, limit: int, pre: ^[dynamic]string) -> string {
+	ix := m.u.exprs[expr]
+	if ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
+		return fmt.aprintf("%du", u32(clamp(int(ix.value), 0, limit - 1)))
+	}
+	itmp := msl_temp(m, T_UINT)
+	append(pre, fmt.aprintf("(%s = uint(clamp(int(%s), 0, %d)))", itmp, msl_expr(m, expr), limit - 1))
+	return itmp
+}
+
+@(private)
+msl_ptr_prepare :: proc(m: ^Msl, id: Expr_Id, pre: ^[dynamic]string) -> (lv: Msl_Ptr_LV, ok: bool) {
+	u := m.u
+	steps := make([dynamic]Expr_Id, 0, 8, context.temp_allocator)
+	cur := id
+	root: Expr
+	for cur != 0 {
+		ce := u.exprs[cur]
+		if ce.kind == .Buffer_Load {
+			if u.syms[ce.sym].storage != .Push_Ptr {
+				return {}, false
+			}
+			root = ce
+			ok = true
+			break
+		}
+		if ce.kind == .Field || ce.kind == .Index {
+			append(&steps, cur)
+			cur = ce.a
+		} else {
+			return {}, false
+		}
+	}
+	if !ok {
+		return {}, false
+	}
+
+	elem_idx: string
+	if ix := u.exprs[root.b]; ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
+		elem_idx = fmt.aprintf("%du", u32(ix.value))
+	} else {
+		etmp := msl_temp(m, T_UINT)
+		append(pre, fmt.aprintf("(%s = uint(%s))", etmp, msl_expr(m, root.b)))
+		elem_idx = etmp
+	}
+
+	cur_t := ty(u, root.type)
+	ref := fmt.aprintf("u.ok_%s[%s]", u.syms[root.sym].name, elem_idx)
+	if is_matrix(cur_t) && cur_t.cols == 3 && cur_t.rows == 3 {
+		ref = fmt.aprintf("%s.c", ref)
+	}
+	swz: [4]u8
+	swz_len := 0
+	is_packed := true
+	vec_ref := ""
+	vec_idx := ""
+
+	#reverse for step in steps {
+		se := u.exprs[step]
+		#partial switch se.kind {
+		case .Field:
+			if se.swizzle_len == 0 {
+				fname := struct_fields(u, cur_t.strukt)[se.field].name
+				ref = fmt.aprintf("%s.ok_%s", ref, fname)
+				cur_t = ty(u, se.type)
+				is_packed = true
+				vec_ref = ""
+				vec_idx = ""
+			} else if is_scalar(cur_t) {
+				swz = {}
+				swz_len = int(se.swizzle_len) if se.swizzle_len > 1 else 0
+			} else if se.swizzle_len == 1 {
+				c := int(se.swizzle[0])
+				comp := int(swz[c]) if swz_len > 0 else c
+				vec_ref = ref
+				vec_idx = fmt.aprintf("%du", comp)
+				ref = fmt.aprintf("%s[%d]", ref, comp)
+				swz_len = 0
+				cur_t = scalar_of(cur_t)
+				is_packed = true
+			} else {
+				if swz_len == 0 {
+					swz = se.swizzle
+				} else {
+					composed: [4]u8
+					for k in 0 ..< int(se.swizzle_len) {
+						composed[k] = swz[se.swizzle[k]]
+					}
+					swz = composed
+				}
+				swz_len = int(se.swizzle_len)
+			}
+		case .Index:
+			if swz_len > 0 && is_scalar(cur_t) {
+				ix := u.exprs[se.b]
+				if ix.kind != .Int_Lit && ix.kind != .Uint_Lit {
+					append(pre, fmt.aprintf("(void)(%s)", msl_expr(m, se.b)))
+				}
+				swz_len = 0
+			} else if swz_len > 0 {
+				ix := u.exprs[se.b]
+				idx_expr: string
+				if ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
+					c := clamp(int(ix.value), 0, swz_len - 1)
+					idx_expr = fmt.aprintf("%du", u32(swz[c]))
+				} else {
+					ctmp := msl_ptr_clamped_index(m, se.b, swz_len, pre)
+					mapped := fmt.aprintf("%du", swz[0])
+					for k in 1 ..< swz_len {
+						mapped = fmt.aprintf("(%s == %du ? %du : %s)", ctmp, k, swz[k], mapped)
+					}
+					mtmp := msl_temp(m, T_UINT)
+					append(pre, fmt.aprintf("(%s = %s)", mtmp, mapped))
+					idx_expr = mtmp
+				}
+				vec_ref = ref
+				vec_idx = idx_expr
+				ref = fmt.aprintf("%s[%s]", vec_ref, vec_idx)
+				swz_len = 0
+				cur_t = scalar_of(cur_t)
+				is_packed = true
+			} else {
+				limit := int(cur_t.array) if cur_t.array > 0 else (int(cur_t.cols) if is_matrix(cur_t) else int(cur_t.rows))
+				idx_s := msl_ptr_clamped_index(m, se.b, limit, pre)
+				if is_vector(cur_t) {
+					vec_ref = ref
+					vec_idx = idx_s
+					is_packed = true
+				} else if is_matrix(cur_t) {
+					is_packed = (cur_t.cols == 3 && cur_t.rows == 3)
+					vec_ref = ""
+					vec_idx = ""
+				} else {
+					is_packed = true
+					vec_ref = ""
+					vec_idx = ""
+				}
+				ref = fmt.aprintf("%s[%s]", ref, idx_s)
+				cur_t = ty(u, se.type)
+			}
+		}
+	}
+
+	return {ref = ref, type = cur_t, swz = swz, swz_len = swz_len, is_packed = is_packed, vec_ref = vec_ref, vec_idx = vec_idx}, true
+}
+
+@(private)
+msl_ptr_read :: proc(m: ^Msl, lv: Msl_Ptr_LV) -> string {
+	val := msl_push_unpack(m, lv.ref, lv.type) if (lv.is_packed || !is_vector(lv.type)) else lv.ref
+	if lv.swz_len == 0 {
+		return val
+	}
+	if is_scalar(lv.type) {
+		return fmt.aprintf("%s(%s)", msl_type(m, vec_type(lv.type.base, lv.swz_len)), val)
+	}
+	comps := "xyzw"
+	b := strings.builder_make(context.temp_allocator)
+	for k in 0 ..< lv.swz_len {
+		strings.write_byte(&b, comps[lv.swz[k]])
+	}
+	return fmt.aprintf("(%s).%s", val, strings.to_string(b))
+}
+
+@(private)
+msl_ptr_write_at :: proc(m: ^Msl, ref: string, t: Type, val_ref: string, post: ^[dynamic]string, is_packed := true) {
+	u := m.u
+	if t.array > 0 {
+		et := elem_type(t)
+		for k in 0 ..< int(t.array) {
+			msl_ptr_write_at(m, fmt.aprintf("%s[%d]", ref, k), et, fmt.aprintf("%s[%d]", val_ref, k), post, true)
+		}
+		return
+	}
+	if t.base == .Struct {
+		for f in struct_fields(u, t.strukt) {
+			ft := ty(u, f.type)
+			msl_ptr_write_at(m, fmt.aprintf("%s.ok_%s", ref, f.name), ft, fmt.aprintf("%s.ok_%s", val_ref, f.name), post, true)
+		}
+		return
+	}
+	if is_matrix(t) {
+		if t.cols == 3 && t.rows == 3 {
+			ct := column_type(t)
+			for c in 0 ..< 3 {
+				msl_ptr_write_at(m, fmt.aprintf("%s[%d]", ref, c), ct, fmt.aprintf("%s[%d]", val_ref, c), post, true)
+			}
+			return
+		}
+		append(post, fmt.aprintf("(%s = %s)", ref, val_ref))
+		return
+	}
+	if t.rows > 1 && is_packed {
+		append(post, fmt.aprintf("(%s = packed_%s%d(%s))", ref, msl_scalar(t.base), t.rows, val_ref))
+		return
+	}
+	append(post, fmt.aprintf("(%s = %s)", ref, val_ref))
+}
+
+@(private)
+msl_ptr_write :: proc(m: ^Msl, lv: Msl_Ptr_LV, val_var: string, post: ^[dynamic]string) {
+	if lv.swz_len == 0 || is_scalar(lv.type) {
+		msl_ptr_write_at(m, lv.ref, lv.type, val_var, post, lv.is_packed)
+		return
+	}
+	for k in 0 ..< lv.swz_len {
+		append(post, fmt.aprintf("(%s[%d] = %s[%d])", lv.ref, lv.swz[k], val_var, k))
+	}
+}
+
+@(private)
 msl_buf_prepare :: proc(m: ^Msl, p: Buf_Path, pre: ^[dynamic]string) -> (buf_ptr, base_var: string) {
 	u := m.u
 	sym := u.syms[p.sym]
-	buf_ptr = fmt.aprintf("u.ok_%s", sym.name) if sym.storage == .Push_Ptr else fmt.aprintf("oksl_buf_%s", sym.name)
+	buf_ptr = fmt.aprintf("oksl_buf_%s", sym.name)
 	base_var = msl_temp(m, T_UINT)
 	base_str := fmt.aprintf("uint(%s) * %du", msl_expr(m, p.elem_idx), p.stride_words)
 	if p.word_off != 0 {
@@ -1625,9 +1898,6 @@ msl_buf_read_at :: proc(m: ^Msl, buf_ptr, base_var: string, t: Type, word: int) 
 			append(&cols, msl_buf_read_at(m, buf_ptr, base_var, ct, word + c * step))
 		}
 		return fmt.aprintf("%s(%s)", msl_type(m, t), strings.join(cols[:], ", "))
-	}
-	if is_handle(t) {
-		return msl_buf_read_at(m, buf_ptr, base_var, T_UINT, word)
 	}
 	comps := make([dynamic]string, context.temp_allocator)
 	for i in 0 ..< int(t.rows) {
@@ -1995,9 +2265,13 @@ msl_expr :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 	case .None:
 		return ""
 	case .Buffer_Load:
+		if u.syms[e.sym].storage == .Push_Ptr {
+			pre := make([dynamic]string, context.temp_allocator)
+			plv, _ := msl_ptr_prepare(m, id, &pre)
+			return wrap_pre(pre[:], msl_ptr_read(m, plv))
+		}
 		n := u.syms[e.sym].name
-		ptr := fmt.aprintf("u.ok_%s", n) if u.syms[e.sym].storage == .Push_Ptr else fmt.aprintf("oksl_buf_%s", n)
-		return fmt.aprintf("oksl_buffer_%s(%s, uint(%s))", n, ptr, msl_expr(m, e.b))
+		return fmt.aprintf("oksl_buffer_%s(oksl_buf_%s, uint(%s))", n, n, msl_expr(m, e.b))
 	case .Int_Lit:
 		return "(-2147483647 - 1)" if i32(e.value) == min(i32) else fmt.aprintf("%d", i32(e.value))
 	case .Uint_Lit:
@@ -2051,8 +2325,19 @@ msl_expr :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 		}
 		return a
 	case .Pre_Inc, .Pre_Dec, .Post_Inc, .Post_Dec:
+		parts := make([dynamic]string, context.temp_allocator)
+		if plv, is_ptr := msl_ptr_prepare(m, e.a, &parts); is_ptr {
+			old_var := msl_temp(m, t)
+			new_var := msl_temp(m, t)
+			append(&parts, fmt.aprintf("(%s = %s)", old_var, msl_ptr_read(m, plv)))
+			inc := e.kind == .Pre_Inc || e.kind == .Post_Inc
+			one := "1.0f" if t.base == .Float else ("1u" if t.base == .Uint else "1")
+			append(&parts, fmt.aprintf("(%s = %s %s %s)", new_var, old_var, "+" if inc else "-", one))
+			msl_ptr_write(m, plv, new_var, &parts)
+			append(&parts, new_var if e.kind == .Pre_Inc || e.kind == .Pre_Dec else old_var)
+			return fmt.aprintf("(%s)", strings.join(parts[:], ", "))
+		}
 		if bp, is_buf := buf_path(u, e.a); is_buf {
-			parts := make([dynamic]string, context.temp_allocator)
 			buf_ptr, base_var := msl_buf_prepare(m, bp, &parts)
 			old_var := msl_temp(m, t)
 			new_var := msl_temp(m, t)
@@ -2065,7 +2350,6 @@ msl_expr :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 			return fmt.aprintf("(%s)", strings.join(parts[:], ", "))
 		}
 		if sp, is_sh := msl_sh_path(m, e.a); is_sh {
-			parts := make([dynamic]string, context.temp_allocator)
 			base_var := msl_sh_prepare(m, sp, &parts)
 			old_var := msl_temp(m, t)
 			new_var := msl_temp(m, t)
@@ -2097,8 +2381,24 @@ msl_expr :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 		}
 		return msl_binary(m, e.op, msl_expr(m, e.a), expr_type(u, e.a), msl_expr(m, e.b), expr_type(u, e.b))
 	case .Assign:
+		parts := make([dynamic]string, context.temp_allocator)
+		if plv, is_ptr := msl_ptr_prepare(m, e.a, &parts); is_ptr {
+			rhs := msl_expr(m, e.b)
+			val_var := msl_temp(m, t)
+			if e.op == .Eq {
+				append(&parts, fmt.aprintf("(%s = %s)", val_var, rhs))
+			} else {
+				ta, tb := expr_type(u, e.a), expr_type(u, e.b)
+				rhs_var := msl_temp(m, tb)
+				append(&parts, fmt.aprintf("(%s = %s)", rhs_var, rhs))
+				old_expr := msl_ptr_read(m, plv)
+				append(&parts, fmt.aprintf("(%s = %s)", val_var, msl_binary(m, compound_op(e.op), old_expr, ta, rhs_var, tb)))
+			}
+			msl_ptr_write(m, plv, val_var, &parts)
+			append(&parts, val_var)
+			return fmt.aprintf("(%s)", strings.join(parts[:], ", "))
+		}
 		if bp, is_buf := buf_path(u, e.a); is_buf {
-			parts := make([dynamic]string, context.temp_allocator)
 			buf_ptr, base_var := msl_buf_prepare(m, bp, &parts)
 			rhs := msl_expr(m, e.b)
 			val_var := msl_temp(m, t)
@@ -2116,7 +2416,6 @@ msl_expr :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 			return fmt.aprintf("(%s)", strings.join(parts[:], ", "))
 		}
 		if sp, is_sh := msl_sh_path(m, e.a); is_sh {
-			parts := make([dynamic]string, context.temp_allocator)
 			base_var := msl_sh_prepare(m, sp, &parts)
 			rhs := msl_expr(m, e.b)
 			val_var := msl_temp(m, t)
@@ -2134,7 +2433,6 @@ msl_expr :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 			return fmt.aprintf("(%s)", strings.join(parts[:], ", "))
 		}
 		if may_write(u, e.b) || may_write(u, e.a) {
-			parts := make([dynamic]string, context.temp_allocator)
 			lv := msl_lvalue(m, e.a, &parts)
 			ta, tb := expr_type(u, e.a), expr_type(u, e.b)
 			rhs_var := msl_temp(m, tb)
@@ -2173,6 +2471,10 @@ msl_expr :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 			base_var := msl_sh_prepare(m, sp, &pre)
 			return wrap_pre(pre[:], msl_sh_read(m, sp, base_var))
 		}
+		pre_ptr := make([dynamic]string, context.temp_allocator)
+		if plv, is_ptr := msl_ptr_prepare(m, id, &pre_ptr); is_ptr {
+			return wrap_pre(pre_ptr[:], msl_ptr_read(m, plv))
+		}
 		a := u.exprs[e.a]
 		if a.kind == .Ident && a.sym != 0 {
 			sym := u.syms[a.sym]
@@ -2206,6 +2508,10 @@ msl_expr :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 			pre := make([dynamic]string, context.temp_allocator)
 			base_var := msl_sh_prepare(m, sp, &pre)
 			return wrap_pre(pre[:], msl_sh_read(m, sp, base_var))
+		}
+		pre_ptr := make([dynamic]string, context.temp_allocator)
+		if plv, is_ptr := msl_ptr_prepare(m, id, &pre_ptr); is_ptr {
+			return wrap_pre(pre_ptr[:], msl_ptr_read(m, plv))
 		}
 		return msl_field(m, id, msl_expr(m, e.a))
 	case .Call:
@@ -2394,6 +2700,17 @@ msl_user_call :: proc(m: ^Msl, id: Expr_Id) -> string {
 			continue
 		}
 		pt := ty(u, ps[i].type)
+		if plv, is_ptr := msl_ptr_prepare(m, a, &pre); is_ptr {
+			tmp := msl_temp(m, pt)
+			if ps[i].qual == .Inout {
+				append(&pre, fmt.aprintf("(%s = %s)", tmp, msl_ptr_read(m, plv)))
+			} else {
+				append(&pre, fmt.aprintf("(%s = %s{{}})", tmp, msl_type(m, pt)))
+			}
+			msl_ptr_write(m, plv, tmp, &post)
+			strings.write_string(&b, tmp)
+			continue
+		}
 		if bp, is_buf := buf_path(u, a); is_buf {
 			buf_ptr, base_var := msl_buf_prepare(m, bp, &pre)
 			tmp := msl_temp(m, pt)
@@ -2750,7 +3067,13 @@ msl_atomic :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 	pre := make([dynamic]string, context.temp_allocator)
 	atom_t := "atomic_int" if t.base == .Int else "atomic_uint"
 	ptr_expr: string
-	if bp, is_buf := buf_path(u, args[0]); is_buf {
+	if plv, is_ptr := msl_ptr_prepare(m, args[0], &pre); is_ptr {
+		if plv.vec_ref != "" {
+			ptr_expr = fmt.aprintf("((device %s*)&(%s) + %s)", atom_t, plv.vec_ref, plv.vec_idx)
+		} else {
+			ptr_expr = fmt.aprintf("(device %s*)&(%s)", atom_t, plv.ref)
+		}
+	} else if bp, is_buf := buf_path(u, args[0]); is_buf {
 		buf_ptr, base_var := msl_buf_prepare(m, bp, &pre)
 		off := int(bp.swz[0]) if bp.swz_len == 1 else 0
 		elem := fmt.aprintf("%s[%s]", buf_ptr, base_var) if off == 0 else fmt.aprintf("%s[%s + %du]", buf_ptr, base_var, off)
