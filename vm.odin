@@ -1058,7 +1058,27 @@ VM_Buf_LV :: struct {
 }
 
 @(private)
-lower_buf_lvalue :: proc(l: ^Lower, p: Buf_Path) -> VM_Buf_LV {
+lower_buf_dyn :: proc(l: ^Lower, dyn: Buf_Dyn) -> i32 {
+	comp := lower_expr(l, dyn.expr)
+	clamped := alloc_slots(l, 1)
+	emit(l, .I_Fn3, k = int(Builtin.Clamp), dst = clamped, a = comp.slot, b = const_val(l, .Int, 0).slot, c = const_val(l, .Int, f64(dyn.limit - 1)).slot)
+	cu := clamped
+	if dyn.swz_len > 0 {
+		mapped := const_slot(l, u32(dyn.swz[0]))
+		for k in 1 ..< dyn.limit {
+			cond := alloc_slots(l, 1)
+			emit(l, .I_Eq, dst = cond, a = cu, b = const_slot(l, u32(k)))
+			sel := alloc_slots(l, 1)
+			emit(l, .Select, k = 1, dst = sel, a = const_slot(l, u32(dyn.swz[k])), b = mapped, c = cond)
+			mapped = sel
+		}
+		cu = mapped
+	}
+	return cu
+}
+
+@(private)
+lower_buf_lvalue :: proc(l: ^Lower, p: Buf_Path, snapshot := true) -> VM_Buf_LV {
 	u := l.u
 	sym := u.syms[p.sym]
 	buf_idx: int
@@ -1073,42 +1093,51 @@ lower_buf_lvalue :: proc(l: ^Lower, p: Buf_Path) -> VM_Buf_LV {
 	mark := l.next_slot
 	idx := lower_expr(l, p.elem_idx)
 	if len(p.dyns) == 0 {
-		idx = snapshot_val(l, idx, mark)
+		if snapshot {
+			idx = snapshot_val(l, idx, mark)
+		}
 		return {path = p, buf_idx = buf_idx, writable = writable, idx_slot = idx.slot, stride = i32(p.stride_words), word_off = p.word_off}
 	}
-	base := alloc_slots(l, 1)
-	emit(l, .I_Mul, dst = base, a = idx.slot, b = const_slot(l, u32(p.stride_words)))
-	if p.word_off != 0 {
-		sum := alloc_slots(l, 1)
-		emit(l, .I_Add, dst = sum, a = base, b = const_slot(l, u32(p.word_off)))
-		base = sum
+	cv, is_c := slot_const(l, idx.slot)
+	if is_c && len(p.dyns) == 1 {
+		off64 := u64(cv) * u64(p.stride_words) + u64(p.word_off)
+		if off64 <= u64(max(i32)) {
+			cu := lower_buf_dyn(l, p.dyns[0])
+			return {path = p, buf_idx = buf_idx, writable = writable, idx_slot = cu, stride = i32(p.dyns[0].stride), word_off = int(off64)}
+		}
+	}
+	base: i32
+	has_base: bool
+	if is_c {
+		if cv != 0 {
+			base = const_slot(l, cv * u32(p.stride_words))
+			has_base = true
+		}
+	} else if p.stride_words == 1 {
+		base = snapshot_val(l, idx, mark).slot
+		has_base = true
+	} else {
+		base = alloc_slots(l, 1)
+		emit(l, .I_Mul, dst = base, a = idx.slot, b = const_slot(l, u32(p.stride_words)))
+		has_base = true
 	}
 	for dyn in p.dyns {
-		comp := lower_expr(l, dyn.expr)
-		clamped := alloc_slots(l, 1)
-		emit(l, .I_Fn3, k = int(Builtin.Clamp), dst = clamped, a = comp.slot, b = const_val(l, .Int, 0).slot, c = const_val(l, .Int, f64(dyn.limit - 1)).slot)
-		cu := clamped
-		if dyn.swz_len > 0 {
-			mapped := const_slot(l, u32(dyn.swz[0]))
-			for k in 1 ..< dyn.limit {
-				cond := alloc_slots(l, 1)
-				emit(l, .I_Eq, dst = cond, a = cu, b = const_slot(l, u32(k)))
-				sel := alloc_slots(l, 1)
-				emit(l, .Select, k = 1, dst = sel, a = const_slot(l, u32(dyn.swz[k])), b = mapped, c = cond)
-				mapped = sel
-			}
-			cu = mapped
-		}
+		cu := lower_buf_dyn(l, dyn)
 		if dyn.stride != 1 {
 			scaled := alloc_slots(l, 1)
 			emit(l, .I_Mul, dst = scaled, a = cu, b = const_slot(l, u32(dyn.stride)))
 			cu = scaled
 		}
-		word := alloc_slots(l, 1)
-		emit(l, .I_Add, dst = word, a = base, b = cu)
-		base = word
+		if !has_base {
+			base = cu
+			has_base = true
+		} else {
+			word := alloc_slots(l, 1)
+			emit(l, .I_Add, dst = word, a = base, b = cu)
+			base = word
+		}
 	}
-	return {path = p, buf_idx = buf_idx, writable = writable, idx_slot = base, stride = 1, word_off = 0}
+	return {path = p, buf_idx = buf_idx, writable = writable, idx_slot = base, stride = 1, word_off = p.word_off}
 }
 
 @(private)
@@ -1119,9 +1148,28 @@ load_buf_lv :: proc(l: ^Lower, blv: VM_Buf_LV) -> Val {
 		buffer_loads(l, p.type, s, blv.idx_slot, blv.stride, blv.word_off, blv.buf_idx, blv.writable)
 		return {s, p.type}
 	}
+	consecutive := true
+	for k in 1 ..< p.swz_len {
+		if p.swz[k] != p.swz[0] + u8(k) {
+			consecutive = false
+			break
+		}
+	}
 	s := alloc_slots(l, p.swz_len)
+	if consecutive {
+		buffer_loads(l, p.type, s, blv.idx_slot, blv.stride, blv.word_off + int(p.swz[0]), blv.buf_idx, blv.writable)
+		return {s, p.type}
+	}
+	st := scalar_of(p.type)
+	loaded := [4]i32{-1, -1, -1, -1}
 	for k in 0 ..< p.swz_len {
-		emit(l, .Load_Buf, n = 1, k = blv.buf_idx, dst = s + i32(k), a = blv.idx_slot, b = blv.stride, c = i32(blv.word_off + int(p.swz[k])), d = 1 if blv.writable else 0)
+		c := p.swz[k]
+		if loaded[c] >= 0 {
+			emit(l, .Mov, n = 1, dst = s + i32(k), a = loaded[c])
+		} else {
+			buffer_loads(l, st, s + i32(k), blv.idx_slot, blv.stride, blv.word_off + int(c), blv.buf_idx, blv.writable)
+			loaded[c] = s + i32(k)
+		}
 	}
 	return {s, p.type}
 }
@@ -1615,20 +1663,8 @@ lower_expr :: proc(l: ^Lower, id: Expr_Id) -> Val {
 		v := lower_expr(l, e.a)
 		return convert_val(l, v, t)
 	case .Buffer_Load:
-		idx := lower_expr(l, e.b)
-		stride := buf_stride(u, t)
-		s := alloc_slots(l, cc(l, t))
-		buf_idx: int
-		writable := false
-		if u.syms[e.sym].storage == .Push_Ptr {
-			buf_idx = push_ptr_slot(u, l.checked, e.sym)
-			writable = !u.syms[e.sym].readonly
-		} else {
-			buf_idx = u.syms[e.sym].index
-			writable = !u.buffer_decls[l.checked.buffer_decls[buf_idx]].readonly
-		}
-		buffer_loads(l, t, s, idx.slot, i32(stride / 4), 0, buf_idx, writable)
-		return {s, t}
+		bp, _ := buf_path(u, id)
+		return load_buf_lv(l, lower_buf_lvalue(l, bp, snapshot = false))
 	case .Comma:
 		lower_expr(l, e.a)
 		return lower_expr(l, e.b)
@@ -1756,6 +1792,9 @@ lower_expr :: proc(l: ^Lower, id: Expr_Id) -> Val {
 		if addressable_vm(l, e.a) {
 			return load_lv(l, lower_lvalue(l, id))
 		}
+		if bp, is_buf := buf_path(u, id); is_buf {
+			return load_buf_lv(l, lower_buf_lvalue(l, bp, snapshot = false))
+		}
 		mark := l.next_slot
 		base := lower_expr(l, e.a)
 		if may_write(u, e.b) {
@@ -1783,6 +1822,9 @@ lower_expr :: proc(l: ^Lower, id: Expr_Id) -> Val {
 	case .Field:
 		if addressable_vm(l, e.a) {
 			return load_lv(l, lower_lvalue(l, id))
+		}
+		if bp, is_buf := buf_path(u, id); is_buf {
+			return load_buf_lv(l, lower_buf_lvalue(l, bp, snapshot = false))
 		}
 		base := lower_expr(l, e.a)
 		if e.swizzle_len > 0 {

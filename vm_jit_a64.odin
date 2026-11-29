@@ -15,6 +15,8 @@ import "core:math"
 //   x21 : [^]u8 masks (masks[1] = DISCARD, masks[2..] = saved masks)
 //   w22 : the live MASK_EXEC, 0..255 (loaded from ctx.lanes)
 //   x23 : ^Jit_A64_Tables
+//   x24 : optional high-slot base (slots + slot_hi_off)
+//   x25 : optional secondary high-slot base (slots + slot_hi2_off)
 // x16 and x17 are the emitter's address scratch (x17 for large offsets only).
 //
 // Floats follow NEON's own semantics where they differ from the
@@ -139,6 +141,8 @@ A64_Tex_Stub :: struct {
 Jit_Arch_Emitter :: struct {
 	unbound_tex:    [dynamic]A64_Tex_Stub,
 	load_buf_calls: [4][dynamic]int,
+	slot_hi_off:    i64,
+	slot_hi2_off:   i64,
 }
 
 @(private)
@@ -156,6 +160,8 @@ jit_arch_reset :: proc(e: ^Jit_Emitter) {
 	for i in 0 ..< 4 {
 		clear(&e.load_buf_calls[i])
 	}
+	e.slot_hi_off = 0
+	e.slot_hi2_off = 0
 }
 
 @(private)
@@ -222,6 +228,8 @@ when ODIN_OS == .Darwin {
 @(private) A_MASKS :: u8(21)
 @(private) A_EXEC :: u8(22)
 @(private) A_TAB :: u8(23)
+@(private) A_SLOTS_HI :: u8(24)
+@(private) A_SLOTS_HI2 :: u8(25)
 @(private) A_SP :: u8(31) // or wzr/xzr, by the instruction
 @(private) A_ZR :: u8(31)
 
@@ -447,21 +455,234 @@ a_mov_w :: proc(e: ^Jit_Emitter, w: u8, v: u32) {
 @(private) a_mov_ww :: #force_inline proc(e: ^Jit_Emitter, d, m: u8) {ai(e, 0x2a0003e0 | u32(m) << 16 | u32(d))}
 @(private) a_mov_xx :: #force_inline proc(e: ^Jit_Emitter, d, m: u8) {ai(e, 0xaa0003e0 | u32(m) << 16 | u32(d))}
 
+// Sets xd = x20 + off (off > 0) during function prologue setup.
+@(private)
+a_add_slot_base :: proc(e: ^Jit_Emitter, xd: u8, off: i64) {
+	uoff := u64(off)
+	if uoff < 4096 {
+		ai(e, 0x91000000 | u32(uoff) << 10 | u32(A_SLOTS) << 5 | u32(xd))
+		return
+	}
+	pages := uoff >> 12
+	if pages < 4096 {
+		ai(e, 0x91400000 | u32(pages) << 10 | u32(A_SLOTS) << 5 | u32(xd))
+		if lo := u32(uoff & 0xfff); lo != 0 {
+			ai(e, 0x91000000 | lo << 10 | u32(xd) << 5 | u32(xd))
+		}
+		return
+	}
+	a_mov_imm(e, xd, uoff)
+	ai(e, 0x8b000000 | u32(xd) << 16 | u32(A_SLOTS) << 5 | u32(xd)) // add xd, x20, xd
+}
+
+// Number of instructions a_mov_imm emits for v.
+@(private)
+a_mov_imm_insns :: proc "contextless" (v: u64) -> u64 {
+	insns := u64(1)
+	for hw in u32(1) ..< 4 {
+		if ((v >> (16 * hw)) & 0xffff) != 0 {
+			insns += 1
+		}
+	}
+	return insns
+}
+
+// Number of prologue instructions a_add_slot_base emits for off (> 0).
+@(private)
+a_add_slot_base_insns :: proc "contextless" (off: i64) -> u64 {
+	uoff := u64(off)
+	if uoff < 4096 {
+		return 1
+	}
+	if (uoff >> 12) < 4096 {
+		return 1 if (uoff & 0xfff) == 0 else 2
+	}
+	return a_mov_imm_insns(uoff) + 1
+}
+
+// Number of instructions a_pair_mem emits for slot using only base x20.
+@(private)
+a_slot_access_insns :: proc "contextless" (slot: int) -> u8 {
+	off := i64(slot) * 32
+	if off <= 1008 {
+		return 1 // ldp/stp q, q, [x20, #off]
+	}
+	if off + 16 <= 65520 {
+		return 2 // ldr/str q0 + ldr/str q1, [x20, #off]
+	}
+	page := off &~ 0xfff
+	rem := off & 0xfff
+	if (rem <= 1008 && (page >> 12) < 4096) || (rem >= 3072 && ((page + 4096) >> 12) < 4096) {
+		return 2 // add x17, x20, #page, lsl #12 + ldp/stp [x17, #rem]
+	}
+	if (page >> 12) < 4096 {
+		return 3 // add x17, x20, #page, lsl #12 + ldr/str q0 + ldr/str q1
+	}
+	return u8(a_mov_imm_insns(u64(off)) + 2)
+}
+
+// Picks the 64-slot base window [w, w+64) (base = (w + 32) * 32) maximizing net
+// instruction savings over current per-slot access costs:
+//   - [w, w + 64)   (`rel` in [-1024, +992])  -> 1 insn (ldp/stp q)
+//   - [w + 64, w + 2080) (`rel` in [1024, 65504]) -> <=2 insns (ldr/str q pair)
+// Returns (best_w, best_off > 0) when savings strictly exceed save/restore + setup.
+@(private)
+a_pick_slot_base :: proc(cnt: []u32, cur_cost: []u8, save_restore_insns: u64) -> (best_w: int, best_off: i64) {
+	n := len(cnt)
+	pref1 := make([]u64, n + 1, context.temp_allocator)
+	pref2 := make([]u64, n + 1, context.temp_allocator)
+	for s in 0 ..< n {
+		c := u64(cnt[s])
+		save1 := u64(cur_cost[s] - 1) if cur_cost[s] > 1 else 0
+		save2 := u64(cur_cost[s] - 2) if cur_cost[s] > 2 else 0
+		pref1[s + 1] = pref1[s] + c * save1
+		pref2[s + 1] = pref2[s] + c * save2
+	}
+	best_net := u64(0)
+	for w in 0 ..< n {
+		e1 := min(w + 64, n)
+		e2 := min(w + 2080, n)
+		saved := (pref1[e1] - pref1[w]) + (pref2[e2] - pref2[e1])
+		off := i64(w + 32) * 32
+		overhead := save_restore_insns + a_add_slot_base_insns(off)
+		if saved > overhead && saved - overhead > best_net {
+			best_net = saved - overhead
+			best_w = w
+			best_off = off
+		}
+	}
+	return
+}
+
+// Plans optional pinned high-slot base registers x24 (slot_hi_off) and x25
+// (slot_hi2_off) from the function's slot read/write frequencies in e.rw using
+// a single cost rule derived from a_pair_mem:
+//   - x24 has 0 callee-save overhead (widens str/ldr x23 to stp/ldp x23, x24)
+//     plus a_add_slot_base setup;
+//   - x25 has 2 callee-save overhead (str x25 + ldr x25) plus a_add_slot_base setup.
+@(private)
+a_plan_slot_bases :: proc(e: ^Jit_Emitter, p: ^Program, n_code: int) {
+	e.slot_hi_off = 0
+	e.slot_hi2_off = 0
+	if p.num_slots == 0 || n_code == 0 {
+		return
+	}
+	cnt := make([]u32, p.num_slots, context.temp_allocator)
+	for r in e.rw[:n_code] {
+		if r.writes.n > 0 {
+			for s in r.writes.start ..< r.writes.start + r.writes.n {
+				if s >= 0 && int(s) < p.num_slots {
+					cnt[s] += 1
+				}
+			}
+		}
+		for rd in r.reads {
+			if rd.n > 0 {
+				for s in rd.start ..< rd.start + rd.n {
+					if s >= 0 && int(s) < p.num_slots {
+						cnt[s] += 1
+					}
+				}
+			}
+		}
+	}
+
+	cur_cost := make([]u8, p.num_slots, context.temp_allocator)
+	for s in 0 ..< p.num_slots {
+		cur_cost[s] = a_slot_access_insns(s)
+	}
+
+	best_w, best_off := a_pick_slot_base(cnt, cur_cost, 0)
+	if best_off == 0 {
+		return
+	}
+	e.slot_hi_off = best_off
+
+	e1 := min(best_w + 64, p.num_slots)
+	e2 := min(best_w + 2080, p.num_slots)
+	for s in best_w ..< e1 {
+		cur_cost[s] = 1
+	}
+	for s in e1 ..< e2 {
+		if cur_cost[s] > 2 {
+			cur_cost[s] = 2
+		}
+	}
+
+	_, best2_off := a_pick_slot_base(cnt, cur_cost, 2)
+	if best2_off > 0 {
+		e.slot_hi2_off = best2_off
+	}
+}
+
 // A register pair r loaded from or stored to [base + off]: ldp or stp in
-// range, else two ldr or str with unsigned offsets, else through x17.
+// range (directly or via x24/x25 when base == x20), else two ldr or str
+// with unsigned offsets, else page-shifted add x17, else fallback add uxtx.
 @(private)
 a_pair_mem :: proc(e: ^Jit_Emitter, load: bool, r, base: u8, off: i64) {
 	q0, q1 := u32(2 * r), u32(2 * r + 1)
 	pair_op := u32(0xad400000) if load else 0xad000000
-	if off % 16 == 0 && off >= -1024 && off <= 1008 {
-		ai(e, pair_op | (u32(off / 16) & 0x7f) << 15 | q1 << 10 | u32(base) << 5 | q0)
-		return
-	}
-	if off % 16 == 0 && off >= 0 && off + 16 <= 65520 {
+	if off % 16 == 0 {
+		if off >= -1024 && off <= 1008 {
+			ai(e, pair_op | (u32(off / 16) & 0x7f) << 15 | q1 << 10 | u32(base) << 5 | q0)
+			return
+		}
+		if base == A_SLOTS && e.slot_hi_off > 0 {
+			rel := off - e.slot_hi_off
+			if rel >= -1024 && rel <= 1008 {
+				ai(e, pair_op | (u32(rel / 16) & 0x7f) << 15 | q1 << 10 | u32(A_SLOTS_HI) << 5 | q0)
+				return
+			}
+		}
+		if base == A_SLOTS && e.slot_hi2_off > 0 {
+			rel := off - e.slot_hi2_off
+			if rel >= -1024 && rel <= 1008 {
+				ai(e, pair_op | (u32(rel / 16) & 0x7f) << 15 | q1 << 10 | u32(A_SLOTS_HI2) << 5 | q0)
+				return
+			}
+		}
 		op := u32(0x3dc00000) if load else 0x3d800000
-		ai(e, op | u32(off / 16) << 10 | u32(base) << 5 | q0)
-		ai(e, op | u32(off / 16 + 1) << 10 | u32(base) << 5 | q1)
-		return
+		if off >= 0 && off + 16 <= 65520 {
+			ai(e, op | u32(off / 16) << 10 | u32(base) << 5 | q0)
+			ai(e, op | u32(off / 16 + 1) << 10 | u32(base) << 5 | q1)
+			return
+		}
+		if base == A_SLOTS && e.slot_hi_off > 0 {
+			rel := off - e.slot_hi_off
+			if rel >= 0 && rel + 16 <= 65520 {
+				ai(e, op | u32(rel / 16) << 10 | u32(A_SLOTS_HI) << 5 | q0)
+				ai(e, op | u32(rel / 16 + 1) << 10 | u32(A_SLOTS_HI) << 5 | q1)
+				return
+			}
+		}
+		if base == A_SLOTS && e.slot_hi2_off > 0 {
+			rel := off - e.slot_hi2_off
+			if rel >= 0 && rel + 16 <= 65520 {
+				ai(e, op | u32(rel / 16) << 10 | u32(A_SLOTS_HI2) << 5 | q0)
+				ai(e, op | u32(rel / 16 + 1) << 10 | u32(A_SLOTS_HI2) << 5 | q1)
+				return
+			}
+		}
+		if off >= 0 {
+			page := off &~ 0xfff
+			rem := off & 0xfff
+			if rem <= 1008 && (page >> 12) < 4096 {
+				ai(e, 0x91400000 | u32(page >> 12) << 10 | u32(base) << 5 | u32(A_X17))
+				ai(e, pair_op | (u32(rem / 16) & 0x7f) << 15 | q1 << 10 | u32(A_X17) << 5 | q0)
+				return
+			}
+			if rem >= 3072 && ((page + 4096) >> 12) < 4096 {
+				ai(e, 0x91400000 | u32((page + 4096) >> 12) << 10 | u32(base) << 5 | u32(A_X17))
+				ai(e, pair_op | (u32((rem - 4096) / 16) & 0x7f) << 15 | q1 << 10 | u32(A_X17) << 5 | q0)
+				return
+			}
+			if (page >> 12) < 4096 {
+				ai(e, 0x91400000 | u32(page >> 12) << 10 | u32(base) << 5 | u32(A_X17))
+				ai(e, op | u32(rem / 16) << 10 | u32(A_X17) << 5 | q0)
+				ai(e, op | u32(rem / 16 + 1) << 10 | u32(A_X17) << 5 | q1)
+				return
+			}
+		}
 	}
 	a_mov_imm(e, A_X17, u64(off))
 	// The extended-register add, whose Rn of 31 is sp (the shifted one's is xzr).
@@ -2187,20 +2408,37 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 	entry_exec_end := jit_plan_fn(e, p, code, is_init)
 	n_code := len(code)
 	pc_off := e.pc_off[:n_code + 1]
+	a_plan_slot_bases(e, p, n_code)
 
-	// Prologue: x29, x30, x19..x23 and d8..d15 (AAPCS64's callee-saved ones
-	// this code uses).
-	ai(e, 0xa9b87bfd) // stp x29, x30, [sp, #-128]!
+	// Prologue: x29, x30, x19..x23 (plus x24, x25 when used) and d8..d15.
+	if e.slot_hi2_off > 0 {
+		ai(e, 0xa9b77bfd) // stp x29, x30, [sp, #-144]!
+	} else {
+		ai(e, 0xa9b87bfd) // stp x29, x30, [sp, #-128]!
+	}
 	ai(e, 0x910003fd) // mov x29, sp
 	ai(e, 0xa90153f3) // stp x19, x20, [sp, #16]
 	ai(e, 0xa9025bf5) // stp x21, x22, [sp, #32]
-	ai(e, 0xf9001bf7) // str x23, [sp, #48]
+	if e.slot_hi_off > 0 || e.slot_hi2_off > 0 {
+		ai(e, 0xa90363f7) // stp x23, x24, [sp, #48]
+	} else {
+		ai(e, 0xf9001bf7) // str x23, [sp, #48]
+	}
 	ai(e, 0x6d0427e8) // stp d8, d9, [sp, #64]
 	ai(e, 0x6d052fea) // stp d10, d11, [sp, #80]
 	ai(e, 0x6d0637ec) // stp d12, d13, [sp, #96]
 	ai(e, 0x6d073fee) // stp d14, d15, [sp, #112]
+	if e.slot_hi2_off > 0 {
+		ai(e, 0xf90043f9) // str x25, [sp, #128]
+	}
 	a_mov_xx(e, A_CTX, A_X0)
 	ai(e, 0xf9400000 | u32(OFF_CTX_SLOTS / 8) << 10 | u32(A_CTX) << 5 | u32(A_SLOTS)) // ldr x20, [x19, #slots]
+	if e.slot_hi_off > 0 {
+		a_add_slot_base(e, A_SLOTS_HI, e.slot_hi_off)
+	}
+	if e.slot_hi2_off > 0 {
+		a_add_slot_base(e, A_SLOTS_HI2, e.slot_hi2_off)
+	}
 	ai(e, 0xf9400000 | u32(OFF_CTX_MASKS / 8) << 10 | u32(A_CTX) << 5 | u32(A_MASKS)) // ldr x21, [x19, #masks]
 	ai(e, 0x39400000 | u32(OFF_CTX_LANES) << 10 | u32(A_CTX) << 5 | u32(A_EXEC))      // ldrb w22, [x19, #lanes]
 	a_mov_imm(e, A_TAB, u64(uintptr(&jit_a64_tables)))
@@ -3333,14 +3571,25 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 	epilogue_off := len(e.buf)
 	e.epilogue_off = epilogue_off
 
+	if e.slot_hi2_off > 0 {
+		ai(e, 0xf94043f9) // ldr x25, [sp, #128]
+	}
 	ai(e, 0x6d473fee) // ldp d14, d15, [sp, #112]
 	ai(e, 0x6d4637ec) // ldp d12, d13, [sp, #96]
 	ai(e, 0x6d452fea) // ldp d10, d11, [sp, #80]
 	ai(e, 0x6d4427e8) // ldp d8, d9, [sp, #64]
-	ai(e, 0xf9401bf7) // ldr x23, [sp, #48]
+	if e.slot_hi_off > 0 || e.slot_hi2_off > 0 {
+		ai(e, 0xa94363f7) // ldp x23, x24, [sp, #48]
+	} else {
+		ai(e, 0xf9401bf7) // ldr x23, [sp, #48]
+	}
 	ai(e, 0xa9425bf5) // ldp x21, x22, [sp, #32]
 	ai(e, 0xa94153f3) // ldp x19, x20, [sp, #16]
-	ai(e, 0xa8c87bfd) // ldp x29, x30, [sp], #128
+	if e.slot_hi2_off > 0 {
+		ai(e, 0xa8c97bfd) // ldp x29, x30, [sp], #144
+	} else {
+		ai(e, 0xa8c87bfd) // ldp x29, x30, [sp], #128
+	}
 	ai(e, 0xd65f03c0) // ret
 
 	for jp in e.patches {

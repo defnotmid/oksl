@@ -614,6 +614,10 @@ buf_path :: proc(u: ^Unit, id: Expr_Id) -> (p: Buf_Path, ok: bool) {
 				p.word_off += buf_field_offset(u, p.type.strukt, se.field) / 4
 				p.type = ty(u, se.type)
 			} else if is_scalar(p.type) {
+				if se.swizzle_len > 1 {
+					p.swz = {}
+					p.swz_len = int(se.swizzle_len)
+				}
 				p.type = ty(u, se.type)
 			} else if se.swizzle_len == 1 {
 				c := int(se.swizzle[0])

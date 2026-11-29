@@ -6255,3 +6255,588 @@ void main() {
 		testing.expect(t, px4 != [4]u32{}, "expected wrapped words at lane 4 (0xFFFF_FFFF)")
 	}
 }
+
+@(test)
+test_jit_a64_high_slot_ptr_frag :: proc(t: ^testing.T) {
+	// Fragment shader reading large whole-element pointee structs into locals
+	// (~1000+ words each), pushing body slots past slot 2048 so arm64
+	// high-slot base registers (x24, x25) and page-shifted addressing are
+	// exercised, including an early-epilogue discard path.
+	BigMat :: struct {
+		pad0:   [256][4]f32,
+		color:  [4]f32,
+		pad1:   [12][4]f32,
+		params: [4][4]f32,
+		scale:  f32,
+		bias:   f32,
+		tint:   [2]f32,
+	}
+	BigFrame :: struct {
+		pad0:   [256][4]f32,
+		lights: [8][4]f32,
+		pad1:   [16][4]f32,
+		cutoff: f32,
+		gain:   f32,
+		offset: [2]f32,
+	}
+	Push :: struct {
+		mat:   u64,
+		frame: u64,
+	}
+
+	fsrc := `#version 310 es
+precision highp float;
+struct BigMat {
+	vec4 pad0[256];
+	vec4 color;
+	vec4 pad1[12];
+	vec4 params[4];
+	float scale;
+	float bias;
+	vec2 tint;
+};
+struct BigFrame {
+	vec4 pad0[256];
+	vec4 lights[8];
+	vec4 pad1[16];
+	float cutoff;
+	float gain;
+	vec2 offset;
+};
+push HiSlotPush {
+	readonly BigMat*   mat;
+	readonly BigFrame* frame;
+} u;
+layout(location = 0) out vec4 fragColor;
+void main() {
+	vec2 p = gl_FragCoord.xy;
+	BigMat m = u.mat[0];
+	BigFrame f = u.frame[0];
+	if (p.x + p.y < f.cutoff) {
+		discard;
+	}
+	vec4 acc = m.color * m.scale + vec4(m.bias, m.tint, 0.0);
+	acc += m.params[0] * 0.5 + m.params[1] * 0.25;
+	acc += m.params[2] * 0.125 + m.params[3] * 0.0625;
+	acc += f.lights[0] * 0.1 + f.lights[1] * 0.2;
+	acc += f.lights[2] * 0.15 + f.lights[3] * 0.05;
+	acc += f.lights[4] * 0.12 + f.lights[5] * 0.08;
+	acc += f.lights[6] * 0.04 + f.lights[7] * 0.02;
+	acc += vec4(p.x * 0.05, p.y * 0.07, f.offset.x, f.offset.y);
+	fragColor = acc * f.gain;
+}`
+
+	mf, errs, ok := compile(fsrc, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, ok, "high_slot_ptr frag compile: %s", format_errors(errs, context.temp_allocator))
+	defer destroy(mf)
+	if !ok {
+		return
+	}
+	expect_spirv_v13(t, "a64_high_slot_ptr_frag", mf.spirv)
+	expect_jit(t, &mf.program, "a64_high_slot_ptr_frag")
+	testing.expectf(t, mf.program.num_slots > 2048, "expected num_slots > 2048, got %d", mf.program.num_slots)
+
+	mat := BigMat {
+		color = {0.3, 0.5, 0.7, 0.9},
+		params = {
+			{0.2, 0.4, 0.6, 0.8},
+			{0.1, 0.3, 0.5, 0.7},
+			{0.4, 0.2, 0.8, 0.6},
+			{0.5, 0.5, 0.25, 0.75},
+		},
+		scale = 1.25,
+		bias  = 0.05,
+		tint  = {0.15, 0.25},
+	}
+	frame := BigFrame {
+		lights = {
+			{0.1, 0.2, 0.3, 0.4},
+			{0.2, 0.1, 0.4, 0.3},
+			{0.3, 0.4, 0.1, 0.2},
+			{0.4, 0.3, 0.2, 0.1},
+			{0.5, 0.2, 0.1, 0.3},
+			{0.2, 0.5, 0.3, 0.1},
+			{0.1, 0.3, 0.5, 0.2},
+			{0.3, 0.1, 0.2, 0.5},
+		},
+		cutoff = 3.0,
+		gain   = 0.8,
+		offset = {0.11, 0.22},
+	}
+	pb := Push{mat = 0x1000_0000, frame = 0x2000_0000}
+	spans := [2]Gpu_Span {
+		{base = pb.mat, bytes = slice.bytes_from_ptr(&mat, size_of(mat))},
+		{base = pb.frame, bytes = slice.bytes_from_ptr(&frame, size_of(frame))},
+	}
+	uniforms := slice.bytes_from_ptr(&pb, size_of(Push))
+
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+
+	W, H :: 8, 4
+	out_j, out_i: [W * H][4]f32
+	run_f32(&mf.program, uniforms, W, H, out_j[:], &scratch, {spans = spans[:]})
+	sb, si := mf.program.jit_body, mf.program.jit_init
+	mf.program.jit_body, mf.program.jit_init = nil, nil
+	run_f32(&mf.program, uniforms, W, H, out_i[:], &scratch, {spans = spans[:]})
+	mf.program.jit_body, mf.program.jit_init = sb, si
+
+	for px in 0 ..< W * H {
+		testing.expectf(
+			t,
+			transmute([4]u32)out_j[px] == transmute([4]u32)out_i[px],
+			"high_slot_ptr px=%d mismatch: jit=%v interp=%v",
+			px, out_j[px], out_i[px],
+		)
+	}
+	// Pixel (0, 0) discards; pixel (4, 2) is non-zero.
+	testing.expect_value(t, transmute([4]u32)out_j[0], [4]u32{})
+	testing.expect(t, transmute([4]u32)out_j[2 * W + 4] != [4]u32{}, "expected non-zero shaded pixel")
+}
+
+@(test)
+test_oplat_ptr_field_read :: proc(t: ^testing.T) {
+	// 1. Field reads through a pointer at both constant and dynamic element
+	// indices (nested structs, array indexing, matrix columns, consecutive
+	// and non-contiguous swizzles, scalar swizzles, and whole-element reads):
+	// JIT vs interpreter bit-for-bit.
+	Inner :: struct {
+		val:   [4]f32,
+		scale: f32,
+	}
+	Item :: struct {
+		pad:    [16][4]f32,
+		nested: Inner,
+		arr:    [3][4]f32,
+		mat:    matrix[4, 4]f32,
+		gain:   f32,
+		tag:    i32,
+	}
+	Push :: struct {
+		items: u64,
+		count: i32,
+	}
+
+	fsrc := `#version 310 es
+precision highp float;
+struct Inner {
+	vec4 val;
+	float scale;
+};
+struct Item {
+	vec4 pad[16];
+	Inner nested;
+	vec4 arr[3];
+	mat4 mat;
+	float gain;
+	int tag;
+};
+push PtrFieldPush {
+	readonly Item* items;
+	int count;
+} u;
+layout(location = 0) out vec4 fragColor;
+void main() {
+	int dyn_i = int(gl_FragCoord.x) % (u.count + 1); // includes out-of-bounds u.count
+	int dyn_j = int(gl_FragCoord.y) & 3;
+	vec4 a = u.items[0].nested.val * u.items[0].nested.scale;
+	vec3 b = u.items[0].arr[2].rgb + u.items[0].arr[dyn_j].zyx;
+	vec3 c = u.items[dyn_i].nested.val.xyz + u.items[dyn_i].arr[dyn_j].xwz.xxy;
+	float d = u.items[dyn_i].mat[dyn_j].w + float(u.items[dyn_i].tag) * 0.01;
+	vec3 e = u.items[0].gain.xxx * 0.5;
+	Item whole = u.items[dyn_i];
+	fragColor = (a + vec4(b, d) + vec4(c + e, whole.nested.scale)) * 0.25 + whole.mat[1] * 0.1;
+}`
+
+	mf, errs, ok := compile(fsrc, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, ok, "ptr_field_read compile: %s", format_errors(errs, context.temp_allocator))
+	defer destroy(mf)
+	if !ok {
+		return
+	}
+	expect_spirv_v13(t, "oplat_ptr_field_read", mf.spirv)
+	expect_jit(t, &mf.program, "oplat_ptr_field_read")
+
+	items := [2]Item {
+		{
+			nested = {val = {0.2, 0.4, 0.6, 0.8}, scale = 1.5},
+			arr    = {{0.1, 0.2, 0.3, 0.4}, {0.5, 0.6, 0.7, 0.8}, {0.9, 0.3, 0.1, 0.2}},
+			mat    = matrix[4, 4]f32{
+				1, 0, 0, 0.4,
+				0, 1, 0, 0.5,
+				0, 0, 1, 0.6,
+				0.1, 0.2, 0.3, 1,
+			},
+			gain   = 0.75,
+			tag    = 7,
+		},
+		{
+			nested = {val = {0.9, 0.2, 0.5, 0.3}, scale = 0.5},
+			arr    = {{0.8, 0.4, 0.2, 0.1}, {0.3, 0.7, 0.5, 0.9}, {0.2, 0.8, 0.4, 0.6}},
+			mat    = matrix[4, 4]f32{
+				2, 0, 0, 0.1,
+				0, 2, 0, 0.2,
+				0, 0, 2, 0.3,
+				0.25, 0.5, 0.75, 1,
+			},
+			gain   = 0.25,
+			tag    = 13,
+		},
+	}
+	pb := Push{items = 0x1000_0000, count = 2}
+	spans := [1]Gpu_Span{{base = pb.items, bytes = slice.bytes_from_ptr(&items[0], size_of(items))}}
+	uniforms := slice.bytes_from_ptr(&pb, size_of(Push))
+
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+
+	W, H :: 8, 4
+	out_j, out_i: [W * H][4]f32
+	run_f32(&mf.program, uniforms, W, H, out_j[:], &scratch, {spans = spans[:]})
+	sb, si := mf.program.jit_body, mf.program.jit_init
+	mf.program.jit_body, mf.program.jit_init = nil, nil
+	run_f32(&mf.program, uniforms, W, H, out_i[:], &scratch, {spans = spans[:]})
+	mf.program.jit_body, mf.program.jit_init = sb, si
+
+	for py in 0 ..< H {
+		for px_x in 0 ..< W {
+			px := py * W + px_x
+			testing.expectf(
+				t,
+				transmute([4]u32)out_j[px] == transmute([4]u32)out_i[px],
+				"ptr_field_read px=%d mismatch: jit=%v interp=%v",
+				px, out_j[px], out_i[px],
+			)
+			dyn_i := px_x % (int(pb.count) + 1)
+			dyn_j := py & 3
+			clamp_j := clamp(dyn_j, 0, 2)
+			it := items[dyn_i] if dyn_i < len(items) else Item{}
+			a := items[0].nested.val * items[0].nested.scale
+			b := [3]f32{items[0].arr[2].r, items[0].arr[2].g, items[0].arr[2].b} +
+			     [3]f32{items[0].arr[clamp_j].z, items[0].arr[clamp_j].y, items[0].arr[clamp_j].x}
+			xwz := [3]f32{it.arr[clamp_j].x, it.arr[clamp_j].w, it.arr[clamp_j].z}
+			c := [3]f32{it.nested.val.x, it.nested.val.y, it.nested.val.z} + [3]f32{xwz[0], xwz[0], xwz[1]}
+			d := it.mat[3, dyn_j] + f32(it.tag) * 0.01
+			e := [3]f32{items[0].gain, items[0].gain, items[0].gain} * 0.5
+			sum := a + [4]f32{b[0], b[1], b[2], d} + [4]f32{c[0] + e[0], c[1] + e[1], c[2] + e[2], it.nested.scale}
+			mat_col1 := [4]f32{it.mat[0, 1], it.mat[1, 1], it.mat[2, 1], it.mat[3, 1]}
+			ref := sum * 0.25 + mat_col1 * 0.1
+			for k in 0 ..< 4 {
+				testing.expectf(
+					t,
+					abs(out_j[px][k] - ref[k]) < 1e-5,
+					"ptr_field_read (%d,%d)[%d] wrong value: got=%v want=%v",
+					px_x, py, k, out_j[px], ref,
+				)
+			}
+		}
+	}
+	testing.expect(t, transmute([4]u32)out_j[0] != [4]u32{}, "expected non-zero pixel at (0, 0)")
+	testing.expect(t, transmute([4]u32)out_j[0] != transmute([4]u32)out_j[2], "expected out-of-bounds dyn_i pixel to differ")
+
+	// 2. Single-field read allocates only that field's slots (both Push_Ptr
+	// and SDL_GPU storage buffer), not the whole struct.
+	single_push := `#version 310 es
+precision highp float;
+struct Huge {
+	vec4 pad0[64];
+	vec4 val;
+	float scalar_v;
+	vec4 pad1[64];
+};
+push SinglePush {
+	readonly Huge* h;
+} u;
+layout(location = 0) out vec4 fragColor;
+void main() {
+	fragColor = u.h[0].val;
+}`
+	ms, errs2, ok2 := compile(single_push, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, ok2, "single_push compile: %s", format_errors(errs2, context.temp_allocator))
+	defer destroy(ms)
+	if ok2 {
+		lb_words := 0
+		for in_ in ms.program.code {
+			if in_.op == .Load_Buf {
+				lb_words += int(in_.n)
+			}
+		}
+		testing.expectf(t, ms.program.num_slots <= 32, "expected single push field num_slots <= 32, got %d", ms.program.num_slots)
+		testing.expectf(t, lb_words == 4, "expected single push field Load_Buf words == 4, got %d", lb_words)
+	}
+
+	single_sdl := `#version 310 es
+precision highp float;
+struct Pad4 { vec4 a, b, c, d; };
+struct Pad16 { Pad4 p0, p1, p2, p3; };
+struct Huge {
+	Pad16 p0, p1, p2, p3;
+	vec4 val;
+	float scalar_v;
+	Pad16 p4;
+};
+layout(std430) readonly buffer Rows { Huge rows[]; };
+layout(location = 0) out vec4 fragColor;
+void main() {
+	int idx = int(gl_FragCoord.x);
+	fragColor = vec4(rows[idx].scalar_v);
+}`
+	mb, errs3, ok3 := compile(single_sdl, {profile = .Glsl, stage = .Fragment, layout = .Sdl_Gpu})
+	testing.expectf(t, ok3, "single_sdl compile: %s", format_errors(errs3, context.temp_allocator))
+	defer destroy(mb)
+	if ok3 {
+		lb_words := 0
+		for in_ in mb.program.code {
+			if in_.op == .Load_Buf {
+				lb_words += int(in_.n)
+			}
+		}
+		testing.expectf(t, mb.program.num_slots <= 32, "expected single buffer field num_slots <= 32, got %d", mb.program.num_slots)
+		testing.expectf(t, lb_words == 1, "expected single buffer field Load_Buf words == 1, got %d", lb_words)
+	}
+}
+
+@(test)
+test_jit_a64_moderate_slot_x25_frag :: proc(t: ^testing.T) {
+	// Field-read-shaped fragment shader with moderate slot count (150..400)
+	// exercising both x24 and x25 slot-base registers under a_plan_slot_bases.
+	ModData :: struct {
+		pad0:    [16][4]f32,
+		weights: [16][4]f32,
+		pad1:    [16][4]f32,
+		tint:    [4]f32,
+		gain:    f32,
+	}
+	Push :: struct {
+		data: u64,
+	}
+
+	fsrc := `#version 310 es
+precision highp float;
+struct ModData {
+	vec4 pad0[16];
+	vec4 weights[16];
+	vec4 pad1[16];
+	vec4 tint;
+	float gain;
+};
+push ModPush {
+	readonly ModData* data;
+} u;
+layout(location = 0) out vec4 fragColor;
+void main() {
+	vec2 p = gl_FragCoord.xy * 0.1;
+	vec4 w0  = u.data[0].weights[0]  + vec4(p.x, p.y, 0.1, 0.2);
+	vec4 w1  = u.data[0].weights[1]  + vec4(p.y, p.x, 0.2, 0.1);
+	vec4 w2  = u.data[0].weights[2]  * 0.5 + w0 * 0.25;
+	vec4 w3  = u.data[0].weights[3]  * 0.5 + w1 * 0.25;
+	vec4 w4  = u.data[0].weights[4]  + w2 * 0.5;
+	vec4 w5  = u.data[0].weights[5]  + w3 * 0.5;
+	vec4 w6  = u.data[0].weights[6]  + w4 * 0.5;
+	vec4 w7  = u.data[0].weights[7]  + w5 * 0.5;
+	vec4 w8  = u.data[0].weights[8]  + w6 * 0.5;
+	vec4 w9  = u.data[0].weights[9]  + w7 * 0.5;
+	vec4 w10 = u.data[0].weights[10] + w8 * 0.5;
+	vec4 w11 = u.data[0].weights[11] + w9 * 0.5;
+	vec4 w12 = u.data[0].weights[12] + w10 * 0.5;
+	vec4 w13 = u.data[0].weights[13] + w11 * 0.5;
+	vec4 w14 = u.data[0].weights[14] + w12 * 0.5;
+	vec4 w15 = u.data[0].weights[15] + w13 * 0.5;
+	vec4 mix_a = (w0 + w1 + w2 + w3) * 0.1 + (w4 + w5 + w6 + w7) * 0.08;
+	vec4 mix_b = (w8 + w9 + w10 + w11) * 0.06 + (w12 + w13 + w14 + w15) * 0.04;
+	vec4 s = sin(mix_a) + cos(mix_b) + u.data[0].tint * 0.1;
+	vec4 f = fract(mix_a * 0.7 + mix_b * 0.3) * u.data[0].gain;
+	fragColor = s * 0.25 + f * 0.25 + w0 * 0.05 + w15 * 0.05;
+}`
+
+	mf, errs, ok := compile(fsrc, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, ok, "moderate_slot_x25 compile: %s", format_errors(errs, context.temp_allocator))
+	defer destroy(mf)
+	if !ok {
+		return
+	}
+	expect_spirv_v13(t, "a64_moderate_slot_x25_frag", mf.spirv)
+	expect_jit(t, &mf.program, "a64_moderate_slot_x25_frag")
+	testing.expectf(t, mf.program.num_slots >= 150 && mf.program.num_slots <= 400,
+		"expected num_slots in [150, 400], got %d", mf.program.num_slots)
+
+	when ODIN_ARCH == .arm64 && JIT_ENABLED {
+		body_off := int(uintptr(mf.program.jit_body) - uintptr(raw_data(mf.program.jit_mem)))
+		words := slice.reinterpret([]u32, mf.program.jit_mem[body_off:])
+		x25_pair_uses := 0
+		for w in words {
+			is_q_pair := (w & 0xff800000) == 0xad000000 || (w & 0xff800000) == 0xad400000
+			if is_q_pair && ((w >> 5) & 31) == 25 {
+				x25_pair_uses += 1
+			}
+		}
+		testing.expectf(t, x25_pair_uses > 0,
+			"expected arm64 body to use x25 pair addressing (num_slots=%d), got 0", mf.program.num_slots)
+	}
+
+	md := ModData{
+		tint = {0.2, 0.4, 0.6, 0.8},
+		gain = 1.15,
+	}
+	for i in 0 ..< 16 {
+		f := f32(i + 1) * 0.05
+		md.weights[i] = {f, f * 1.1, f * 0.9, 0.25 + f * 0.5}
+	}
+	pb := Push{data = 0x1000_0000}
+	spans := [1]Gpu_Span{{base = pb.data, bytes = slice.bytes_from_ptr(&md, size_of(md))}}
+	uniforms := slice.bytes_from_ptr(&pb, size_of(Push))
+
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+
+	W, H :: 8, 4
+	out_j, out_i: [W * H][4]f32
+	run_f32(&mf.program, uniforms, W, H, out_j[:], &scratch, {spans = spans[:]})
+	sb, si := mf.program.jit_body, mf.program.jit_init
+	mf.program.jit_body, mf.program.jit_init = nil, nil
+	run_f32(&mf.program, uniforms, W, H, out_i[:], &scratch, {spans = spans[:]})
+	mf.program.jit_body, mf.program.jit_init = sb, si
+
+	for px in 0 ..< W * H {
+		testing.expectf(
+			t,
+			transmute([4]u32)out_j[px] == transmute([4]u32)out_i[px],
+			"moderate_slot_x25 px=%d mismatch: jit=%v interp=%v",
+			px, out_j[px], out_i[px],
+		)
+	}
+	testing.expect(t, transmute([4]u32)out_j[0] != [4]u32{}, "expected non-zero pixel")
+	testing.expect(t, transmute([4]u32)out_j[0] != transmute([4]u32)out_j[1], "expected spatial variation")
+}
+
+@(test)
+test_oplat_ptr_field_eval_order :: proc(t: ^testing.T) {
+	// Field/index reads whose later index expression writes the element index
+	// (including stride_words == 1 scalar pointer reads and nested dynamic steps),
+	// plus element index post-increment visible to the inner index.
+	Item :: struct {
+		arr: [4][4]f32,
+		mat: matrix[4, 4]f32,
+	}
+	Push :: struct {
+		items:   u64,
+		scalars: u64,
+	}
+
+	fsrc := `#version 310 es
+precision highp float;
+struct Item {
+	vec4 arr[4];
+	mat4 mat;
+};
+push EvalOrderPush {
+	readonly Item*  items;
+	readonly float* scalars;
+} u;
+layout(location = 0) out vec4 fragColor;
+void main() {
+	int start = int(gl_FragCoord.x) & 1;
+	int i = start;
+	float a = u.items[i].arr[i++].x;
+	float b = u.items[i++].arr[i].y;
+	int s = start;
+	float c = u.scalars[s].xxxx[s++];
+	int j = int(gl_FragCoord.y) & 1;
+	int k = start;
+	float d = u.items[j].mat[k][k++];
+	fragColor = vec4(a + float(i) * 0.01, b + float(s) * 0.01, c, d + float(k) * 0.01);
+}`
+
+	mf, errs, ok := compile(fsrc, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, ok, "ptr_field_eval_order compile: %s", format_errors(errs, context.temp_allocator))
+	defer destroy(mf)
+	if !ok {
+		return
+	}
+	expect_spirv_v13(t, "oplat_ptr_field_eval_order", mf.spirv)
+	expect_jit(t, &mf.program, "oplat_ptr_field_eval_order")
+
+	items := [4]Item {
+		{
+			arr = {{1.1, 1.2, 1.3, 1.4}, {2.1, 2.2, 2.3, 2.4}, {3.1, 3.2, 3.3, 3.4}, {4.1, 4.2, 4.3, 4.4}},
+			mat = matrix[4, 4]f32{
+				0.10, 0.20, 0.30, 0.40,
+				0.11, 0.21, 0.31, 0.41,
+				0.12, 0.22, 0.32, 0.42,
+				0.13, 0.23, 0.33, 0.43,
+			},
+		},
+		{
+			arr = {{5.1, 5.2, 5.3, 5.4}, {6.1, 6.2, 6.3, 6.4}, {7.1, 7.2, 7.3, 7.4}, {8.1, 8.2, 8.3, 8.4}},
+			mat = matrix[4, 4]f32{
+				0.50, 0.60, 0.70, 0.80,
+				0.51, 0.61, 0.71, 0.81,
+				0.52, 0.62, 0.72, 0.82,
+				0.53, 0.63, 0.73, 0.83,
+			},
+		},
+		{
+			arr = {{9.1, 9.2, 9.3, 9.4}, {10.1, 10.2, 10.3, 10.4}, {11.1, 11.2, 11.3, 11.4}, {12.1, 12.2, 12.3, 12.4}},
+		},
+		{},
+	}
+	scalars := [4]f32{0.9, 1.9, 2.9, 3.9}
+	pb := Push{items = 0x1000_0000, scalars = 0x2000_0000}
+	spans := [2]Gpu_Span {
+		{base = pb.items, bytes = slice.bytes_from_ptr(&items[0], size_of(items))},
+		{base = pb.scalars, bytes = slice.bytes_from_ptr(&scalars[0], size_of(scalars))},
+	}
+	uniforms := slice.bytes_from_ptr(&pb, size_of(Push))
+
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+
+	W, H :: 8, 4
+	out_j, out_i: [W * H][4]f32
+	run_f32(&mf.program, uniforms, W, H, out_j[:], &scratch, {spans = spans[:]})
+	sb, si := mf.program.jit_body, mf.program.jit_init
+	mf.program.jit_body, mf.program.jit_init = nil, nil
+	run_f32(&mf.program, uniforms, W, H, out_i[:], &scratch, {spans = spans[:]})
+	mf.program.jit_body, mf.program.jit_init = sb, si
+
+	for py in 0 ..< H {
+		for px_x in 0 ..< W {
+			px := py * W + px_x
+			testing.expectf(
+				t,
+				transmute([4]u32)out_j[px] == transmute([4]u32)out_i[px],
+				"eval_order px=%d mismatch: jit=%v interp=%v",
+				px, out_j[px], out_i[px],
+			)
+			start := px_x & 1
+			i := start
+			elem_a := i
+			arr_a := i
+			i += 1
+			a := items[elem_a].arr[arr_a].x
+			elem_b := i
+			i += 1
+			arr_b := i
+			b := items[elem_b].arr[arr_b].y
+			s := start
+			elem_c := s
+			s += 1
+			c := scalars[elem_c]
+			j := py & 1
+			k := start
+			col_d := k
+			row_d := k
+			k += 1
+			d := items[j].mat[row_d, col_d]
+			ref := [4]f32{a + f32(i) * 0.01, b + f32(s) * 0.01, c, d + f32(k) * 0.01}
+			for comp in 0 ..< 4 {
+				testing.expectf(
+					t,
+					abs(out_j[px][comp] - ref[comp]) < 1e-5,
+					"eval_order (%d,%d)[%d] got=%v want=%v",
+					px_x, py, comp, out_j[px], ref,
+				)
+			}
+		}
+	}
+}
