@@ -5675,6 +5675,84 @@ void main() {
 		}
 		sm_arr, aok := find_struct(ml, "ArrMat")
 		testing.expect(t, aok && sm_arr.size == size_of(Odin_ArrMat) && sm_arr.align == align_of(Odin_ArrMat))
+		for sub in ([?]string{
+			"uint ok_tex[4];",
+			"static_assert(sizeof(oksl_push_Draw) == 24, \"\");",
+			"static_assert(alignof(oksl_push_Draw) == 4, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_Draw, ok_pad) == 0, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_Draw, ok_tex) == 4, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_Draw, ok_smp) == 20, \"\");",
+			"uint ok_arr;",
+			"static_assert(sizeof(oksl_push_ArrMat) == 24, \"\");",
+			"static_assert(alignof(oksl_push_ArrMat) == 4, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_ArrMat, ok_arr) == 0, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_ArrMat, ok_smp) == 4, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_ArrMat, ok_tint) == 8, \"\");",
+			"tables.tex2d_array[(u.ok_amat[0u].ok_arr) & 0xFFFFu].t",
+		}) {
+			testing.expectf(t, strings.contains(ml.msl, sub), "pointee handle layout msl missing %q:\n%s", sub, ml.msl)
+		}
+		for bad in ([?]string{"packed_uint2", "uint2("}) {
+			testing.expectf(t, !strings.contains(ml.msl, bad), "pointee handle layout msl unexpected %q", bad)
+		}
+	}
+
+	// Handle arrays and texture2DArray in pointee structs matching o3d Material_Block / Frame_Block shapes.
+	src_handle_arrays := `#version 300 es
+precision highp float;
+struct Mat { vec4 tint; texture2D maps[4]; sampler smp; };
+struct ArrBlock { vec4 size; texture2DArray layers[4]; sampler smps[2]; };
+struct Frame { vec4 size; texture2DArray layers; texture2D depth; sampler smp; };
+push P {
+	readonly Mat* mat;
+	readonly ArrBlock* arr;
+	readonly Frame* frame;
+} d;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 c;
+void main() {
+	vec4 a = texture(d.mat[0].maps[2], d.mat[0].smp, uv) * d.mat[0].tint;
+	vec4 b = texture(d.arr[0].layers[3], d.arr[0].smps[1], vec3(uv, 1.0)) * d.arr[0].size;
+	vec4 f = textureLod(d.frame[0].layers, d.frame[0].smp, vec3(uv, 1.0), 0.0) + textureLod(d.frame[0].depth, d.frame[0].smp, uv, 0.0) * d.frame[0].size;
+	c = a + b + f;
+}`
+	mha, haerrs, haok := compile(src_handle_arrays, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, haok, "pointee handle arrays compile: %s", format_errors(haerrs, context.temp_allocator))
+	defer destroy(mha)
+	if haok {
+		expect_spirv_v13(t, "pointee_handle_arrays", mha.spirv)
+		for sub in ([?]string{
+			"uint ok_maps[4];",
+			"static_assert(sizeof(oksl_push_Mat) == 36, \"\");",
+			"static_assert(alignof(oksl_push_Mat) == 4, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_Mat, ok_tint) == 0, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_Mat, ok_maps) == 16, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_Mat, ok_smp) == 32, \"\");",
+			"uint ok_layers[4];",
+			"uint ok_smps[2];",
+			"static_assert(sizeof(oksl_push_ArrBlock) == 40, \"\");",
+			"static_assert(alignof(oksl_push_ArrBlock) == 4, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_ArrBlock, ok_size) == 0, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_ArrBlock, ok_layers) == 16, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_ArrBlock, ok_smps) == 32, \"\");",
+			"uint ok_layers;",
+			"uint ok_depth;",
+			"static_assert(sizeof(oksl_push_Frame) == 28, \"\");",
+			"static_assert(alignof(oksl_push_Frame) == 4, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_Frame, ok_size) == 0, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_Frame, ok_layers) == 16, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_Frame, ok_depth) == 20, \"\");",
+			"static_assert(__builtin_offsetof(oksl_push_Frame, ok_smp) == 24, \"\");",
+			"tables.tex2d[(u.ok_mat[0u].ok_maps[2u]) & 0xFFFFu].t",
+			"tables.tex2d_array[(u.ok_arr[0u].ok_layers[3u]) & 0xFFFFu].t",
+			"oksl_smp[(u.ok_arr[0u].ok_smps[1u]) & 0xFFFFu].s",
+			"tables.tex2d_array[(u.ok_frame[0u].ok_layers) & 0xFFFFu].t",
+		}) {
+			testing.expectf(t, strings.contains(mha.msl, sub), "pointee handle arrays msl missing %q:\n%s", sub, mha.msl)
+		}
+		for bad in ([?]string{"packed_uint2", "uint2("}) {
+			testing.expectf(t, !strings.contains(mha.msl, bad), "pointee handle arrays msl unexpected %q", bad)
+		}
 	}
 
 	// Validate testdata/oplat/pointee_handles.{vert,frag} pipeline too.

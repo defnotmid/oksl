@@ -522,7 +522,7 @@ msl_push_ptr_pointee_type :: proc(u: ^Unit, t: Type) -> string {
 		return fmt.aprintf("float%dx%d", t.cols, t.rows)
 	}
 	sb := msl_scalar(t.base)
-	if t.rows > 1 {
+	if is_vector(t) {
 		return fmt.aprintf("packed_%s%d", sb, t.rows)
 	}
 	return sb
@@ -535,49 +535,29 @@ msl_push_field_decl :: proc(out: ^strings.Builder, u: ^Unit, name: string, t: Ty
 		fmt.sbprintf(out, "\t%s %s* ok_%s;\n", qual, msl_push_ptr_pointee_type(u, t), name)
 		return
 	}
-	if is_handle(t) || t.base == .Image {
-		fmt.sbprintf(out, "\tuint ok_%s;\n", name)
+	et := elem_type(t) if t.array > 0 else t
+	arr := fmt.tprintf("[%d]", t.array) if t.array > 0 else ""
+	if is_handle(et) || et.base == .Image {
+		fmt.sbprintf(out, "\tuint ok_%s%s;\n", name, arr)
 		return
 	}
-	if t.array > 0 {
-		e := elem_type(t)
-		if e.base == .Struct {
-			fmt.sbprintf(out, "\toksl_push_%s ok_%s[%d];\n", u.structs[e.strukt].name, name, t.array)
-			return
-		}
-		if is_matrix(e) {
-			if e.cols == 3 && e.rows == 3 {
-				fmt.sbprintf(out, "\tpacked_float3 ok_%s[%d][3];\n", name, t.array)
-			} else {
-				fmt.sbprintf(out, "\tfloat%dx%d ok_%s[%d];\n", e.cols, e.rows, name, t.array)
-			}
-			return
-		}
-		sb := msl_scalar(e.base)
-		if e.rows > 1 {
-			fmt.sbprintf(out, "\tpacked_%s%d ok_%s[%d];\n", sb, e.rows, name, t.array)
+	if et.base == .Struct {
+		fmt.sbprintf(out, "\toksl_push_%s ok_%s%s;\n", u.structs[et.strukt].name, name, arr)
+		return
+	}
+	if is_matrix(et) {
+		if et.cols == 3 && et.rows == 3 {
+			fmt.sbprintf(out, "\tpacked_float3 ok_%s%s[3];\n", name, arr)
 		} else {
-			fmt.sbprintf(out, "\t%s ok_%s[%d];\n", sb, name, t.array)
+			fmt.sbprintf(out, "\tfloat%dx%d ok_%s%s;\n", et.cols, et.rows, name, arr)
 		}
 		return
 	}
-	if t.base == .Struct {
-		fmt.sbprintf(out, "\toksl_push_%s ok_%s;\n", u.structs[t.strukt].name, name)
-		return
-	}
-	if is_matrix(t) {
-		if t.cols == 3 && t.rows == 3 {
-			fmt.sbprintf(out, "\tpacked_float3 ok_%s[3];\n", name)
-		} else {
-			fmt.sbprintf(out, "\tfloat%dx%d ok_%s;\n", t.cols, t.rows, name)
-		}
-		return
-	}
-	sb := msl_scalar(t.base)
-	if t.rows > 1 {
-		fmt.sbprintf(out, "\tpacked_%s%d ok_%s;\n", sb, t.rows, name)
+	sb := msl_scalar(et.base)
+	if is_vector(et) {
+		fmt.sbprintf(out, "\tpacked_%s%d ok_%s%s;\n", sb, et.rows, name, arr)
 	} else {
-		fmt.sbprintf(out, "\t%s ok_%s;\n", sb, name)
+		fmt.sbprintf(out, "\t%s ok_%s%s;\n", sb, name, arr)
 	}
 }
 
@@ -601,7 +581,7 @@ msl_push_unpack :: proc(m: ^Msl, ref: string, t: Type) -> string {
 		}
 		return ref
 	}
-	if t.rows > 1 {
+	if is_vector(t) {
 		return fmt.aprintf("%s(%s)", msl_type(m, t), ref)
 	}
 	return ref
@@ -1821,7 +1801,7 @@ msl_ptr_write_at :: proc(m: ^Msl, ref: string, t: Type, val_ref: string, post: ^
 		append(post, fmt.aprintf("(%s = %s)", ref, val_ref))
 		return
 	}
-	if t.rows > 1 && is_packed {
+	if is_vector(t) && is_packed {
 		append(post, fmt.aprintf("(%s = packed_%s%d(%s))", ref, msl_scalar(t.base), t.rows, val_ref))
 		return
 	}

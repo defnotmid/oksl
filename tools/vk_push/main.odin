@@ -2575,6 +2575,159 @@ check_pointee_handles :: proc(ctx: ^Vk_Ctx) -> bool {
 	return max_diff <= 2
 }
 
+check_pointee_handle_arrays :: proc(ctx: ^Vk_Ctx) -> bool {
+	vs_src :: `#version 300 es
+struct Vertex { vec2 pos; vec2 uv; };
+struct Mat { vec4 tint; texture2D maps[4]; sampler smp; };
+push P { readonly Mat* mat; readonly Vertex* verts; } d;
+layout(location = 0) out vec2 v_uv;
+void main() {
+	Vertex v = d.verts[gl_VertexID];
+	v_uv = v.uv;
+	gl_Position = vec4(v.pos, 0.0, 1.0);
+}
+`
+	fs_src :: `#version 300 es
+precision highp float;
+struct Vertex { vec2 pos; vec2 uv; };
+struct Mat { vec4 tint; texture2D maps[4]; sampler smp; };
+push P { readonly Mat* mat; readonly Vertex* verts; } d;
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 fragColor;
+void main() {
+	vec4 c1 = texture(d.mat[0].maps[1], d.mat[0].smp, v_uv);
+	vec4 c3 = texture(d.mat[0].maps[3], d.mat[0].smp, v_uv);
+	fragColor = 0.5 * (c1 + c3) * d.mat[0].tint;
+}
+`
+	pm, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src}, {layout = .Oplat})
+	defer oksl.destroy_pipeline(pm)
+	if !ok {
+		fmt.eprint(oksl.format_errors(errs))
+		return false
+	}
+
+	TW, TH :: 8, 8
+	n_levels := oksl.channel_level_count(TW, TH)
+	lvl_bytes := oksl.channel_levels_bytes(.Rgba8, 4, TW, TH, n_levels, 1)
+	src_px: [4][]u8
+	backing: [4][]u8
+	levels: [4][oksl.CHANNEL_MAX_LEVELS]oksl.Channel_Level
+	imgs: [4]oksl.Channel_Image
+	vtex: [4]Vk_Img
+	vtex_ok: [4]bool
+	defer {
+		for k in 0 ..< 4 {
+			delete(src_px[k])
+			delete(backing[k])
+			if vtex_ok[k] {
+				clear_sampled_slot(ctx, k + 1)
+				img_destroy(ctx, &vtex[k])
+			}
+		}
+	}
+	for k in 0 ..< 4 {
+		src_px[k] = make([]u8, TW * TH * 4)
+		for y in 0 ..< TH {
+			for x in 0 ..< TW {
+				i := (y * TW + x) * 4
+				switch k {
+				case 0:
+					src_px[k][i + 0] = 250
+					src_px[k][i + 1] = 20
+					src_px[k][i + 2] = 20
+				case 1:
+					src_px[k][i + 0] = u8(30 + x * 28)
+					src_px[k][i + 1] = u8(220 - y * 24)
+					src_px[k][i + 2] = u8(40 + ((x + y) & 7) * 24)
+				case 2:
+					src_px[k][i + 0] = 20
+					src_px[k][i + 1] = 240
+					src_px[k][i + 2] = 20
+				case 3:
+					src_px[k][i + 0] = u8(230 - y * 24)
+					src_px[k][i + 1] = u8(24 + x * 28)
+					src_px[k][i + 2] = u8(210 - ((x * 3 + y) & 7) * 24)
+				}
+				src_px[k][i + 3] = 255
+			}
+		}
+		backing[k] = make([]u8, lvl_bytes)
+		oksl.channel_levels_layout(levels[k][:n_levels - 1], backing[k], .Rgba8, 4, TW, TH, 1)
+		imgs[k] = oksl.Channel_Image{format = .Rgba8, pixels = src_px[k], width = TW, height = TH, stride = TW * 4, levels = levels[k][:n_levels - 1]}
+		oksl.channel_build_levels(imgs[k])
+		vtex[k] = upload_channel_img(ctx, imgs[k]) or_return
+		vtex_ok[k] = true
+		set_sampled_slot(ctx, k + 1, &vtex[k])
+	}
+
+	Pha_Vertex :: struct { pos, uv: [2]f32 }
+	Pha_Mat :: struct { tint: [4]f32, maps: [4]u32, smp: u32 }
+	Pha_Push :: struct { mat, verts: u64 }
+	#assert(size_of(Pha_Mat) == 36)
+	#assert(align_of(Pha_Mat) == 4)
+	#assert(offset_of(Pha_Mat, tint) == 0)
+	#assert(offset_of(Pha_Mat, maps) == 16)
+	#assert(offset_of(Pha_Mat, smp) == 32)
+
+	verts := [6]Pha_Vertex{
+		{{-1, 1}, {0, 0}}, {{-1, -1}, {0, 1}}, {{1, -1}, {1, 1}},
+		{{-1, 1}, {0, 0}}, {{1, -1}, {1, 1}}, {{1, 1}, {1, 0}},
+	}
+	mat := Pha_Mat{
+		tint = {0.85, 0.9, 0.75, 1.0},
+		maps = {0x0011_0000 | 1, 0x0022_0000 | 2, 0x0033_0000 | 3, 0x0044_0000 | 4},
+		smp  = 0x0055_0000 | 0,
+	}
+	vb := buf_create_bytes(ctx, slice.bytes_from_ptr(&verts[0], size_of(verts))) or_return
+	defer buf_destroy(ctx, &vb)
+	mb := buf_create_bytes(ctx, slice.bytes_from_ptr(&mat, size_of(mat))) or_return
+	defer buf_destroy(ctx, &mb)
+
+	p := Pha_Push{mat = mb.addr, verts = vb.addr}
+	push_bytes := slice.bytes_from_ptr(&p, size_of(p))
+
+	W, H :: 16, 16
+	rt := img_create(ctx, W, H, .R8G8B8A8_UNORM, {.COLOR}, {.COLOR_ATTACHMENT, .TRANSFER_SRC}) or_return
+	defer img_destroy(ctx, &rt)
+	pipe := create_gfx_pipe(ctx, pm.vertex.spirv, pm.fragment.spirv) or_return
+	defer vk.DestroyPipeline(ctx.device, pipe, nil)
+
+	record_begin(ctx) or_return
+	barrier_img_init(ctx.cmd, &rt)
+	pass_begin(ctx, &rt, {0, 0, 0, 0})
+	vk.CmdBindPipeline(ctx.cmd, .GRAPHICS, pipe)
+	push_bytes_cmd(ctx, push_bytes)
+	vk.CmdDraw(ctx.cmd, 6, 1, 0, 0)
+	vk.CmdEndRendering(ctx.cmd)
+	submit_wait(ctx) or_return
+
+	gpu_px := make([]u8, W * H * 4)
+	defer delete(gpu_px)
+	readback_img(ctx, &rt, gpu_px) or_return
+
+	textures := [5]oksl.Channel_Image{}
+	for k in 0 ..< 4 {
+		textures[k + 1] = imgs[k]
+	}
+	spans := [2]oksl.Gpu_Span{
+		{base = mb.addr, bytes = slice.bytes_from_ptr(&mat, size_of(mat))},
+		{base = vb.addr, bytes = slice.bytes_from_ptr(&verts[0], size_of(verts))},
+	}
+	scratch: oksl.Scratch
+	defer oksl.scratch_destroy(&scratch)
+	cpu_px := make([]u8, W * H * 4)
+	defer delete(cpu_px)
+	oksl.run(&pm.fragment.program, push_bytes, W, H, cpu_px, W * 4, &scratch, {spans = spans[:], textures = textures[:], samplers = oksl.OPLAT_SAMPLERS[:]})
+
+	max_diff := 0
+	for i in 0 ..< len(cpu_px) {
+		max_diff = max(max_diff, abs(int(gpu_px[i]) - int(cpu_px[i])))
+	}
+	fmt.printfln("[%s] pointee_handle_arrays parity: max_diff=%d (<=2)", ctx.device_name, max_diff)
+	return max_diff <= 2
+}
+
 main :: proc() {
 	icd := ""
 	device_filter := ""
@@ -2617,6 +2770,7 @@ main :: proc() {
 	ok = check_compute_nv12(&ctx) && ok
 	ok = check_pointee_matrices(&ctx) && ok
 	ok = check_pointee_handles(&ctx) && ok
+	ok = check_pointee_handle_arrays(&ctx) && ok
 	if !ok {
 		os.exit(1)
 	}
