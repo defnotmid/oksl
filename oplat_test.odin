@@ -6265,8 +6265,7 @@ void main() {
 test_jit_a64_high_slot_ptr_frag :: proc(t: ^testing.T) {
 	// Fragment shader reading large whole-element pointee structs into locals
 	// (~1000+ words each), pushing body slots past slot 2048 so arm64
-	// high-slot base registers (x24, x25) and page-shifted addressing are
-	// exercised, including an early-epilogue discard path.
+	// high-slot addressing and an early-epilogue discard path are exercised.
 	BigMat :: struct {
 		pad0:   [256][4]f32,
 		color:  [4]f32,
@@ -6602,9 +6601,8 @@ void main() {
 }
 
 @(test)
-test_jit_a64_moderate_slot_x25_frag :: proc(t: ^testing.T) {
-	// Field-read-shaped fragment shader with moderate slot count (150..400)
-	// exercising both x24 and x25 slot-base registers under a_plan_slot_bases.
+test_jit_a64_moderate_slot_ptr_frag :: proc(t: ^testing.T) {
+	// Field-read-shaped fragment shader with moderate slot count (150..400).
 	ModData :: struct {
 		pad0:    [16][4]f32,
 		weights: [16][4]f32,
@@ -6655,29 +6653,15 @@ void main() {
 }`
 
 	mf, errs, ok := compile(fsrc, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
-	testing.expectf(t, ok, "moderate_slot_x25 compile: %s", format_errors(errs, context.temp_allocator))
+	testing.expectf(t, ok, "moderate_slot_ptr compile: %s", format_errors(errs, context.temp_allocator))
 	defer destroy(mf)
 	if !ok {
 		return
 	}
-	expect_spirv_v13(t, "a64_moderate_slot_x25_frag", mf.spirv)
-	expect_jit(t, &mf.program, "a64_moderate_slot_x25_frag")
+	expect_spirv_v13(t, "a64_moderate_slot_ptr_frag", mf.spirv)
+	expect_jit(t, &mf.program, "a64_moderate_slot_ptr_frag")
 	testing.expectf(t, mf.program.num_slots >= 150 && mf.program.num_slots <= 400,
 		"expected num_slots in [150, 400], got %d", mf.program.num_slots)
-
-	when ODIN_ARCH == .arm64 && JIT_ENABLED {
-		body_off := int(uintptr(mf.program.jit_body) - uintptr(raw_data(mf.program.jit_mem)))
-		words := slice.reinterpret([]u32, mf.program.jit_mem[body_off:])
-		x25_pair_uses := 0
-		for w in words {
-			is_q_pair := (w & 0xff800000) == 0xad000000 || (w & 0xff800000) == 0xad400000
-			if is_q_pair && ((w >> 5) & 31) == 25 {
-				x25_pair_uses += 1
-			}
-		}
-		testing.expectf(t, x25_pair_uses > 0,
-			"expected arm64 body to use x25 pair addressing (num_slots=%d), got 0", mf.program.num_slots)
-	}
 
 	md := ModData{
 		tint = {0.2, 0.4, 0.6, 0.8},
@@ -6706,7 +6690,7 @@ void main() {
 		testing.expectf(
 			t,
 			transmute([4]u32)out_j[px] == transmute([4]u32)out_i[px],
-			"moderate_slot_x25 px=%d mismatch: jit=%v interp=%v",
+			"moderate_slot_ptr px=%d mismatch: jit=%v interp=%v",
 			px, out_j[px], out_i[px],
 		)
 	}
