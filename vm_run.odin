@@ -68,7 +68,8 @@ Run_Options :: struct {
 	// (in Run_Options.spans, not buffers). `bytes` must be 4-byte aligned.
 	spans:   []Gpu_Span,
 	// The storage images for run_compute, in SDL_GPU binding order
-	// (Module.storage_images: read-only first, then read-write/writeonly).
+	// (Module.storage_images: read-only first, then read-write/writeonly), or
+	// the storage-image table indexed by (handle & 0xFFFF) under Layout.Oplat.
 	// Out-of-bounds loads read 0 and out-of-bounds stores are dropped.
 	images:         []Storage_Image,
 	// Optional 2D images bound to sampled channels, indexed by channel
@@ -770,6 +771,7 @@ Scratch :: struct {
 	chans:          [dynamic]Chan_Img,
 	resolved_bufs:  [dynamic][]u32,
 	resolved_chans: [dynamic]Channel_Image,
+	resolved_imgs:  [dynamic]Storage_Image,
 }
 
 scratch_destroy :: proc(s: ^Scratch) {
@@ -779,6 +781,7 @@ scratch_destroy :: proc(s: ^Scratch) {
 	delete(s.chans)
 	delete(s.resolved_bufs)
 	delete(s.resolved_chans)
+	delete(s.resolved_imgs)
 }
 
 // Resolves 64-bit push-block pointer fields from `opts.spans` and texture/sampler
@@ -858,6 +861,26 @@ resolve_run_buffers :: proc(p: ^Program, uniforms: []u8, scratch: ^Scratch, opts
 			scratch.resolved_chans[i] = im
 		}
 		opts.channel_images = scratch.resolved_chans[:len(p.oplat_channels)]
+	}
+	if len(p.oplat_images) > 0 {
+		if len(scratch.resolved_imgs) < len(p.oplat_images) {
+			resize(&scratch.resolved_imgs, len(p.oplat_images))
+		}
+		for im_bind, i in p.oplat_images {
+			resolved := Storage_Image{format = im_bind.format}
+			if im_bind.offset >= 0 && int(im_bind.offset) + 4 <= len(uniforms) {
+				h := intrinsics.unaligned_load((^u32)(&uniforms[im_bind.offset]))
+				idx := int(h & 0xFFFF)
+				if idx < len(opts.images) {
+					cand := opts.images[idx]
+					if !(cand.width == 0 && cand.height == 0 && len(cand.data) == 0) {
+						resolved = cand
+					}
+				}
+			}
+			scratch.resolved_imgs[i] = resolved
+		}
+		opts.images = scratch.resolved_imgs[:len(p.oplat_images)]
 	}
 }
 

@@ -137,11 +137,14 @@ Push_Field_Kind :: enum u8 {
 }
 
 Push_Field_Info :: struct {
-	name:   string,
-	kind:   Push_Field_Kind,
-	type:   Type,
-	offset: int,
-	size:   int,
+	name:      string,
+	kind:      Push_Field_Kind,
+	type:      Type,
+	offset:    int,
+	size:      int,
+	format:    Image_Format,
+	readonly:  bool,
+	writeonly: bool,
 }
 
 Push_Info :: struct {
@@ -411,25 +414,38 @@ module_emit :: proc(m: ^Module, u: ^Unit, c: ^Checked, options: Options) {
 			t := ty(u, sym.type)
 			kind := Push_Field_Kind.Value
 			fsize := 0
+			fmt_q := Image_Format.None
+			ro, wo := false, false
 			#partial switch sym.storage {
 			case .Push_Ptr:
 				kind = .Pointer
 				fsize = GPU_PTR_SIZE
+				ro = sym.readonly
+				wo = sym.writeonly
 			case .Push_Texture:
 				kind = .Texture
 				fsize = HANDLE_SIZE
 			case .Push_Sampler:
 				kind = .Sampler
 				fsize = HANDLE_SIZE
+			case .Push_Image:
+				kind = .Image
+				fsize = HANDLE_SIZE
+				fmt_q = image_format_of(t)
+				ro = image_readonly(t)
+				wo = image_writeonly(t)
 			case:
 				fsize, _, _ = odin_layout(u, t)
 			}
 			fields[i] = {
-				name   = strings.clone(sym.name),
-				kind   = kind,
-				type   = t,
-				offset = sym.index,
-				size   = fsize,
+				name      = strings.clone(sym.name),
+				kind      = kind,
+				type      = t,
+				offset    = sym.index,
+				size      = fsize,
+				format    = fmt_q,
+				readonly  = ro,
+				writeonly = wo,
 			}
 		}
 		m.push = {
@@ -552,6 +568,9 @@ format_odin_asserts :: proc(m: ^Module, allocator := context.allocator) -> strin
 	fmt.sbprintf(&b, "#assert(align_of(%s) == %d)\n", m.push.name, m.push.align)
 	for f in m.push.fields {
 		fmt.sbprintf(&b, "#assert(offset_of(%s, %s) == %d)\n", m.push.name, f.name, f.offset)
+	}
+	if m.stage == .Compute {
+		fmt.sbprintf(&b, "#assert(%s_GROUP_SIZE == [3]u32{{%d, %d, %d}})\n", m.push.name, m.threadcount[0], m.threadcount[1], m.threadcount[2])
 	}
 	return strings.to_string(b)
 }

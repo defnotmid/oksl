@@ -556,6 +556,9 @@ parse_push_block :: proc(p: ^Parser, pos: Pos) {
 				readonly    = readonly,
 				writeonly   = writeonly,
 				other_qual  = other_qual,
+				has_layout  = lay.has_layout,
+				bad_layout  = lay.bad,
+				format      = lay.format,
 				handle_kind = handle_kind,
 			}
 			if accept(p, .L_Bracket) {

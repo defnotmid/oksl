@@ -282,7 +282,7 @@ emit_lvalue :: proc(s: ^Spv, id: Expr_Id) -> LValue {
 			return {ptr = s.sym_ids[e.sym], type = t, storage = SC_OUTPUT}
 		case .Local, .Param:
 			return {ptr = local_sym(s, e.sym), type = t, storage = SC_FUNCTION}
-		case .Channel, .Buffer, .Storage_Image, .Work_Group_Size, .Push_Block, .Push_Ptr, .Push_Texture, .Push_Sampler:
+		case .Channel, .Buffer, .Storage_Image, .Work_Group_Size, .Push_Block, .Push_Ptr, .Push_Texture, .Push_Sampler, .Push_Image:
 		}
 	case .Index:
 		base := emit_lvalue(s, e.a)
@@ -432,6 +432,8 @@ Spv_Buf_LV :: struct {
 	path:      Buf_Path,
 	buf_var:   u32,
 	base_word: u32,
+	sc:        u32,
+	aligned:   u32,
 }
 
 @(private)
@@ -466,19 +468,24 @@ emit_buf_lvalue :: proc(s: ^Spv, p: Buf_Path) -> Spv_Buf_LV {
 		}
 		base = binop_raw(s, .I_Add, t_uint, base, cu)
 	}
-	return {path = p, buf_var = s.sym_ids[p.sym], base_word = base}
+	sym := u.syms[p.sym]
+	if sym.storage == .Push_Ptr {
+		buf_var := load_push_psb_ptr(s, s.members[p.sym], sym.readonly, sym.writeonly)
+		return {path = p, buf_var = buf_var, base_word = base, sc = SC_PHYSICAL_STORAGE_BUFFER, aligned = 4}
+	}
+	return {path = p, buf_var = s.sym_ids[p.sym], base_word = base, sc = SC_UNIFORM}
 }
 
 @(private)
 load_buf_lvalue :: proc(s: ^Spv, blv: Spv_Buf_LV) -> u32 {
 	p := blv.path
 	if p.swz_len == 0 {
-		return buffer_value(s, blv.buf_var, p.type, blv.base_word, 0)
+		return buffer_value(s, blv.buf_var, p.type, blv.base_word, 0, blv.sc, blv.aligned)
 	}
 	sc := scalar_of(p.type)
 	comps: [4]u32
 	for k in 0 ..< p.swz_len {
-		comps[k] = buffer_value(s, blv.buf_var, sc, blv.base_word, int(p.swz[k]))
+		comps[k] = buffer_value(s, blv.buf_var, sc, blv.base_word, int(p.swz[k]), blv.sc, blv.aligned)
 	}
 	return construct(s, type_id(s, p.type), ..comps[:p.swz_len])
 }
@@ -487,22 +494,22 @@ load_buf_lvalue :: proc(s: ^Spv, blv: Spv_Buf_LV) -> u32 {
 store_buf_lvalue :: proc(s: ^Spv, blv: Spv_Buf_LV, val: u32) {
 	p := blv.path
 	if p.swz_len == 0 {
-		buffer_store(s, blv.buf_var, p.type, blv.base_word, 0, val)
+		buffer_store(s, blv.buf_var, p.type, blv.base_word, 0, val, blv.sc, blv.aligned)
 		return
 	}
 	sc := scalar_of(p.type)
 	st := type_id(s, sc)
 	for k in 0 ..< p.swz_len {
 		ck := extract(s, st, val, u32(k))
-		buffer_store(s, blv.buf_var, sc, blv.base_word, int(p.swz[k]), ck)
+		buffer_store(s, blv.buf_var, sc, blv.base_word, int(p.swz[k]), ck, blv.sc, blv.aligned)
 	}
 }
 
 // ---- expressions -----------------------------------------------------------------------
 
 @(private)
-load_push_psb_ptr :: proc(s: ^Spv, member_idx: u32) -> u32 {
-	psb_ptr_ty := ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, psb_buffer_type(s))
+load_push_psb_ptr :: proc(s: ^Spv, member_idx: u32, readonly := true, writeonly := false) -> u32 {
+	psb_ptr_ty := ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, psb_buffer_type(s, readonly, writeonly))
 	push_member_ptr := new_id(s)
 	inst(&s.body, .Access_Chain, ptr_type(s, SC_PUSH_CONSTANT, psb_ptr_ty), push_member_ptr, s.block_var, const_u32(s, member_idx))
 	psb_ptr := new_id(s)
@@ -528,7 +535,7 @@ emit_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 		return const_bits(s, .Bool, u32(e.value))
 	case .Ident:
 		st := u.syms[e.sym].storage
-		if st == .Channel || st == .Storage_Image {
+		if st == .Channel || st == .Storage_Image || st == .Push_Image {
 			return s.sym_ids[e.sym]
 		}
 		if st == .Work_Group_Size {
@@ -550,7 +557,8 @@ emit_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 		stride := buf_stride(u, t)
 		base := binop_raw(s, .I_Mul, t_uint, idx, const_u32(s, u32(stride / 4)))
 		if u.syms[e.sym].storage == .Push_Ptr {
-			psb_ptr := load_push_psb_ptr(s, s.members[e.sym])
+			sym := u.syms[e.sym]
+			psb_ptr := load_push_psb_ptr(s, s.members[e.sym], sym.readonly, sym.writeonly)
 			return buffer_value(s, psb_ptr, t, base, 0, SC_PHYSICAL_STORAGE_BUFFER, 4)
 		}
 		return buffer_value(s, s.sym_ids[e.sym], t, base, 0)
@@ -800,6 +808,20 @@ emit_oplat_pair_from_args :: proc(s: ^Spv, at: Type, argx: []Expr_Id) -> u32 {
 }
 
 @(private)
+emit_oplat_storage_image :: proc(s: ^Spv, arg: Expr_Id) -> u32 {
+	t := expr_type(s.u, arg)
+	raw := emit_oplat_handle_u32(s, s.u.exprs[arg].sym)
+	t_uint := type_id(s, T_UINT)
+	idx := binop_raw(s, .Bitwise_And, t_uint, raw, const_u32(s, 0xFFFF))
+	tbl, img_t := oplat_img_table(s, t)
+	ptr := new_id(s)
+	inst(&s.body, .Access_Chain, ptr_type(s, SC_UNIFORM_CONSTANT, img_t), ptr, tbl, idx)
+	img := new_id(s)
+	inst(&s.body, .Load, img_t, img, ptr)
+	return img
+}
+
+@(private)
 emit_oplat_img_from_arg :: proc(s: ^Spv, at: Type, arg: Expr_Id) -> u32 {
 	u := s.u
 	arrayed := at == T_TEXTURE_2D_ARRAY || at == T_SAMPLER_ARRAY
@@ -824,7 +846,7 @@ emit_user_call :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 	for p, i in ps {
 		pt := ty(u, p.type)
 		switch {
-		case is_handle(pt):
+		case is_handle(pt) || (pt.base == .Image && u.layout == .Oplat):
 			vals[i] = emit_oplat_handle_u32(s, u.exprs[args[i]].sym)
 		case pt.base == .Sampler && u.layout == .Oplat:
 			asym := u.exprs[args[i]].sym
@@ -1181,14 +1203,24 @@ emit_builtin :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 		inst(&s.body, .Image_Query_Size_Lod, rt, r, img, args[1])
 		return r
 	case .Image_Load:
-		img := new_id(s)
-		inst(&s.body, .Load, type_id(s, at), img, args[0])
+		img: u32
+		if u.layout == .Oplat {
+			img = emit_oplat_storage_image(s, argx[0])
+		} else {
+			img = new_id(s)
+			inst(&s.body, .Load, type_id(s, at), img, args[0])
+		}
 		r := new_id(s)
 		inst(&s.body, .Image_Read, rt, r, img, args[1])
 		return r
 	case .Image_Store:
-		img := new_id(s)
-		inst(&s.body, .Load, type_id(s, at), img, args[0])
+		img: u32
+		if u.layout == .Oplat {
+			img = emit_oplat_storage_image(s, argx[0])
+		} else {
+			img = new_id(s)
+			inst(&s.body, .Load, type_id(s, at), img, args[0])
+		}
 		inst(&s.body, .Image_Write, img, args[1], args[2])
 		return 0
 	case .Image_Size:
@@ -1196,8 +1228,13 @@ emit_builtin :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 			inst(&s.caps, .Capability, 50) // ImageQuery
 			s.image_query = true
 		}
-		img := new_id(s)
-		inst(&s.body, .Load, type_id(s, at), img, args[0])
+		img: u32
+		if u.layout == .Oplat {
+			img = emit_oplat_storage_image(s, argx[0])
+		} else {
+			img = new_id(s)
+			inst(&s.body, .Load, type_id(s, at), img, args[0])
+		}
 		r := new_id(s)
 		inst(&s.body, .Image_Query_Size, rt, r, img)
 		return r
@@ -1222,7 +1259,7 @@ emit_atomic :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 			w = binop_raw(s, .I_Add, type_id(s, T_UINT), w, const_u32(s, u32(bp.swz[0])))
 		}
 		ptr = new_id(s)
-		inst(&s.body, .Access_Chain, ptr_type(s, SC_UNIFORM, type_id(s, T_UINT)), ptr, blv.buf_var, const_u32(s, 0), w)
+		inst(&s.body, .Access_Chain, ptr_type(s, blv.sc, type_id(s, T_UINT)), ptr, blv.buf_var, const_u32(s, 0), w)
 		pointee_uint = true
 	} else {
 		lv := emit_lvalue(s, argx[0])

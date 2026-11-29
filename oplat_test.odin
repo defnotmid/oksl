@@ -1,12 +1,14 @@
 package oksl
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 
 @(private = "file")
 expect_jit :: proc(t: ^testing.T, p: ^Program, name: string, loc := #caller_location) {
@@ -597,7 +599,7 @@ precision highp float;
 push P { image2D im; } u;
 out vec4 c; void main() { c = vec4(1.0); }`,
 			{profile = .Glsl, stage = .Fragment, layout = .Oplat},
-			.Push_Unsupported_Field, false,
+			.Compute_Only, false,
 		},
 		{
 			"loose uniform without push in GLSL",
@@ -2676,7 +2678,7 @@ test_oplat_rung3_diagnostics_and_pipeline :: proc(t: ^testing.T) {
 			push Draw { image2D t; } d;
 			layout(location = 0) out vec4 c;
 			void main() { c = vec4(0.0); }`,
-			.Glsl, .Fragment, .Push_Unsupported_Field,
+			.Glsl, .Fragment, .Compute_Only,
 		},
 		{
 			"texture_without_sampler",
@@ -3370,5 +3372,1591 @@ when !ODIN_DISABLE_ASSERT {
 		run_f32(&p, slice.bytes_from_ptr(&push[0], 8), 1, 1, out[:], &scratch, {
 			channel_images = {0 = im},
 		})
+	}
+}
+
+@(private = "file")
+run_compute_both_engines :: proc(
+	t: ^testing.T,
+	p: ^Program,
+	push: []u8,
+	groups: [3]int,
+	opts: Run_Options,
+	name: string,
+	reset: proc(user: rawptr),
+	verify: proc(t: ^testing.T, engine: string, user: rawptr),
+	user: rawptr,
+	loc := #caller_location,
+) {
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+
+	expect_match_jit := p.jit_body != nil
+	if expect_match_jit {
+		if reset != nil {
+			reset(user)
+		}
+		run_compute(p, push, groups, &scratch, opts)
+		verify(t, "jit", user)
+	}
+
+	sb, si := p.jit_body, p.jit_init
+	p.jit_body, p.jit_init = nil, nil
+	defer {
+		p.jit_body, p.jit_init = sb, si
+	}
+	if reset != nil {
+		reset(user)
+	}
+	run_compute(p, push, groups, &scratch, opts)
+	verify(t, "interp", user)
+}
+
+@(test)
+test_oplat_rung4_compute_tex_and_layout :: proc(t: ^testing.T) {
+	// 1. Verify texelFetch / textureSize / textureLod in compute shaders under .Oplat first.
+	ctex_src := `#version 310 es
+layout(local_size_x = 2, local_size_y = 2) in;
+push CompTex {
+	texture2D tex;
+	sampler smp;
+	writeonly vec4* out_px;
+} c;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 sz = textureSize(c.tex, 0);
+	vec2 uv = (vec2(p) + vec2(0.5)) / vec2(sz);
+	vec4 a = texelFetch(c.tex, p, 0);
+	vec4 b = textureLod(c.tex, c.smp, uv, 0.0);
+	c.out_px[p.y * sz.x + p.x] = a + b + vec4(float(sz.x), float(sz.y), 0.0, 0.0);
+}`
+	mc, cerrs, cok := compile(ctex_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, cok, "compute tex compile: %s", format_errors(cerrs, context.temp_allocator))
+	defer destroy(mc)
+	if cok {
+		expect_spirv_v13(t, "r4_compute_tex", mc.spirv)
+		Testing_Ctx :: struct {
+			got: [4][4]u32,
+		}
+		ctx: Testing_Ctx
+		pixels := [2 * 2 * 4]u8{
+			255, 0, 0, 255,   0, 255, 0, 255,
+			0, 0, 255, 255,   255, 255, 255, 255,
+		}
+		tex := Channel_Image{format = .Rgba8, pixels = pixels[:], width = 2, height = 2}
+		Push_CT :: struct { tex, smp: u32, out_px: u64 }
+		cp := Push_CT{tex = 0, smp = 1, out_px = 0x1000_0000}
+		opts := Run_Options{
+			textures = {tex},
+			samplers = OPLAT_SAMPLERS[:],
+			spans    = {{base = cp.out_px, bytes = slice.to_bytes(ctx.got[:])}},
+		}
+		run_compute_both_engines(
+			t,
+			&mc.program,
+			slice.bytes_from_ptr(&cp, size_of(cp)),
+			{1, 1, 1},
+			opts,
+			"r4 compute tex",
+			proc(u: rawptr) { slice.zero((^Testing_Ctx)(u).got[:]) },
+			proc(t: ^testing.T, eng: string, u: rawptr) {
+				got := slice.reinterpret([][4]f32, (^Testing_Ctx)(u).got[:])
+				want := [4][4]f32{
+					{4, 2, 0, 2},
+					{2, 4, 0, 2},
+					{2, 2, 2, 2},
+					{4, 4, 2, 2},
+				}
+				for i in 0 ..< 4 {
+					testing.expectf(t, got[i] == want[i], "%s px[%d] = %v, want %v", eng, i, got[i], want[i])
+				}
+			},
+			&ctx,
+		)
+	}
+
+	// 2. Layout oracle & reflection for the brief's Pass push block.
+	pass_src := `#version 310 es
+layout(local_size_x = 64) in;
+struct Particle {
+	vec2 pos;
+	vec2 vel;
+};
+push Pass {
+	Particle* particles;
+	layout(rgba8) writeonly image2D out_img;
+	layout(r32f) image2D accum;
+	uint* histogram;
+	uint count;
+} p;
+void main() {
+	uint i = gl_GlobalInvocationID.x;
+	if (i >= p.count) return;
+	p.particles[i].pos += p.particles[i].vel;
+	ivec2 q = ivec2(int(i), 0);
+	float prev = imageLoad(p.accum, q).r;
+	imageStore(p.accum, q, vec4(prev + 1.0, 0.0, 0.0, 1.0));
+	imageStore(p.out_img, q, vec4(1.0, 0.5, 0.25, 1.0));
+	atomicAdd(p.histogram[i & 3u], 1u);
+}`
+	mp, perrs, pok := compile(pass_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, pok, "pass compile: %s", format_errors(perrs, context.temp_allocator))
+	defer destroy(mp)
+	if pok {
+		Particle_Odin :: struct { pos: [2]f32, vel: [2]f32 }
+		Pass_Odin :: struct {
+			particles: u64,
+			out_img:   u32,
+			accum:     u32,
+			histogram: u64,
+			count:     u32,
+		}
+		testing.expect_value(t, mp.push.name, "Pass")
+		testing.expect_value(t, mp.push.size, size_of(Pass_Odin))
+		testing.expect_value(t, mp.push.align, align_of(Pass_Odin))
+		testing.expect_value(t, len(mp.push.fields), 5)
+
+		f0, ok0 := find_push_field(mp, "particles")
+		f1, ok1 := find_push_field(mp, "out_img")
+		f2, ok2 := find_push_field(mp, "accum")
+		f3, ok3 := find_push_field(mp, "histogram")
+		f4, ok4 := find_push_field(mp, "count")
+		testing.expect(t, ok0 && f0.kind == .Pointer && f0.offset == int(offset_of(Pass_Odin, particles)) && f0.size == 8 && !f0.readonly && !f0.writeonly)
+		testing.expect(t, ok1 && f1.kind == .Image && f1.offset == int(offset_of(Pass_Odin, out_img)) && f1.size == 4 && f1.format == .Rgba8 && !f1.readonly && f1.writeonly)
+		testing.expect(t, ok2 && f2.kind == .Image && f2.offset == int(offset_of(Pass_Odin, accum)) && f2.size == 4 && f2.format == .R32f && !f2.readonly && !f2.writeonly)
+		testing.expect(t, ok3 && f3.kind == .Pointer && f3.offset == int(offset_of(Pass_Odin, histogram)) && f3.size == 8 && !f3.readonly && !f3.writeonly)
+		testing.expect(t, ok4 && f4.kind == .Value && f4.offset == int(offset_of(Pass_Odin, count)) && f4.size == 4)
+
+		asserts := format_odin_asserts(mp, context.temp_allocator)
+		testing.expect(t, strings.contains(asserts, "#assert(size_of(Particle) == 16)"), asserts)
+		testing.expect(t, strings.contains(asserts, "#assert(size_of(Pass) == 32)"), asserts)
+		testing.expect(t, strings.contains(asserts, "#assert(offset_of(Pass, out_img) == 8)"), asserts)
+		testing.expect(t, strings.contains(asserts, "#assert(offset_of(Pass, accum) == 12)"), asserts)
+		testing.expect(t, strings.contains(asserts, "#assert(offset_of(Pass, histogram) == 16)"), asserts)
+		testing.expect(t, strings.contains(asserts, "#assert(offset_of(Pass, count) == 24)"), asserts)
+		expect_spirv_v13(t, "r4_pass_block", mp.spirv)
+	}
+}
+
+@(test)
+test_oplat_rung4_diagnostics :: proc(t: ^testing.T) {
+	Case :: struct {
+		name:  string,
+		src:   string,
+		stage: Stage,
+		code:  Error_Code,
+	}
+	cases := []Case{
+		{
+			"writeonly_ptr_read",
+			`#version 310 es
+layout(local_size_x = 1) in;
+push P { writeonly uint* out_buf; uint* res; } p;
+void main() { p.res[0] = p.out_buf[0]; }`,
+			.Compute, .Write_Only,
+		},
+		{
+			"writeonly_ptr_compound_assign",
+			`#version 310 es
+layout(local_size_x = 1) in;
+push P { writeonly uint* out_buf; } p;
+void main() { p.out_buf[0] += 1u; }`,
+			.Compute, .Write_Only,
+		},
+		{
+			"writeonly_ptr_increment",
+			`#version 310 es
+layout(local_size_x = 1) in;
+push P { writeonly uint* out_buf; } p;
+void main() { p.out_buf[0]++; }`,
+			.Compute, .Write_Only,
+		},
+		{
+			"readonly_push_image_with_fmt",
+			`#version 310 es
+layout(local_size_x = 1) in;
+push P { layout(rgba8) readonly image2D im; uint* dst; } p;
+void main() { p.dst[0] = uint(imageLoad(p.im, ivec2(0)).x); }`,
+			.Compute, .Push_Image_Readonly,
+		},
+		{
+			"readonly_push_image_no_fmt",
+			`#version 310 es
+layout(local_size_x = 1) in;
+push P { readonly image2D im; } p;
+void main() { ivec2 s = imageSize(p.im); }`,
+			.Compute, .Push_Image_Readonly,
+		},
+		{
+			"push_image_missing_format",
+			`#version 310 es
+layout(local_size_x = 1) in;
+push P { writeonly image2D im; } p;
+void main() { imageStore(p.im, ivec2(0), vec4(1.0)); }`,
+			.Compute, .Image_Format_Required,
+		},
+		{
+			"push_image_in_fragment",
+			`#version 300 es
+precision highp float;
+push P { layout(rgba8) writeonly image2D im; } p;
+out vec4 o;
+void main() { o = vec4(1.0); }`,
+			.Fragment, .Compute_Only,
+		},
+		{
+			"rw_pointer_in_vertex",
+			`#version 300 es
+push P { uint* buf; } p;
+void main() { gl_Position = vec4(float(p.buf[0])); }`,
+			.Vertex, .Push_Pointer_Readonly,
+		},
+		{
+			"wo_pointer_in_fragment",
+			`#version 300 es
+precision highp float;
+push P { writeonly uint* buf; } p;
+out vec4 o;
+void main() { o = vec4(1.0); }`,
+			.Fragment, .Push_Pointer_Readonly,
+		},
+		{
+			"atomic_on_float_field",
+			`#version 310 es
+layout(local_size_x = 1) in;
+struct S { float f; };
+push P { S* s; } p;
+void main() { atomicAdd(p.s[0].f, 1.0); }`,
+			.Compute, .No_Overload,
+		},
+		{
+			"atomic_through_readonly_ptr",
+			`#version 310 es
+layout(local_size_x = 1) in;
+push P { readonly uint* buf; } p;
+void main() { atomicAdd(p.buf[0], 1u); }`,
+			.Compute, .Read_Only,
+		},
+		{
+			"atomic_through_writeonly_ptr",
+			`#version 310 es
+layout(local_size_x = 1) in;
+push P { writeonly uint* buf; } p;
+void main() { atomicAdd(p.buf[0], 1u); }`,
+			.Compute, .Write_Only,
+		},
+		{
+			"image_atomic_rejected",
+			`#version 310 es
+layout(local_size_x = 1) in;
+push P { layout(r32ui) uimage2D im; } p;
+void main() { imageAtomicAdd(p.im, ivec2(0), 1u); }`,
+			.Compute, .Unsupported_Image_Atomic,
+		},
+		{
+			"image2d_array_in_push",
+			`#version 310 es
+layout(local_size_x = 1) in;
+push P { layout(rgba8) writeonly image2DArray im; } p;
+void main() {}`,
+			.Compute, .Push_Unsupported_Field,
+		},
+		{
+			"layout_on_pointer_in_push",
+			`#version 310 es
+layout(local_size_x = 1) in;
+push P { layout(rgba8) uint* p; } b;
+void main() {}`,
+			.Compute, .Push_Unsupported_Field,
+		},
+	}
+	for tc in cases {
+		m, errs, ok := compile(tc.src, {profile = .Glsl, stage = tc.stage, layout = .Oplat})
+		testing.expectf(t, !ok && has_error_code(errs, tc.code), "%s: expected %v, got ok=%v errs=%s", tc.name, tc.code, ok, format_errors(errs, context.temp_allocator))
+		destroy(m)
+	}
+}
+
+@(test)
+test_oplat_rung4_spirv_and_msl :: proc(t: ^testing.T) {
+	// Combined compute shader exercising:
+	// - texture2D + sampler (binding 0 & 2)
+	// - all 6 storage image formats (binding 1), both writeonly & RW, plus layout-less helper param
+	// - RW, WO, RO push pointers + struct fields + all 8 atomics (int & uint) + barriers
+	full_src := `#version 310 es
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct Item {
+	vec4 v;
+	int si;
+	uint ui;
+};
+
+push AllCompute {
+	readonly uint* ro_src;
+	writeonly uint* wo_dst;
+	Item* rw_items;
+	texture2D tex;
+	sampler smp;
+	layout(rgba8) writeonly image2D dst_rgba8;
+	layout(rgba16f) writeonly image2D dst_rgba16f;
+	layout(rgba32f) writeonly image2D dst_rgba32f;
+	layout(r32f) writeonly image2D dst_r32f;
+	layout(r32ui) writeonly uimage2D dst_r32ui;
+	layout(r32i) writeonly iimage2D dst_r32i;
+	layout(rgba8) image2D rw_rgba8;
+	layout(rgba16f) image2D rw_rgba16f;
+	layout(rgba32f) image2D rw_rgba32f;
+	layout(r32f) image2D rw_r32f;
+	layout(r32ui) uimage2D rw_r32ui;
+	layout(r32i) iimage2D rw_r32i;
+} c;
+
+void helper_write8(writeonly highp image2D im, ivec2 q, vec4 val) {
+	imageStore(im, q, val);
+}
+
+void main() {
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 sz = imageSize(c.dst_rgba8);
+	vec4 samp = textureLod(c.tex, c.smp, vec2(q) / max(vec2(sz), vec2(1.0)), 0.0);
+	uint r0 = c.ro_src[uint(q.x)];
+	c.wo_dst[uint(q.x)] = r0 + 1u;
+
+	c.rw_items[0].v = samp;
+	atomicAdd(c.rw_items[0].si, 1);
+	atomicMin(c.rw_items[0].si, 2);
+	atomicMax(c.rw_items[0].si, -2);
+	atomicAnd(c.rw_items[0].si, 7);
+	atomicOr(c.rw_items[0].si, 8);
+	atomicXor(c.rw_items[0].si, 3);
+	int os = atomicExchange(c.rw_items[0].si, 5);
+	atomicCompSwap(c.rw_items[0].si, os, 6);
+
+	atomicAdd(c.rw_items[0].ui, 1u);
+	atomicMin(c.rw_items[0].ui, 2u);
+	atomicMax(c.rw_items[0].ui, 3u);
+	atomicAnd(c.rw_items[0].ui, 7u);
+	atomicOr(c.rw_items[0].ui, 8u);
+	atomicXor(c.rw_items[0].ui, 3u);
+	uint ou = atomicExchange(c.rw_items[0].ui, 5u);
+	atomicCompSwap(c.rw_items[0].ui, ou, 6u);
+
+	memoryBarrierBuffer();
+	memoryBarrierImage();
+	memoryBarrier();
+	groupMemoryBarrier();
+	barrier();
+
+	helper_write8(c.dst_rgba8, q, samp);
+	imageStore(c.dst_rgba16f, q, samp);
+	imageStore(c.dst_rgba32f, q, samp);
+	imageStore(c.dst_r32f, q, samp);
+	imageStore(c.dst_r32ui, q, uvec4(ou, 0u, 0u, 0u));
+	imageStore(c.dst_r32i, q, ivec4(os, 0, 0, 0));
+
+	vec4 p8 = imageLoad(c.rw_rgba8, q);
+	vec4 p16 = imageLoad(c.rw_rgba16f, q);
+	vec4 p32 = imageLoad(c.rw_rgba32f, q);
+	vec4 pf = imageLoad(c.rw_r32f, q);
+	uvec4 pu = imageLoad(c.rw_r32ui, q);
+	ivec4 pi = imageLoad(c.rw_r32i, q);
+	imageStore(c.rw_rgba8, q, p8);
+	imageStore(c.rw_rgba16f, q, p16);
+	imageStore(c.rw_rgba32f, q, p32);
+	imageStore(c.rw_r32f, q, pf);
+	imageStore(c.rw_r32ui, q, pu);
+	imageStore(c.rw_r32i, q, pi);
+}`
+	m, errs, ok := compile(full_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, ok, "r4 full_src compile: %s", format_errors(errs, context.temp_allocator))
+	defer destroy(m)
+	if !ok {
+		return
+	}
+
+	expect_spirv_v13(t, "r4_full_compute", m.spirv)
+
+	// Verify SPIR-V descriptor sets/bindings, PSB decorations, image formats, mask, and Aligned 4.
+	seen_bindings: [3]bool
+	seen_img_fmts: [Image_Format]bool
+	bad_set_or_binding := false
+	names := make(map[u32]string, 32, context.temp_allocator)
+	const_u32_val := make(map[u32]u32, 32, context.temp_allocator)
+	u32_ty_id := u32(0)
+	var_types := make(map[u32]u32, 32, context.temp_allocator)
+	ptr_pointees := make(map[u32]struct{ sc, pt: u32 }, 32, context.temp_allocator)
+	psb_has_non_writable := make(map[u32]bool, 8, context.temp_allocator)
+	psb_has_non_readable := make(map[u32]bool, 8, context.temp_allocator)
+	has_mask_ffff := false
+	has_psb_aligned_load := false
+	has_psb_aligned_store := false
+	psb_ptr_vals := make(map[u32]bool, 64, context.temp_allocator)
+
+	for i := 5; i < len(m.spirv); {
+		wc := int(m.spirv[i] >> 16)
+		op := Op(m.spirv[i] & 0xffff)
+		if wc <= 0 || i + wc > len(m.spirv) {
+			break
+		}
+		#partial switch op {
+		case .Name:
+			if wc >= 3 {
+				id := m.spirv[i + 1]
+				raw_bytes := slice.reinterpret([]u8, m.spirv[i + 2 : i + wc])
+				nul := slice.bytes_from_ptr(raw_data(raw_bytes), len(raw_bytes))
+				z := strings.index_byte(string(nul), 0)
+				names[id] = string(nul[:z]) if z >= 0 else string(nul)
+			}
+		case .Type_Int:
+			if wc >= 4 && m.spirv[i + 2] == 32 && m.spirv[i + 3] == 0 {
+				u32_ty_id = m.spirv[i + 1]
+			}
+		case .Constant:
+			if wc >= 4 && m.spirv[i + 1] == u32_ty_id {
+				const_u32_val[m.spirv[i + 2]] = m.spirv[i + 3]
+			}
+		case .Type_Pointer:
+			if wc >= 4 {
+				ptr_pointees[m.spirv[i + 1]] = {sc = m.spirv[i + 2], pt = m.spirv[i + 3]}
+			}
+		case .Variable:
+			if wc >= 4 {
+				var_types[m.spirv[i + 2]] = m.spirv[i + 1]
+			}
+		case .Type_Image:
+			// OpTypeImage id sampled_type dim depth arrayed ms sampled format
+			if wc >= 9 && m.spirv[i + 7] == 2 {
+				fcode := m.spirv[i + 8]
+				for v, k in SPV_IMAGE_FORMATS {
+					if v == fcode && k != .None {
+						seen_img_fmts[k] = true
+					}
+				}
+			}
+		case .Decorate:
+			if wc >= 4 && m.spirv[i + 2] == DEC_DESCRIPTOR_SET && m.spirv[i + 3] != 0 {
+				bad_set_or_binding = true
+			}
+			if wc >= 4 && m.spirv[i + 2] == DEC_BINDING {
+				b := m.spirv[i + 3]
+				if b >= 3 {
+					bad_set_or_binding = true
+				} else {
+					seen_bindings[b] = true
+				}
+			}
+		case .Member_Decorate:
+			if wc >= 4 && m.spirv[i + 2] == 0 {
+				st := m.spirv[i + 1]
+				if m.spirv[i + 3] == DEC_NON_WRITABLE {
+					psb_has_non_writable[st] = true
+				}
+				if m.spirv[i + 3] == DEC_NON_READABLE {
+					psb_has_non_readable[st] = true
+				}
+			}
+		case .Bitwise_And:
+			if wc >= 5 {
+				if val, has := const_u32_val[m.spirv[i + 4]]; has && val == 0xFFFF {
+					has_mask_ffff = true
+				}
+			}
+		case .Access_Chain:
+			if wc >= 4 {
+				if info, is_p := ptr_pointees[m.spirv[i + 1]]; is_p && info.sc == SC_PHYSICAL_STORAGE_BUFFER {
+					psb_ptr_vals[m.spirv[i + 2]] = true
+				}
+			}
+		case .Load:
+			if wc >= 6 && psb_ptr_vals[m.spirv[i + 3]] && m.spirv[i + 4] == MEM_ALIGNED && m.spirv[i + 5] == 4 {
+				has_psb_aligned_load = true
+			}
+		case .Store:
+			if wc >= 5 && psb_ptr_vals[m.spirv[i + 1]] && m.spirv[i + 3] == MEM_ALIGNED && m.spirv[i + 4] == 4 {
+				has_psb_aligned_store = true
+			}
+		}
+		i += wc
+	}
+	testing.expect(t, !bad_set_or_binding, "unexpected descriptor set or binding")
+	testing.expect(t, seen_bindings[0] && seen_bindings[1] && seen_bindings[2], "expected bindings 0, 1, and 2")
+	for f in ([6]Image_Format{.Rgba8, .Rgba16f, .Rgba32f, .R32f, .R32ui, .R32i}) {
+		testing.expectf(t, seen_img_fmts[f], "missing SPIR-V OpTypeImage format %v", f)
+	}
+	for id, nm in names {
+		if nm == "Oksl_Psb_Words" {
+			testing.expect(t, psb_has_non_writable[id], "readonly PSB missing NonWritable")
+		} else if nm == "Oksl_Psb_Words_RW" {
+			testing.expect(t, !psb_has_non_writable[id] && !psb_has_non_readable[id], "read-write PSB has unexpected access decoration")
+		} else if nm == "Oksl_Psb_Words_WO" {
+			testing.expect(t, psb_has_non_readable[id], "writeonly PSB missing NonReadable")
+		}
+	}
+	testing.expect(t, has_mask_ffff, "missing 0xFFFF image handle mask in SPIR-V")
+	testing.expect(t, has_psb_aligned_load && has_psb_aligned_store, "missing Aligned 4 on PhysicalStorageBuffer load/store")
+
+	// Check MSL declarations & table views.
+	for sub in ([?]string{
+		"const device uint* ok_ro_src;",
+		"device uint* ok_wo_dst;",
+		"device uint* ok_rw_items;",
+		"uint ok_dst_rgba8;",
+		"constant ok_AllCompute& u [[buffer(0)]]",
+		"constant Tables& tables [[buffer(1)]]",
+		"constant Smp* oksl_smp [[buffer(2)]]",
+		"oksl_fence(",
+		"tables.img2d_w[(u.ok_dst_rgba8) & 0xFFFFu].t",
+		"tables.img2d_w[(u.ok_dst_rgba16f) & 0xFFFFu].t",
+		"tables.img2d_w[(u.ok_dst_rgba32f) & 0xFFFFu].t",
+		"tables.img2d_w[(u.ok_dst_r32f) & 0xFFFFu].t",
+		"tables.uimg2d_rw[(u.ok_dst_r32ui) & 0xFFFFu].t",
+		"tables.iimg2d_rw[(u.ok_dst_r32i) & 0xFFFFu].t",
+		"tables.img2d_rw[(u.ok_rw_rgba8) & 0xFFFFu].t",
+		"tables.img2d_rw[(u.ok_rw_rgba16f) & 0xFFFFu].t",
+		"tables.img2d_rw[(u.ok_rw_rgba32f) & 0xFFFFu].t",
+		"tables.img2d_rw[(u.ok_rw_r32f) & 0xFFFFu].t",
+		"tables.uimg2d_rw[(u.ok_rw_r32ui) & 0xFFFFu].t",
+		"tables.iimg2d_rw[(u.ok_rw_r32i) & 0xFFFFu].t",
+	}) {
+		testing.expectf(t, strings.contains(m.msl, sub), "MSL missing %q", sub)
+	}
+}
+
+@(test)
+test_oplat_rung4_corpus_ports :: proc(t: ^testing.T) {
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+
+	compile_both :: proc(t: ^testing.T, name, sdl_src, oplat_src: string) -> (ms, mo: ^Module, ok: bool) {
+		errs_s, errs_o: []Error
+		ok_s, ok_o: bool
+		ms, errs_s, ok_s = compile(sdl_src, {profile = .Glsl, stage = .Compute})
+		mo, errs_o, ok_o = compile(oplat_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+		testing.expectf(t, ok_s, "%s sdl: %s", name, format_errors(errs_s, context.temp_allocator))
+		testing.expectf(t, ok_o, "%s oplat: %s", name, format_errors(errs_o, context.temp_allocator))
+		if ok_o {
+			expect_spirv_v13(t, name, mo.spirv)
+			testing.expect_value(t, mo.program.jit_body != nil, ms.program.jit_body != nil)
+			if name == "particles" || name == "downsample" || name == "resample" || name == "nv12" || name == "image_war" {
+				expect_jit(t, &mo.program, name)
+			}
+		}
+		return ms, mo, ok_s && ok_o
+	}
+
+	// 1. particles.comp
+	{
+		sdl_src := #load("testdata/particles.comp", string)
+		oplat_src := `#version 310 es
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 2) in;
+struct Particle {
+	vec3 pos;
+	float mass;
+	vec3 vel;
+	uint steps;
+};
+push ParticlesPush {
+	Particle* items;
+	readonly vec4* impulses;
+	float uDt;
+	uint uCount;
+} p;
+const uint GROUP_THREADS = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
+void advance(inout vec3 pos, vec3 vel, float dt) { pos += vel * dt; }
+void main() {
+	uvec3 grid = gl_NumWorkGroups * gl_WorkGroupSize;
+	uvec3 gid = gl_GlobalInvocationID;
+	uint linear = (gid.z * grid.y + gid.y) * grid.x + gid.x;
+	uint group_linear = ((gl_WorkGroupID.z * gl_NumWorkGroups.y + gl_WorkGroupID.y) * gl_NumWorkGroups.x + gl_WorkGroupID.x) * GROUP_THREADS + gl_LocalInvocationIndex;
+	if (linear >= p.uCount || gl_LocalInvocationID.z >= gl_WorkGroupSize.z) {
+		return;
+	}
+	vec4 imp = p.impulses[group_linear & 15u];
+	float inv_m = 1.0 / max(p.items[linear].mass, 0.25);
+	p.items[linear].vel += imp.xyz * (p.uDt * inv_m);
+	advance(p.items[linear].pos, p.items[linear].vel, p.uDt);
+	p.items[linear].pos.xy += vec2(imp.w * 0.125, -imp.w * 0.125);
+	p.items[linear].steps++;
+}`
+		ms, mo, ok := compile_both(t, "particles", sdl_src, oplat_src)
+		defer destroy(ms); defer destroy(mo)
+		if ok {
+			N :: 96
+			forces := make([]u32, 16 * 4, context.temp_allocator)
+			for &f, i in forces { f = transmute(u32)(f32((i % 9) - 4) * 0.25) }
+			state_sd := make([]u32, N * 8, context.temp_allocator)
+			state_op := make([]u32, N * 8, context.temp_allocator)
+			for i in 0 ..< N {
+				b := i * 8
+				state_sd[b + 0] = transmute(u32)(f32(i) * 0.5)
+				state_sd[b + 1] = transmute(u32)(f32(i % 7) * -0.25)
+				state_sd[b + 2] = transmute(u32)(f32(i % 5) * 0.75)
+				state_sd[b + 3] = transmute(u32)(f32(0.5 + f32(i % 4) * 0.5))
+				state_sd[b + 4] = transmute(u32)(f32(i % 3) * 0.125)
+				state_sd[b + 5] = transmute(u32)(f32(i % 4) * -0.125)
+				state_sd[b + 6] = transmute(u32)(f32(0.25))
+				state_sd[b + 7] = u32(i)
+			}
+			ub := make([]u8, ms.block_size, context.temp_allocator)
+			set_uniform(ms, ub, "uDt", {0.0625})
+			set_uniform(ms, ub, "uCount", {f32(N)})
+			run_compute(&ms.program, ub, {3, 1, 1}, &scratch, {buffers = {forces, state_sd}})
+
+			P_Push :: struct { items, impulses: u64, dt: f32, count: u32 }
+			pp := P_Push{items = 0x1000_0000, impulses = 0x2000_0000, dt = 0.0625, count = N}
+			pb := slice.bytes_from_ptr(&pp, size_of(pp))
+			Ctx :: struct { orig, buf, forces: []u32 }
+			ctx := Ctx{orig = state_sd, buf = state_op, forces = forces}
+			opts := Run_Options{spans = {{pp.items, slice.to_bytes(state_op)}, {pp.impulses, slice.to_bytes(forces)}}}
+			run_compute_both_engines(t, &mo.program, pb, {3, 1, 1}, opts, "particles",
+				proc(u: rawptr) {
+					c := (^Ctx)(u)
+					for i in 0 ..< N {
+						b := i * 8
+						c.buf[b + 0] = transmute(u32)(f32(i) * 0.5)
+						c.buf[b + 1] = transmute(u32)(f32(i % 7) * -0.25)
+						c.buf[b + 2] = transmute(u32)(f32(i % 5) * 0.75)
+						c.buf[b + 3] = transmute(u32)(f32(0.5 + f32(i % 4) * 0.5))
+						c.buf[b + 4] = transmute(u32)(f32(i % 3) * 0.125)
+						c.buf[b + 5] = transmute(u32)(f32(i % 4) * -0.125)
+						c.buf[b + 6] = transmute(u32)(f32(0.25))
+						c.buf[b + 7] = u32(i)
+					}
+				},
+				proc(t: ^testing.T, eng: string, u: rawptr) {
+					c := (^Ctx)(u)
+					testing.expectf(t, slice.equal(c.buf, c.orig), "particles %s mismatch", eng)
+				}, &ctx)
+		}
+	}
+
+	// 2. grid_bin.comp
+	{
+		sdl_src := #load("testdata/grid_bin.comp", string)
+		oplat_src := `#version 310 es
+layout(local_size_x = 32, local_size_y = 4) in;
+push GridPush {
+	readonly uvec2* items;
+	writeonly uint* words;
+} g;
+shared uint sh_counts[16];
+shared uint sh_offsets[16];
+shared uint sh_scan_tmp[16];
+shared uint sh_cell[128];
+void main() {
+	uint tid = gl_LocalInvocationIndex;
+	uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+	if (tid < 16u) { sh_counts[tid] = 0u; }
+	barrier();
+	uvec2 item = g.items[(wg * 128u + tid) & 2047u];
+	uint cell = (item.x ^ (item.y >> 4u) ^ tid) & 15u;
+	sh_cell[tid] = cell;
+	atomicAdd(sh_counts[cell], 1u);
+	barrier();
+	if (tid < 16u) { sh_offsets[tid] = tid > 0u ? sh_counts[tid - 1u] : 0u; }
+	barrier();
+	for (uint stride = 1u; stride < 16u; stride <<= 1u) {
+		if (tid < 16u) {
+			uint v = sh_offsets[tid];
+			if (tid >= stride) { v += sh_offsets[tid - stride]; }
+			sh_scan_tmp[tid] = v;
+		}
+		barrier();
+		if (tid < 16u) { sh_offsets[tid] = sh_scan_tmp[tid]; }
+		barrier();
+	}
+	uint rank = 0u;
+	for (uint j = 0u; j < tid; ++j) {
+		if (sh_cell[j] == cell) { rank += 1u; }
+	}
+	uint base = (wg & 23u) * 160u;
+	if (tid < 16u) {
+		g.words[base + tid] = sh_offsets[tid];
+		g.words[base + 16u + tid] = sh_counts[tid];
+	}
+	uint dst = sh_offsets[cell] + rank;
+	g.words[base + 32u + dst] = (tid << 8u) | cell;
+}`
+		ms, mo, ok := compile_both(t, "grid_bin", sdl_src, oplat_src)
+		defer destroy(ms); defer destroy(mo)
+		if ok {
+			pieces := make([]u32, 2048 * 2, context.temp_allocator)
+			for &w, i in pieces { w = u32(i * 2654435761) }
+			grid_sd := make([]u32, 4 * 160, context.temp_allocator)
+			grid_op := make([]u32, 4 * 160, context.temp_allocator)
+			run_compute(&ms.program, nil, {2, 2, 1}, &scratch, {buffers = {pieces, grid_sd}})
+			P :: struct { items, words: u64 }
+			pp := P{0x1000_0000, 0x2000_0000}
+			Ctx :: struct { orig, buf: []u32 }
+			ctx := Ctx{grid_sd, grid_op}
+			run_compute_both_engines(t, &mo.program, slice.bytes_from_ptr(&pp, size_of(pp)), {2, 2, 1},
+				{spans = {{pp.items, slice.to_bytes(pieces)}, {pp.words, slice.to_bytes(grid_op)}}},
+				"grid_bin",
+				proc(u: rawptr) { slice.zero((^Ctx)(u).buf) },
+				proc(t: ^testing.T, eng: string, u: rawptr) {
+					c := (^Ctx)(u)
+					testing.expectf(t, slice.equal(c.buf, c.orig), "grid_bin %s mismatch", eng)
+				}, &ctx)
+		}
+	}
+
+	// 3. histogram.comp
+	{
+		sdl_src := #load("testdata/histogram.comp", string)
+		oplat_src := `#version 310 es
+layout(local_size_x = 16, local_size_y = 8) in;
+push HistPush {
+	readonly uint* words;
+	uint* bins;
+} h;
+shared uint sh_bins[256];
+shared uint sh_pair_sum;
+void main() {
+	uint tid = gl_LocalInvocationIndex;
+	uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+	sh_bins[tid] = 0u;
+	sh_bins[tid + 128u] = 0u;
+	if (tid == 0u) { sh_pair_sum = 0u; }
+	barrier();
+	for (uint k = 0u; k < 4u; ++k) {
+		uint idx = (wg * 512u + k * 128u + tid) & 4095u;
+		uint w = h.words[idx];
+		uint b = (w ^ (w >> 8u) ^ (k * 37u)) & 255u;
+		uint prev = atomicAdd(sh_bins[b], 1u);
+		atomicAdd(sh_pair_sum, prev);
+	}
+	memoryBarrierShared();
+	barrier();
+	uint c0 = sh_bins[tid];
+	uint c1 = sh_bins[tid + 128u];
+	if (c0 > 0u) { atomicAdd(h.bins[tid], c0); }
+	if (c1 > 0u) { atomicAdd(h.bins[tid + 128u], c1); }
+	if (tid == 0u) { atomicAdd(h.bins[256], sh_pair_sum); }
+}`
+		ms, mo, ok := compile_both(t, "histogram", sdl_src, oplat_src)
+		defer destroy(ms); defer destroy(mo)
+		if ok {
+			words := make([]u32, 4096, context.temp_allocator)
+			for &w, i in words { w = u32(i * 1103515245 + 12345) }
+			bins_sd := make([]u32, 257, context.temp_allocator)
+			bins_op := make([]u32, 257, context.temp_allocator)
+			run_compute(&ms.program, nil, {4, 2, 1}, &scratch, {buffers = {words, bins_sd}})
+			P :: struct { words, bins: u64 }
+			pp := P{0x1000_0000, 0x2000_0000}
+			Ctx :: struct { orig, buf: []u32 }
+			ctx := Ctx{bins_sd, bins_op}
+			run_compute_both_engines(t, &mo.program, slice.bytes_from_ptr(&pp, size_of(pp)), {4, 2, 1},
+				{spans = {{pp.words, slice.to_bytes(words)}, {pp.bins, slice.to_bytes(bins_op)}}},
+				"histogram",
+				proc(u: rawptr) { slice.zero((^Ctx)(u).buf) },
+				proc(t: ^testing.T, eng: string, u: rawptr) {
+					c := (^Ctx)(u)
+					testing.expectf(t, slice.equal(c.buf, c.orig), "histogram %s mismatch", eng)
+				}, &ctx)
+		}
+	}
+
+	// 4. downsample.comp (readonly images -> texture2D + texelFetch; all 6 formats; layout-less writeonly image2D helper)
+	{
+		sdl_src := #load("testdata/downsample.comp", string)
+		oplat_src := `#version 310 es
+layout(local_size_x = 8, local_size_y = 8) in;
+push DownPush {
+	texture2D src8;
+	texture2D src16;
+	texture2D src32;
+	layout(r32f) image2D rwF;
+	layout(r32ui) uimage2D rwU;
+	layout(r32i) iimage2D rwI;
+	layout(rgba8) writeonly image2D dst8;
+	layout(rgba16f) writeonly image2D dst16;
+	layout(rgba32f) writeonly image2D dst32;
+	float uScale;
+} d;
+ivec2 clamp_coord(ivec2 p, ivec2 hi) { return clamp(p, ivec2(0), hi); }
+void write_out16(writeonly highp image2D im, ivec2 q, vec4 v) { imageStore(im, q, v); }
+void write_out8(writeonly highp image2D im, ivec2 q, vec4 v) { imageStore(im, q, clamp(v, vec4(0.0), vec4(1.0))); }
+void main() {
+	ivec2 out_size = imageSize(d.dst16);
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+	if (q.x >= out_size.x || q.y >= out_size.y) { return; }
+	ivec2 hi8 = textureSize(d.src8, 0) - ivec2(1);
+	ivec2 p = q * 2;
+	vec4 box = (texelFetch(d.src8, clamp_coord(p, hi8), 0)
+	          + texelFetch(d.src8, clamp_coord(p + ivec2(1, 0), hi8), 0)
+	          + texelFetch(d.src8, clamp_coord(p + ivec2(0, 1), hi8), 0)
+	          + texelFetch(d.src8, clamp_coord(p + ivec2(1, 1), hi8), 0)) * 0.25;
+	ivec2 hi16 = textureSize(d.src16, 0) - ivec2(1);
+	vec4 h16 = texelFetch(d.src16, clamp_coord(p, hi16), 0);
+	ivec2 hi32 = textureSize(d.src32, 0) - ivec2(1);
+	vec4 h32 = texelFetch(d.src32, clamp_coord(p, hi32), 0);
+	float prev_f = imageLoad(d.rwF, q).r;
+	uint prev_u = imageLoad(d.rwU, q).r;
+	int prev_i = imageLoad(d.rwI, q).r;
+	float luma = dot(box.rgb, vec3(0.25, 0.5, 0.25)) + h16.r * 0.125;
+	imageStore(d.rwF, q, vec4(prev_f + luma, 0.0, 0.0, 1.0));
+	imageStore(d.rwU, q, uvec4(prev_u + uint(q.x + q.y) + 1u, 0u, 0u, 0u));
+	imageStore(d.rwI, q, ivec4(prev_i - q.x + q.y * 2, 0, 0, 0));
+	vec4 combined = box * d.uScale + h16 * 0.25 + h32 * 0.125;
+	write_out16(d.dst16, q, combined);
+	imageStore(d.dst32, q, combined + vec4(prev_f * 0.0625, float(prev_u & 15u) * 0.0625, float(prev_i) * 0.00390625, 0.0));
+	write_out8(d.dst8, q, box * 0.75 + h16 * 0.125);
+}`
+		ms, mo, ok := compile_both(t, "downsample", sdl_src, oplat_src)
+		defer destroy(ms); defer destroy(mo)
+		if ok {
+			SW, SH :: 8, 8
+			DW, DH :: 4, 4
+			src8_px := make([]u8, SW * SH * 4, context.temp_allocator)
+			for &v, i in src8_px { v = u8((i * 29 + 11) & 0xFF) }
+			src16_px := make([]u16, SW * SH * 4, context.temp_allocator)
+			for &v, i in src16_px { v = f32_to_f16(f32(i % 13) * 0.125) }
+			src32_fl := make([][4]f32, SW * SH, context.temp_allocator)
+			for &v, i in src32_fl { v = {f32(i) * 0.03125, 0.5, -0.25, 1.0} }
+
+			rwF_sd := make([]u8, DW * DH * 4, context.temp_allocator)
+			rwU_sd := make([]u8, DW * DH * 4, context.temp_allocator)
+			rwI_sd := make([]u8, DW * DH * 4, context.temp_allocator)
+			dst8_sd := make([]u8, DW * DH * 4, context.temp_allocator)
+			dst16_sd := make([]u8, DW * DH * 8, context.temp_allocator)
+			dst32_sd := make([]u8, DW * DH * 16, context.temp_allocator)
+
+			rwF_op := make([]u8, DW * DH * 4, context.temp_allocator)
+			rwU_op := make([]u8, DW * DH * 4, context.temp_allocator)
+			rwI_op := make([]u8, DW * DH * 4, context.temp_allocator)
+			dst8_op := make([]u8, DW * DH * 4, context.temp_allocator)
+			dst16_op := make([]u8, DW * DH * 8, context.temp_allocator)
+			dst32_op := make([]u8, DW * DH * 16, context.temp_allocator)
+
+			init_rw := proc(rf, ru, ri: []u8) {
+				rf_f := slice.reinterpret([]f32, rf)
+				ru_u := slice.reinterpret([]u32, ru)
+				ri_i := slice.reinterpret([]i32, ri)
+				for i in 0 ..< DW * DH {
+					rf_f[i] = f32(i) * 0.5
+					ru_u[i] = u32(i + 10)
+					ri_i[i] = i32(i) - 5
+				}
+			}
+			init_rw(rwF_sd, rwU_sd, rwI_sd)
+			ub := make([]u8, ms.block_size, context.temp_allocator)
+			set_uniform(ms, ub, "uScale", {1.25})
+			s16_bytes := slice.to_bytes(src16_px)
+			s32_bytes := slice.to_bytes(src32_fl)
+			run_compute(&ms.program, ub, {1, 1, 1}, &scratch, {images = {
+				{data = src8_px, width = SW, height = SH, format = .Rgba8},
+				{data = s16_bytes, width = SW, height = SH, format = .Rgba16f},
+				{data = s32_bytes, width = SW, height = SH, format = .Rgba32f},
+				{data = rwF_sd, width = DW, height = DH, format = .R32f},
+				{data = rwU_sd, width = DW, height = DH, format = .R32ui},
+				{data = rwI_sd, width = DW, height = DH, format = .R32i},
+				{data = dst8_sd, width = DW, height = DH, format = .Rgba8},
+				{data = dst16_sd, width = DW, height = DH, format = .Rgba16f},
+				{data = dst32_sd, width = DW, height = DH, format = .Rgba32f},
+			}})
+
+			D_Push :: struct { src8, src16, src32, rwF, rwU, rwI, dst8, dst16, dst32: u32, scale: f32 }
+			dp := D_Push{0, 1, 2, 0, 1, 2, 3, 4, 5, 1.25}
+			Ctx :: struct {
+				sd: [6][]u8,
+				op: [6][]u8,
+			}
+			ctx := Ctx{
+				sd = {rwF_sd, rwU_sd, rwI_sd, dst8_sd, dst16_sd, dst32_sd},
+				op = {rwF_op, rwU_op, rwI_op, dst8_op, dst16_op, dst32_op},
+			}
+			opts := Run_Options{
+				textures = {
+					{format = .Rgba8, pixels = src8_px, width = SW, height = SH},
+					{format = .Rgba16f, pixels = s16_bytes, width = SW, height = SH},
+					channel_image(src32_fl, SW, SH),
+				},
+				images = {
+					{data = rwF_op, width = DW, height = DH, format = .R32f},
+					{data = rwU_op, width = DW, height = DH, format = .R32ui},
+					{data = rwI_op, width = DW, height = DH, format = .R32i},
+					{data = dst8_op, width = DW, height = DH, format = .Rgba8},
+					{data = dst16_op, width = DW, height = DH, format = .Rgba16f},
+					{data = dst32_op, width = DW, height = DH, format = .Rgba32f},
+				},
+			}
+			run_compute_both_engines(t, &mo.program, slice.bytes_from_ptr(&dp, size_of(dp)), {1, 1, 1}, opts, "downsample",
+				proc(u: rawptr) {
+					c := (^Ctx)(u)
+					rf_f := slice.reinterpret([]f32, c.op[0])
+					ru_u := slice.reinterpret([]u32, c.op[1])
+					ri_i := slice.reinterpret([]i32, c.op[2])
+					for i in 0 ..< DW * DH {
+						rf_f[i] = f32(i) * 0.5
+						ru_u[i] = u32(i + 10)
+						ri_i[i] = i32(i) - 5
+					}
+					for k in 3 ..< 6 { slice.zero(c.op[k]) }
+				},
+				proc(t: ^testing.T, eng: string, u: rawptr) {
+					c := (^Ctx)(u)
+					for k in 0 ..< 6 {
+						testing.expectf(t, slice.equal(c.op[k], c.sd[k]), "downsample %s img[%d] mismatch", eng, k)
+					}
+				}, &ctx)
+		}
+	}
+
+	// 5. resample.comp (textureSize, texelFetch, textureLod, textureGrad, r32ui, rgba32f)
+	{
+		sdl_src := #load("testdata/resample.comp", string)
+		oplat_src := `#version 310 es
+layout(local_size_x = 8, local_size_y = 8) in;
+push ResamplePush {
+	texture2D uTex;
+	sampler uSmp;
+	layout(r32ui) uimage2D tapCounts;
+	layout(rgba32f) writeonly image2D outColor;
+} r;
+void main() {
+	ivec2 sz = imageSize(r.outColor);
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= sz.x || p.y >= sz.y) { return; }
+	ivec2 tsz = textureSize(r.uTex, 0);
+	vec2 uv = (vec2(p) + vec2(0.5)) / vec2(sz);
+	vec4 base = texelFetch(r.uTex, ivec2(p.x % tsz.x, p.y % tsz.y), 0);
+	vec4 mip1 = textureLod(r.uTex, r.uSmp, uv, 1.0);
+	float step_uv = ((p.x + p.y) & 1) == 0 ? (2.0 / float(tsz.x)) : (4.0 / float(tsz.x));
+	vec4 grad = textureGrad(r.uTex, r.uSmp, uv, vec2(step_uv, 0.0), vec2(0.0, step_uv));
+	uint prev = imageLoad(r.tapCounts, p).r;
+	imageStore(r.tapCounts, p, uvec4(prev + 3u, 0u, 0u, 0u));
+	imageStore(r.outColor, p, (base + mip1 + grad) / 3.0);
+}`
+		ms, mo, ok := compile_both(t, "resample", sdl_src, oplat_src)
+		defer destroy(ms); defer destroy(mo)
+		if ok {
+			TW, TH :: 8, 8
+			l0 := make([]u8, TW * TH * 4, context.temp_allocator)
+			for &v, i in l0 { v = u8((i * 19 + 5) & 0xFF) }
+			l1 := make([]u8, (TW / 2) * (TH / 2) * 4, context.temp_allocator)
+			for &v, i in l1 { v = u8((i * 37 + 9) & 0xFF) }
+			lvls := [1]Channel_Level{{texels = l1, width = TW / 2, height = TH / 2}}
+			timg := Channel_Image{format = .Rgba8, pixels = l0, width = TW, height = TH, levels = lvls[:], filter = .Linear, wrap = {.Clamp, .Clamp}}
+
+			tap_sd := make([]u8, TW * TH * 4, context.temp_allocator)
+			out_sd := make([]u8, TW * TH * 16, context.temp_allocator)
+			tap_op := make([]u8, TW * TH * 4, context.temp_allocator)
+			out_op := make([]u8, TW * TH * 16, context.temp_allocator)
+			run_compute(&ms.program, nil, {1, 1, 1}, &scratch, {
+				channel_images = {0 = timg},
+				images = {
+					{data = tap_sd, width = TW, height = TH, format = .R32ui},
+					{data = out_sd, width = TW, height = TH, format = .Rgba32f},
+				},
+			})
+			R_Push :: struct { uTex, uSmp, tapCounts, outColor: u32 }
+			rp := R_Push{0, 0, 0, 1}
+			Ctx :: struct { t_sd, o_sd, t_op, o_op: []u8 }
+			ctx := Ctx{tap_sd, out_sd, tap_op, out_op}
+			run_compute_both_engines(t, &mo.program, slice.bytes_from_ptr(&rp, size_of(rp)), {1, 1, 1},
+				{
+					textures = {timg},
+					samplers = OPLAT_SAMPLERS[:],
+					images   = {
+						{data = tap_op, width = TW, height = TH, format = .R32ui},
+						{data = out_op, width = TW, height = TH, format = .Rgba32f},
+					},
+				},
+				"resample",
+				proc(u: rawptr) { c := (^Ctx)(u); slice.zero(c.t_op); slice.zero(c.o_op) },
+				proc(t: ^testing.T, eng: string, u: rawptr) {
+					c := (^Ctx)(u)
+					testing.expectf(t, slice.equal(c.t_op, c.t_sd), "resample %s tapCounts mismatch", eng)
+					testing.expectf(t, slice.equal(c.o_op, c.o_sd), "resample %s outColor mismatch", eng)
+				}, &ctx)
+		}
+	}
+
+	// 6. nv12.comp (main case: RGBA-to-NV12 ported to texture2D + texelFetch + writeonly uint* + push values)
+	{
+		sdl_src := #load("testdata/nv12.comp", string)
+		oplat_src := #load("testdata/oplat/nv12.comp", string)
+		ms, mo, ok := compile_both(t, "nv12", sdl_src, oplat_src)
+		defer destroy(ms); defer destroy(mo)
+		if ok {
+			W, H :: 34, 18
+			SRC_STRIDE :: W * 4 + 12
+			Y_STRIDE :: 40
+			CHROMA_OFFSET :: Y_STRIDE * H
+			OUT_WORDS :: (CHROMA_OFFSET + Y_STRIDE * (H / 2)) / 4
+			rgba := make([]u8, SRC_STRIDE * H, context.temp_allocator)
+			for y in 0 ..< H {
+				row := rgba[y * SRC_STRIDE:]
+				for x in 0 ..< W {
+					row[x * 4 + 0] = u8((x * 37 + y * 13 + 7) & 0xff)
+					row[x * 4 + 1] = u8((x * 19 + y * 53 + 101) & 0xff)
+					row[x * 4 + 2] = u8((x * 71 + y * 29 + 211) & 0xff)
+					row[x * 4 + 3] = 255
+				}
+			}
+			Nv12_Push :: struct {
+				source:      u32,
+				destination: u64,
+				ky, ku, kv:  [4]i32,
+				size:        [4]u32,
+			}
+			// Also test Odin layout assertions against reflection for nv12 push block.
+			testing.expect_value(t, mo.push.size, size_of(Nv12_Push))
+			testing.expect_value(t, mo.push.align, align_of(Nv12_Push))
+			asserts := format_odin_asserts(mo, context.temp_allocator)
+			testing.expect(t, strings.contains(asserts, fmt.tprintf("#assert(size_of(Nv12Push) == %d)", size_of(Nv12_Push))), asserts)
+
+			ky := [4]i32{12000, 40300, 4100, (16 << 16) + (1 << 15)}
+			ku := [4]i32{-6500, -21800, 28300, (128 << 18) + (1 << 17)}
+			kv := [4]i32{28300, -25700, -2600, 255}
+			sz := [4]u32{W, H, Y_STRIDE, CHROMA_OFFSET}
+
+			ub := make([]u8, ms.block_size, context.temp_allocator)
+			copy(ub[0:16], slice.to_bytes(ky[:]))
+			copy(ub[16:32], slice.to_bytes(ku[:]))
+			copy(ub[32:48], slice.to_bytes(kv[:]))
+			copy(ub[48:64], slice.to_bytes(sz[:]))
+
+			words_sd := make([]u32, OUT_WORDS, context.temp_allocator)
+			words_op := make([]u32, OUT_WORDS, context.temp_allocator)
+			groups := [3]int{((Y_STRIDE / 8) + 7) / 8, ((H / 2) + 7) / 8, 1}
+			run_compute(&ms.program, ub, groups, &scratch, {
+				images  = {{data = rgba, width = W, height = H, stride = SRC_STRIDE, format = .Rgba8}},
+				buffers = {words_sd},
+			})
+
+			np := Nv12_Push{source = 0x0007_0000, destination = 0x3000_0000, ky = ky, ku = ku, kv = kv, size = sz}
+			Ctx :: struct { orig, buf: []u32 }
+			ctx := Ctx{words_sd, words_op}
+			run_compute_both_engines(t, &mo.program, slice.bytes_from_ptr(&np, size_of(np)), groups,
+				{
+					textures = {{format = .Rgba8, pixels = rgba, width = W, height = H, stride = SRC_STRIDE}},
+					spans    = {{base = np.destination, bytes = slice.to_bytes(words_op)}},
+				},
+				"nv12",
+				proc(u: rawptr) {
+					for &w in (^Ctx)(u).buf { w = 0xa5a5_5a5a }
+				},
+				proc(t: ^testing.T, eng: string, u: rawptr) {
+					c := (^Ctx)(u)
+					testing.expectf(t, slice.equal(c.buf, c.orig), "nv12 %s mismatch", eng)
+				}, &ctx)
+		}
+	}
+
+	// 7. tile_max.comp
+	{
+		sdl_src := #load("testdata/tile_max.comp", string)
+		oplat_src := `#version 310 es
+layout(local_size_x = 16, local_size_y = 16) in;
+push TilePush {
+	readonly vec4* samples;
+	writeonly vec4* tile_max;
+} t;
+shared vec4 sh_tile[256];
+vec4 pick_max(vec4 a, vec4 b) {
+	if (b.w > a.w) { return b; }
+	if (b.w < a.w) { return a; }
+	if (b.x != a.x) { return b.x > a.x ? b : a; }
+	if (b.y != a.y) { return b.y > a.y ? b : a; }
+	return b.z > a.z ? b : a;
+}
+void main() {
+	uint tid = gl_LocalInvocationIndex;
+	uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+	uint idx = (wg * 256u + tid) & 1023u;
+	vec4 s = t.samples[idx];
+	float score = dot(s.xy, s.xy) + abs(s.z) * 0.25;
+	sh_tile[tid] = vec4(s.xyz, score);
+	barrier();
+	for (uint step = 128u; step > 0u; step >>= 1u) {
+		if (tid < step) { sh_tile[tid] = pick_max(sh_tile[tid], sh_tile[tid + step]); }
+		barrier();
+	}
+	if (tid == 0u) { t.tile_max[wg] = sh_tile[0]; }
+}`
+		ms, mo, ok := compile_both(t, "tile_max", sdl_src, oplat_src)
+		defer destroy(ms); defer destroy(mo)
+		if ok {
+			samples := make([]u32, 1024 * 4, context.temp_allocator)
+			for &w, i in samples { w = transmute(u32)(f32((i * 17 % 41) - 20) * 0.125) }
+			dst_sd := make([]u32, 4 * 4, context.temp_allocator)
+			dst_op := make([]u32, 4 * 4, context.temp_allocator)
+			run_compute(&ms.program, nil, {2, 2, 1}, &scratch, {buffers = {samples, dst_sd}})
+			P :: struct { samples, tile_max: u64 }
+			pp := P{0x1000_0000, 0x2000_0000}
+			Ctx :: struct { orig, buf: []u32 }
+			ctx := Ctx{dst_sd, dst_op}
+			run_compute_both_engines(t, &mo.program, slice.bytes_from_ptr(&pp, size_of(pp)), {2, 2, 1},
+				{spans = {{pp.samples, slice.to_bytes(samples)}, {pp.tile_max, slice.to_bytes(dst_op)}}},
+				"tile_max",
+				proc(u: rawptr) { slice.zero((^Ctx)(u).buf) },
+				proc(t: ^testing.T, eng: string, u: rawptr) {
+					c := (^Ctx)(u)
+					testing.expectf(t, slice.equal(c.buf, c.orig), "tile_max %s mismatch", eng)
+				}, &ctx)
+		}
+	}
+
+	// 8. atomics.comp (all 8 atomic ops on int and uint)
+	{
+		sdl_src := #load("testdata/atomics.comp", string)
+		oplat_src, _ := strings.replace_all(sdl_src, "layout(local_size_x = 16, local_size_y = 8) in;\n", `layout(local_size_x = 16, local_size_y = 8) in;
+push AtomPush {
+	int* iwords;
+	uint* uwords;
+} ap;
+`, context.temp_allocator)
+		// Strip buffer declarations and rewrite ibuf.words -> ap.iwords, ubuf.words -> ap.uwords.
+		s1, _ := strings.replace_all(oplat_src, "buffer IntBuf {\n    int words[];\n} ibuf;\n\nbuffer UintBuf {\n    uint words[];\n} ubuf;\n", "", context.temp_allocator)
+		s2, _ := strings.replace_all(s1, "ibuf.words", "ap.iwords", context.temp_allocator)
+		s3, _ := strings.replace_all(s2, "ubuf.words", "ap.uwords", context.temp_allocator)
+		ms, mo, ok := compile_both(t, "atomics", sdl_src, s3)
+		defer destroy(ms); defer destroy(mo)
+		if ok {
+			N :: 2048
+			isd := make([]u32, N, context.temp_allocator)
+			usd := make([]u32, N, context.temp_allocator)
+			iop := make([]u32, N, context.temp_allocator)
+			uop := make([]u32, N, context.temp_allocator)
+			init_atom := proc(ib, ub: []u32) {
+				slice.zero(ib); slice.zero(ub)
+				ib[1] = 0x7fff_ffff
+				ub[1] = 0xffff_ffff
+				ib[3] = transmute(u32)i32(-1)
+				ub[3] = 0xffff_ffff
+			}
+			init_atom(isd, usd)
+			run_compute(&ms.program, nil, {4, 1, 1}, &scratch, {buffers = {isd, usd}})
+			P :: struct { iwords, uwords: u64 }
+			pp := P{0x1000_0000, 0x2000_0000}
+			Ctx :: struct { isd, usd, iop, uop: []u32 }
+			ctx := Ctx{isd, usd, iop, uop}
+			run_compute_both_engines(t, &mo.program, slice.bytes_from_ptr(&pp, size_of(pp)), {4, 1, 1},
+				{spans = {{pp.iwords, slice.to_bytes(iop)}, {pp.uwords, slice.to_bytes(uop)}}},
+				"atomics",
+				proc(u: rawptr) {
+					c := (^Ctx)(u)
+					slice.zero(c.iop); slice.zero(c.uop)
+					c.iop[1] = 0x7fff_ffff
+					c.uop[1] = 0xffff_ffff
+					c.iop[3] = transmute(u32)i32(-1)
+					c.uop[3] = 0xffff_ffff
+				},
+				proc(t: ^testing.T, eng: string, u: rawptr) {
+					c := (^Ctx)(u)
+					testing.expectf(t, slice.equal(c.iop, c.isd), "atomics %s iwords mismatch", eng)
+					testing.expectf(t, slice.equal(c.uop, c.usd), "atomics %s uwords mismatch", eng)
+				}, &ctx)
+		}
+	}
+
+	// 9. image_war.comp
+	{
+		sdl_src := #load("testdata/image_war.comp", string)
+		oplat_src := `#version 310 es
+layout(local_size_x = 8, local_size_y = 8) in;
+push WarPush {
+	layout(r32ui) highp uimage2D ui;
+	writeonly uint* w;
+} wp;
+void main() {
+	ivec2 sz = imageSize(wp.ui);
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= sz.x || p.y >= sz.y) { return; }
+	uint acc = 0u;
+	for (int k = 0; k < 16; ++k) {
+		imageStore(wp.ui, p, uvec4(uint(k) * 7u + 1u));
+		acc = acc * 31u + imageLoad(wp.ui, p).x;
+	}
+	wp.w[p.y * sz.x + p.x] = acc;
+}`
+		ms, mo, ok := compile_both(t, "image_war", sdl_src, oplat_src)
+		defer destroy(ms); defer destroy(mo)
+		if ok {
+			im_sd := make([]u32, 16 * 16, context.temp_allocator)
+			w_sd := make([]u32, 16 * 16, context.temp_allocator)
+			im_op := make([]u32, 16 * 16, context.temp_allocator)
+			w_op := make([]u32, 16 * 16, context.temp_allocator)
+			run_compute(&ms.program, nil, {2, 2, 1}, &scratch, {
+				buffers = {w_sd},
+				images  = {{data = slice.to_bytes(im_sd), width = 16, height = 16, format = .R32ui}},
+			})
+			P :: struct { ui: u32, w: u64 }
+			pp := P{ui = 0, w = 0x1000_0000}
+			Ctx :: struct { im_sd, w_sd, im_op, w_op: []u32 }
+			ctx := Ctx{im_sd, w_sd, im_op, w_op}
+			run_compute_both_engines(t, &mo.program, slice.bytes_from_ptr(&pp, size_of(pp)), {2, 2, 1},
+				{
+					images = {{data = slice.to_bytes(im_op), width = 16, height = 16, format = .R32ui}},
+					spans  = {{base = pp.w, bytes = slice.to_bytes(w_op)}},
+				},
+				"image_war",
+				proc(u: rawptr) { c := (^Ctx)(u); slice.zero(c.im_op); slice.zero(c.w_op) },
+				proc(t: ^testing.T, eng: string, u: rawptr) {
+					c := (^Ctx)(u)
+					testing.expectf(t, slice.equal(c.w_op, c.w_sd), "image_war %s w mismatch", eng)
+					testing.expectf(t, slice.equal(c.im_op, c.im_sd), "image_war %s im mismatch", eng)
+				}, &ctx)
+		}
+	}
+}
+
+@(test)
+test_oplat_rung4_edge_cases_and_threads :: proc(t: ^testing.T) {
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+
+	// 1. Out-of-bounds, null, and unresolved span writes are dropped (sentinel intact).
+	{
+		src := `#version 310 es
+layout(local_size_x = 32) in;
+push P {
+	writeonly uint* a;
+	writeonly uint* nullp;
+	writeonly uint* badp;
+} p;
+void main() {
+	uint i = gl_GlobalInvocationID.x;
+	p.a[i] = i + 100u;
+	p.nullp[i] = 0xBADu;
+	p.badp[i] = 0xBADu;
+}`
+		m, errs, ok := compile(src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+		testing.expectf(t, ok, "oob span compile: %s", format_errors(errs, context.temp_allocator))
+		defer destroy(m)
+		if ok {
+			backing := make([]u32, 64, context.temp_allocator)
+			P :: struct { a, nullp, badp: u64 }
+			pp := P{a = 0x1000_0000, nullp = 0, badp = 0x9999_0000}
+			Ctx :: struct { backing: []u32 }
+			ctx := Ctx{backing}
+			run_compute_both_engines(t, &m.program, slice.bytes_from_ptr(&pp, size_of(pp)), {1, 1, 1},
+				{spans = {{base = pp.a, bytes = slice.to_bytes(backing[:16])}}},
+				"oob span",
+				proc(u: rawptr) {
+					for &w in (^Ctx)(u).backing { w = 0xDEAD_BEEF }
+				},
+				proc(t: ^testing.T, eng: string, u: rawptr) {
+					b := (^Ctx)(u).backing
+					for i in 0 ..< 16 {
+						testing.expectf(t, b[i] == u32(100 + i), "%s in-bounds[%d]=%d", eng, i, b[i])
+					}
+					for i in 16 ..< 64 {
+						testing.expectf(t, b[i] == 0xDEAD_BEEF, "%s sentinel[%d]=0x%x mutated!", eng, i, b[i])
+					}
+				}, &ctx)
+		}
+	}
+
+	// 2. All 6 storage image formats + generation bits + memoryBarrierImage + empty/out-of-range slots.
+	{
+		src := `#version 310 es
+layout(local_size_x = 4) in;
+push P {
+	layout(rgba8) image2D i8;
+	layout(rgba16f) image2D i16;
+	layout(rgba32f) image2D i32f;
+	layout(r32f) image2D irf;
+	layout(r32ui) uimage2D iru;
+	layout(r32i) iimage2D iri;
+	layout(rgba8) image2D empty_im;
+	layout(rgba8) image2D oob_im;
+	uint* out_words;
+	vec4* out_vecs;
+} p;
+void main() {
+	int x = int(gl_GlobalInvocationID.x);
+	ivec2 q = ivec2(x, 0);
+	imageStore(p.i8, q, vec4(float(x) / 3.0, 0.5, 0.25, 1.0));
+	imageStore(p.i16, q, vec4(0.25, float(x), -0.5, 1.0));
+	imageStore(p.i32f, q, vec4(1.25, 2.5, 3.75, float(x)));
+	imageStore(p.irf, q, vec4(float(x) + 0.5, 0.0, 0.0, 1.0));
+	imageStore(p.iru, q, uvec4(u32_v, 0u, 0u, 0u));
+}`
+		_ = src
+		src2 := `#version 310 es
+layout(local_size_x = 4) in;
+push P {
+	layout(rgba8) image2D i8;
+	layout(rgba16f) image2D i16;
+	layout(rgba32f) image2D i32f;
+	layout(r32f) image2D irf;
+	layout(r32ui) uimage2D iru;
+	layout(r32i) iimage2D iri;
+	layout(rgba8) image2D empty_im;
+	layout(rgba8) image2D oob_im;
+	uint* out_words;
+	vec4* out_vecs;
+} p;
+void main() {
+	int x = int(gl_GlobalInvocationID.x);
+	ivec2 q = ivec2(x, 0);
+	imageStore(p.i8, q, vec4(float(x) / 3.0, 0.5, 0.25, 1.0));
+	imageStore(p.i16, q, vec4(0.25, float(x), -0.5, 1.0));
+	imageStore(p.i32f, q, vec4(1.25, 2.5, 3.75, float(x)));
+	imageStore(p.irf, q, vec4(float(x) + 0.5, 0.0, 0.0, 1.0));
+	imageStore(p.iru, q, uvec4(uint(x) + 10u, 0u, 0u, 0u));
+	imageStore(p.iri, q, ivec4(x - 2, 0, 0, 0));
+	imageStore(p.empty_im, q, vec4(1.0));
+	imageStore(p.oob_im, q, vec4(1.0));
+	memoryBarrierImage();
+	barrier();
+	vec4 v8 = imageLoad(p.i8, q);
+	vec4 v16 = imageLoad(p.i16, q);
+	vec4 v32 = imageLoad(p.i32f, q);
+	vec4 vf = imageLoad(p.irf, q);
+	uvec4 vu = imageLoad(p.iru, q);
+	ivec4 vi = imageLoad(p.iri, q);
+	vec4 ve = imageLoad(p.empty_im, q);
+	vec4 vo = imageLoad(p.oob_im, q);
+	ivec2 se = imageSize(p.empty_im);
+	ivec2 so = imageSize(p.oob_im);
+	p.out_vecs[x * 4 + 0] = v8 + v16;
+	p.out_vecs[x * 4 + 1] = v32 + vec4(vf.r, 0.0, 0.0, 0.0);
+	p.out_vecs[x * 4 + 2] = ve + vo;
+	p.out_vecs[x * 4 + 3] = vec4(ivec4(se, so));
+	p.out_words[x * 2 + 0] = vu.r;
+	p.out_words[x * 2 + 1] = uint(vi.r);
+}`
+		m, errs, ok := compile(src2, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+		testing.expectf(t, ok, "all 6 formats compile: %s", format_errors(errs, context.temp_allocator))
+		defer destroy(m)
+		if ok {
+			expect_spirv_v13(t, "r4_all6_formats", m.spirv)
+			b8 := make([]u8, 4 * 4, context.temp_allocator)
+			b16 := make([]u8, 4 * 8, context.temp_allocator)
+			b32 := make([]u8, 4 * 16, context.temp_allocator)
+			brf := make([]u8, 4 * 4, context.temp_allocator)
+			bru := make([]u8, 4 * 4, context.temp_allocator)
+			bri := make([]u8, 4 * 4, context.temp_allocator)
+			out_w := make([]u32, 8, context.temp_allocator)
+			out_v := make([]u32, 16 * 4, context.temp_allocator)
+			P :: struct {
+				i8, i16, i32f, irf, iru, iri, empty_im, oob_im: u32,
+				out_words, out_vecs: u64,
+			}
+			// Set upper 16 generation bits on handles to test & 0xFFFF masking.
+			pp := P{
+				i8       = 0xAA01_0000,
+				i16      = 0xBB02_0001,
+				i32f     = 0xCC03_0002,
+				irf      = 0xDD04_0003,
+				iru      = 0xEE05_0004,
+				iri      = 0xFF06_0005,
+				empty_im = 0x1111_0006,
+				oob_im   = 0x2222_0099,
+				out_words = 0x1000_0000,
+				out_vecs  = 0x2000_0000,
+			}
+			opts := Run_Options{
+				images = {
+					0 = {data = b8, width = 4, height = 1, format = .Rgba8},
+					1 = {data = b16, width = 4, height = 1, format = .Rgba16f},
+					2 = {data = b32, width = 4, height = 1, format = .Rgba32f},
+					3 = {data = brf, width = 4, height = 1, format = .R32f},
+					4 = {data = bru, width = 4, height = 1, format = .R32ui},
+					5 = {data = bri, width = 4, height = 1, format = .R32i},
+					6 = {}, // empty slot
+				},
+				spans = {{pp.out_words, slice.to_bytes(out_w)}, {pp.out_vecs, slice.to_bytes(out_v)}},
+			}
+			Ctx :: struct { imgs: [6][]u8, ow, ov: []u32 }
+			ctx := Ctx{{b8, b16, b32, brf, bru, bri}, out_w, out_v}
+			run_compute_both_engines(t, &m.program, slice.bytes_from_ptr(&pp, size_of(pp)), {1, 1, 1}, opts, "all6 formats",
+				proc(u: rawptr) {
+					c := (^Ctx)(u)
+					for k in 0 ..< 6 { slice.zero(c.imgs[k]) }
+					slice.zero(c.ow); slice.zero(c.ov)
+				},
+				proc(t: ^testing.T, eng: string, u: rawptr) {
+					c := (^Ctx)(u)
+					vecs := slice.reinterpret([][4]f32, c.ov)
+					for x in 0 ..< 4 {
+						testing.expectf(t, c.ow[x * 2 + 0] == u32(10 + x), "%s r32ui[%d]=%d", eng, x, c.ow[x * 2 + 0])
+						testing.expectf(t, i32(c.ow[x * 2 + 1]) == i32(x - 2), "%s r32i[%d]=%d", eng, x, i32(c.ow[x * 2 + 1]))
+						// Empty & oob imageLoad = 0, imageSize = (0, 0)
+						testing.expectf(t, vecs[x * 4 + 2] == [4]f32{0, 0, 0, 0}, "%s empty/oob load=%v", eng, vecs[x * 4 + 2])
+						testing.expectf(t, vecs[x * 4 + 3] == [4]f32{0, 0, 0, 0}, "%s empty/oob size=%v", eng, vecs[x * 4 + 3])
+						testing.expectf(t, math.abs(vecs[x * 4 + 1][0] - (1.25 + f32(x) + 0.5)) < 1e-6, "%s f32/r32f=%v", eng, vecs[x * 4 + 1])
+					}
+				}, &ctx)
+		}
+	}
+
+	// 3. Multi-threaded atomicAdd histogram (local_size_x = 8 so JIT compiles and both engines run concurrently).
+	{
+		src := `#version 310 es
+layout(local_size_x = 8) in;
+push Hist { uint* bins; uint count; } h;
+void main() {
+	uint id = gl_GlobalInvocationID.x;
+	for (uint k = 0u; k < h.count; ++k) {
+		atomicAdd(h.bins[(id + k) & 7u], 1u);
+	}
+}`
+		m, errs, ok := compile(src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+		testing.expectf(t, ok, "mt hist compile: %s", format_errors(errs, context.temp_allocator))
+		defer destroy(m)
+		if ok {
+			GROUPS :: 512
+			ITERS :: 32
+			N_THREADS :: 4
+			P :: struct { bins: u64, count: u32 }
+			bins: [8]u32
+			pp := P{bins = 0x5000_0000, count = ITERS}
+			pbytes := slice.bytes_from_ptr(&pp, size_of(pp))
+			Worker :: struct {
+				prog:  ^Program,
+				pbytes: []u8,
+				opts:  Run_Options,
+				first: int,
+				count: int,
+			}
+			run_mt :: proc(t: ^testing.T, eng: string, prog: ^Program, pbytes: []u8, bins: []u32) {
+				slice.zero(bins)
+				opts := Run_Options{spans = {{base = 0x5000_0000, bytes = slice.to_bytes(bins)}}}
+				workers: [N_THREADS]Worker
+				threads: [N_THREADS]^thread.Thread
+				per := GROUPS / N_THREADS
+				for i in 0 ..< N_THREADS {
+					workers[i] = {prog, pbytes, opts, i * per, per}
+					threads[i] = thread.create_and_start_with_data(&workers[i], proc(raw: rawptr) {
+						w := (^Worker)(raw)
+						s: Scratch
+						defer scratch_destroy(&s)
+						run_compute(w.prog, w.pbytes, {GROUPS, 1, 1}, &s, w.opts, w.first, w.count)
+					})
+				}
+				thread.join_multiple(..threads[:])
+				for th in threads {
+					thread.destroy(th)
+				}
+				want_per_bin := u32((GROUPS * 8 * ITERS) / 8)
+				for b, bi in bins {
+					testing.expectf(t, b == want_per_bin, "%s mt hist bin[%d]=%d, want %d", eng, bi, b, want_per_bin)
+				}
+			}
+			expect_jit(t, &m.program, "r4 mt hist")
+			run_mt(t, "jit", &m.program, pbytes, bins[:])
+			sb, si := m.program.jit_body, m.program.jit_init
+			m.program.jit_body, m.program.jit_init = nil, nil
+			run_mt(t, "interp", &m.program, pbytes, bins[:])
+			m.program.jit_body, m.program.jit_init = sb, si
+		}
+	}
+}
+
+when !ODIN_DISABLE_ASSERT {
+	@(test)
+	test_oplat_rung4_image_format_mismatch :: proc(t: ^testing.T) {
+		p := Program{
+			stage         = .Compute,
+			layout        = .Oplat,
+			image_formats = {.Rgba8},
+			oplat_images  = {{offset = 0, format = .Rgba8}},
+		}
+		scratch := Scratch{resolved_imgs = make([dynamic]Storage_Image, context.temp_allocator)}
+		buf: [16]u8
+		push := u32(0)
+		testing.expect_assert_message(t, "oksl: Storage_Image.format does not match shader declaration")
+		run_compute(&p, slice.bytes_from_ptr(&push, 4), {1, 1, 1}, &scratch, {
+			images = {{data = buf[:], width = 2, height = 2, format = .R32f}},
+		})
+	}
+}
+
+@(test)
+test_oplat_rung4_group_size_assert_and_shipped_storage_image :: proc(t: ^testing.T) {
+	// Item 8: shipped testdata/oplat/storage_image.comp compiles, runs identically on JIT & interpreter, and emits group size assert.
+	src := #load("testdata/oplat/storage_image.comp", string)
+	m, errs, ok := compile(src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, ok, "storage_image.comp compile: %s", format_errors(errs, context.temp_allocator))
+	defer destroy(m)
+	if !ok {
+		return
+	}
+	expect_spirv_v13(t, "r4_shipped_storage_image", m.spirv)
+	// Verify storage-image-only shader masks handle with & 0xFFFF in SPIR-V and MSL.
+	has_img_mask := false
+	u32_id := u32(0)
+	consts_u32 := make(map[u32]u32, 8, context.temp_allocator)
+	for i := 5; i < len(m.spirv); {
+		wc := int(m.spirv[i] >> 16)
+		op := Op(m.spirv[i] & 0xffff)
+		if wc <= 0 || i + wc > len(m.spirv) {
+			break
+		}
+		if op == .Type_Int && wc >= 4 && m.spirv[i + 2] == 32 && m.spirv[i + 3] == 0 {
+			u32_id = m.spirv[i + 1]
+		} else if op == .Constant && wc >= 4 && m.spirv[i + 1] == u32_id {
+			consts_u32[m.spirv[i + 2]] = m.spirv[i + 3]
+		} else if op == .Bitwise_And && wc >= 5 {
+			if val, ok_c := consts_u32[m.spirv[i + 4]]; ok_c && val == 0xFFFF {
+				has_img_mask = true
+			}
+		}
+		i += wc
+	}
+	testing.expect(t, has_img_mask, "storage_image.comp missing 0xFFFF handle mask in SPIR-V")
+	testing.expect(t, strings.contains(m.msl, "tables.img2d_w[(u.ok_dst) & 0xFFFFu].t"), "storage_image.comp missing & 0xFFFFu mask in MSL")
+	asserts := format_odin_asserts(m, context.temp_allocator)
+	testing.expect(t, strings.contains(asserts, "#assert(StorageImageFill_GROUP_SIZE == [3]u32{8, 8, 1})"), asserts)
+
+	// Fragment shaders must NOT emit _GROUP_SIZE.
+	fsrc := `#version 300 es
+precision highp float;
+push Frag { float v; } f;
+out vec4 c; void main() { c = vec4(f.v); }`
+	fm, _, fok := compile(fsrc, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	defer destroy(fm)
+	if fok {
+		fasserts := format_odin_asserts(fm, context.temp_allocator)
+		testing.expect(t, !strings.contains(fasserts, "_GROUP_SIZE"), fasserts)
+	}
+
+	Fill_Push :: struct {
+		dst:  u32,
+		size: [2]u32,
+		tint: [4]f32,
+	}
+	fp := Fill_Push{dst = 0x0002_0000, size = {8, 8}, tint = {1, 0.5, 0.25, 1}}
+	px := make([]u8, 8 * 8 * 4, context.temp_allocator)
+	Ctx :: struct { px: []u8 }
+	ctx := Ctx{px}
+	run_compute_both_engines(t, &m.program, slice.bytes_from_ptr(&fp, size_of(fp)), {1, 1, 1},
+		{images = {{data = px, width = 8, height = 8, format = .Rgba8}}},
+		"shipped storage_image.comp",
+		proc(u: rawptr) { slice.zero((^Ctx)(u).px) },
+		proc(t: ^testing.T, eng: string, u: rawptr) {
+			b := (^Ctx)(u).px
+			// Pixel (0, 0): uv = (0.5/8, 0.5/8) = (0.0625, 0.0625), tint = (1, 0.5, 0.25, 1)
+			// -> (0.0625, 0.03125, 0.25, 1.0) -> (16, 8, 64, 255)
+			testing.expectf(t, b[0] == 16 && b[1] == 8 && b[2] == 64 && b[3] == 255, "%s px(0,0)=%v", eng, b[:4])
+			// Pixel (7, 7): uv = (7.5/8, 7.5/8) = (0.9375, 0.9375), tint = (1, 0.5, 0.25, 1)
+			off := (7 * 8 + 7) * 4
+			testing.expectf(t, b[off + 0] == 239 && b[off + 1] == 120 && b[off + 2] == 64 && b[off + 3] == 255, "%s px(7,7)=%v", eng, b[off:off + 4])
+		}, &ctx)
+
+	// Item 9: verify `#assert(<Block>_GROUP_SIZE == [3]u32{8, 8, 1})` passes when matching and fails with "Compile time assertion" on mismatch.
+	if _, _, _, verr := os.process_exec({command = {"odin", "version"}}, context.temp_allocator); verr == nil {
+		dir := os.temp_directory(context.temp_allocator) or_else "/tmp"
+		pid := os.get_pid()
+		good_path := fmt.tprintf("%s/oksl_gsize_good_%d.odin", dir, pid)
+		bad_path := fmt.tprintf("%s/oksl_gsize_bad_%d.odin", dir, pid)
+		header := "package check_gsize\nStorageImageFill :: struct { dst: u32, size: [2]u32, tint: [4]f32 }\nmain :: proc() {}\n"
+		_ = os.write_entire_file(good_path, transmute([]u8)fmt.tprintf("%sStorageImageFill_GROUP_SIZE :: [3]u32{{8, 8, 1}}\n%s", header, asserts))
+		_ = os.write_entire_file(bad_path, transmute([]u8)fmt.tprintf("%sStorageImageFill_GROUP_SIZE :: [3]u32{{8, 4, 1}}\n%s", header, asserts))
+		defer {
+			os.remove(good_path)
+			os.remove(bad_path)
+		}
+		gs, gout, gerr, ge := os.process_exec({command = {"odin", "check", good_path, "-file", "-vet", "-strict-style"}}, context.temp_allocator)
+		testing.expectf(t, ge == nil && gs.exit_code == 0, "matching group size assert failed: %s%s", gout, gerr)
+
+		bs, bout, berr, be := os.process_exec({command = {"odin", "check", bad_path, "-file", "-vet", "-strict-style"}}, context.temp_allocator)
+		combined := fmt.tprintf("%s%s", bout, berr)
+		testing.expectf(t, be == nil && bs.exit_code != 0 && strings.contains(combined, "Compile time assertion"), "mismatched group size assert did not fail properly (exit=%d): %s", bs.exit_code, combined)
 	}
 }

@@ -232,6 +232,9 @@ Push_Field_Decl :: struct {
 	readonly:    bool,
 	writeonly:   bool,
 	other_qual:  bool,
+	has_layout:  bool,
+	bad_layout:  bool,
+	format:      Image_Format,
 	handle_kind: string,
 	sym:         Sym_Id,
 }
@@ -305,16 +308,19 @@ Storage :: enum u8 {
 	Push_Ptr,
 	Push_Texture,
 	Push_Sampler,
+	Push_Image,
 }
 
 Symbol :: struct {
-	name:     string,
-	type:     Type_Id,
-	storage:  Storage,
-	qual:     Param_Qual,
-	is_const: bool,
-	const_ok: bool,
-	pos:      Pos,
+	name:      string,
+	type:      Type_Id,
+	storage:   Storage,
+	qual:      Param_Qual,
+	is_const:  bool,
+	readonly:  bool,
+	writeonly: bool,
+	const_ok:  bool,
+	pos:       Pos,
 	// Uniform/Builtin_Uniform: byte offset in the block. Channel: channel
 	// index.
 	index:    int,

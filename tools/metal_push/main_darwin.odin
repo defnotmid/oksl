@@ -540,6 +540,12 @@ main :: proc() {
 	if !render_and_check_shadertoy_tex(device, queue) {
 		os.exit(1)
 	}
+	if !render_and_check_compute_storage_and_hist(device, queue) {
+		os.exit(1)
+	}
+	if !render_and_check_compute_nv12(device, queue) {
+		os.exit(1)
+	}
 	fmt.println("metal_push: all checks passed")
 }
 
@@ -1543,4 +1549,326 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 	}
 	fmt.printfln("r3 shadertoy_tex parity: max channel diff = %d (expected <= 2)", max_diff)
 	return max_diff <= 2
+}
+
+Compute_R4_Push :: struct {
+	out_rgba8:  u32,
+	accum_r32f: u32,
+	hist:       u64,
+	size:       [2]u32,
+}
+
+Compute_R4_Push_GROUP_SIZE :: [3]u32{8, 8, 1}
+
+#assert(size_of(Compute_R4_Push) == 24)
+#assert(align_of(Compute_R4_Push) == 8)
+#assert(offset_of(Compute_R4_Push, out_rgba8) == 0)
+#assert(offset_of(Compute_R4_Push, accum_r32f) == 4)
+#assert(offset_of(Compute_R4_Push, hist) == 8)
+#assert(offset_of(Compute_R4_Push, size) == 16)
+#assert(Compute_R4_Push_GROUP_SIZE == [3]u32{8, 8, 1})
+
+render_and_check_compute_storage_and_hist :: proc(device: ^MTL.Device, queue: ^MTL.CommandQueue) -> bool {
+	comp_src := `#version 310 es
+layout(local_size_x = 8, local_size_y = 8) in;
+push Compute_R4_Push {
+	layout(rgba8) writeonly image2D out_rgba8;
+	layout(r32f) image2D accum_r32f;
+	uint* hist;
+	uvec2 size;
+} c;
+void main() {
+	uvec2 q = gl_GlobalInvocationID.xy;
+	if (q.x >= c.size.x || q.y >= c.size.y) {
+		return;
+	}
+	ivec2 p = ivec2(q);
+	float prev = imageLoad(c.accum_r32f, p).r;
+	float next = prev + float(q.x + q.y * 2u) * 0.25;
+	imageStore(c.accum_r32f, p, vec4(next, 0.0, 0.0, 1.0));
+	vec4 rgba = vec4(float(q.x) / float(c.size.x), float(q.y) / float(c.size.y), clamp(next * 0.125, 0.0, 1.0), 1.0);
+	imageStore(c.out_rgba8, p, rgba);
+	uint bin = (q.x * 3u + q.y * 5u) & 7u;
+	atomicAdd(c.hist[bin], 1u);
+}`
+	m, errs, ok := oksl.compile(comp_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	defer oksl.destroy(m)
+	if !ok {
+		fmt.eprint(oksl.format_errors(errs))
+		return false
+	}
+	lib, lok := compile_msl_lib(device, "r4_compute.comp", m.msl)
+	if !lok {
+		return false
+	}
+	defer lib->release()
+	entry_ns := NS.to_ns_string(oksl.MSL_ENTRY)
+	defer entry_ns->release()
+	fn := lib->newFunctionWithName(entry_ns)
+	if fn == nil {
+		fmt.eprintln("r4_compute: missing oksl_main")
+		return false
+	}
+	defer fn->release()
+	pso, perr := device->newComputePipelineStateWithFunction(fn)
+	if pso == nil {
+		msg := NS.to_odin_string(perr->localizedDescription(), context.temp_allocator) if perr != nil else "unknown PSO error"
+		fmt.eprintfln("r4_compute: PSO failed: %s", msg)
+		return false
+	}
+	defer pso->release()
+
+	W, H :: 16, 16
+	d_out := MTL.TextureDescriptor.texture2DDescriptorWithPixelFormat(.RGBA8Unorm, W, H, false)
+	d_out->setUsage({.ShaderWrite})
+	d_out->setStorageMode(.Shared)
+	tex_out := device->newTextureWithDescriptor(d_out)
+	if tex_out == nil {
+		return false
+	}
+	defer tex_out->release()
+
+	d_rw := MTL.TextureDescriptor.texture2DDescriptorWithPixelFormat(.R32Float, W, H, false)
+	d_rw->setUsage({.ShaderRead, .ShaderWrite})
+	d_rw->setStorageMode(.Shared)
+	tex_rw := device->newTextureWithDescriptor(d_rw)
+	if tex_rw == nil {
+		return false
+	}
+	defer tex_rw->release()
+
+	rw_init := make([]f32, W * H)
+	defer delete(rw_init)
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			rw_init[y * W + x] = 0.5 + f32(x + y) * 0.125
+		}
+	}
+	tex_rw->replaceRegion(MTL.Region{origin = {0, 0, 0}, size = {W, H, 1}}, 0, 0, raw_data(rw_init), W * 4, 0)
+
+	hist_init: [8]u32
+	hist_buf := device->newBufferWithBytes(slice.bytes_from_ptr(&hist_init[0], size_of(hist_init)), {})
+	if hist_buf == nil {
+		return false
+	}
+	defer hist_buf->release()
+
+	tex_ids := [2]MTL.ResourceID{tex_out->gpuResourceID(), tex_rw->gpuResourceID()}
+	id_buf := device->newBufferWithBytes(slice.bytes_from_ptr(&tex_ids[0], size_of(tex_ids)), {})
+	defer id_buf->release()
+	tables_buf := make_metal_tables(device, id_buf)
+	defer tables_buf->release()
+
+	hist_addr := u64(hist_buf->gpuAddress())
+	push := Compute_R4_Push{
+		out_rgba8  = 0x0001_0000,
+		accum_r32f = 0x0002_0001,
+		hist       = hist_addr,
+		size       = {W, H},
+	}
+	push_bytes := slice.bytes_from_ptr(&push, size_of(push))
+
+	cb := queue->commandBuffer()
+	enc := cb->computeCommandEncoder()
+	enc->setComputePipelineState(pso)
+	enc->useResource(cast(^MTL.Resource)tex_out, {.Write})
+	enc->useResource(cast(^MTL.Resource)tex_rw, {.Read, .Write})
+	enc->useResource(cast(^MTL.Resource)hist_buf, {.Read, .Write})
+	enc->useResource(cast(^MTL.Resource)id_buf, {.Read})
+	enc->setBytes(push_bytes, 0)
+	enc->setBuffer(tables_buf, 0, 1)
+	enc->dispatchThreadgroups(MTL.Size{2, 2, 1}, MTL.Size{8, 8, 1})
+	enc->endEncoding()
+	cb->commit()
+	cb->waitUntilCompleted()
+
+	gpu_out := make([]u8, W * H * 4)
+	defer delete(gpu_out)
+	tex_out->getBytes(raw_data(gpu_out), W * 4, MTL.Region{origin = {0, 0, 0}, size = {W, H, 1}}, 0)
+	gpu_rw := make([]f32, W * H)
+	defer delete(gpu_rw)
+	tex_rw->getBytes(raw_data(gpu_rw), W * 4, MTL.Region{origin = {0, 0, 0}, size = {W, H, 1}}, 0)
+	gpu_hist := ([^]u32)(hist_buf->contents())[:8]
+
+	cpu_out := make([]u8, W * H * 4)
+	defer delete(cpu_out)
+	cpu_rw := make([]f32, W * H)
+	defer delete(cpu_rw)
+	copy(cpu_rw, rw_init)
+	cpu_hist: [8]u32
+	scratch: oksl.Scratch
+	defer oksl.scratch_destroy(&scratch)
+	oksl.run_compute(&m.program, push_bytes, {2, 2, 1}, &scratch, {
+		spans  = {{base = hist_addr, bytes = slice.to_bytes(cpu_hist[:])}},
+		images = {
+			0 = {data = cpu_out, width = W, height = H, format = .Rgba8},
+			1 = {data = slice.to_bytes(cpu_rw), width = W, height = H, format = .R32f},
+		},
+	})
+
+	max_u8_diff := 0
+	for i in 0 ..< len(cpu_out) {
+		max_u8_diff = max(max_u8_diff, abs(int(gpu_out[i]) - int(cpu_out[i])))
+	}
+	max_f32_diff := f32(0)
+	for i in 0 ..< len(cpu_rw) {
+		max_f32_diff = max(max_f32_diff, abs(gpu_rw[i] - cpu_rw[i]))
+	}
+	hist_ok := true
+	for i in 0 ..< 8 {
+		if gpu_hist[i] != cpu_hist[i] {
+			fmt.eprintfln("r4 compute hist[%d]: gpu=%d cpu=%d", i, gpu_hist[i], cpu_hist[i])
+			hist_ok = false
+		}
+	}
+	fmt.printfln("r4 compute storage+hist parity: rgba8 max_diff=%d (<=1), r32f max_diff=%e (<=1e-5), hist_exact=%v", max_u8_diff, max_f32_diff, hist_ok)
+	return max_u8_diff <= 1 && max_f32_diff <= 1e-5 && hist_ok
+}
+
+Nv12Push :: struct {
+	source:      u32,
+	destination: u64,
+	ky:          [4]i32,
+	ku:          [4]i32,
+	kv:          [4]i32,
+	size:        [4]u32,
+}
+
+Nv12Push_GROUP_SIZE :: [3]u32{8, 8, 1}
+
+#assert(size_of(Nv12Push) == 80)
+#assert(align_of(Nv12Push) == 8)
+#assert(offset_of(Nv12Push, source) == 0)
+#assert(offset_of(Nv12Push, destination) == 8)
+#assert(offset_of(Nv12Push, ky) == 16)
+#assert(offset_of(Nv12Push, ku) == 32)
+#assert(offset_of(Nv12Push, kv) == 48)
+#assert(offset_of(Nv12Push, size) == 64)
+#assert(Nv12Push_GROUP_SIZE == [3]u32{8, 8, 1})
+
+NV12_OPLAT_SRC :: #load("../../testdata/oplat/nv12.comp", string)
+
+render_and_check_compute_nv12 :: proc(device: ^MTL.Device, queue: ^MTL.CommandQueue) -> bool {
+	m, errs, ok := oksl.compile(NV12_OPLAT_SRC, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	defer oksl.destroy(m)
+	if !ok {
+		fmt.eprint(oksl.format_errors(errs))
+		return false
+	}
+	lib, lok := compile_msl_lib(device, "r4_nv12.comp", m.msl)
+	if !lok {
+		return false
+	}
+	defer lib->release()
+	entry_ns := NS.to_ns_string(oksl.MSL_ENTRY)
+	defer entry_ns->release()
+	fn := lib->newFunctionWithName(entry_ns)
+	if fn == nil {
+		fmt.eprintln("r4_nv12: missing oksl_main")
+		return false
+	}
+	defer fn->release()
+	pso, perr := device->newComputePipelineStateWithFunction(fn)
+	if pso == nil {
+		msg := NS.to_odin_string(perr->localizedDescription(), context.temp_allocator) if perr != nil else "unknown PSO error"
+		fmt.eprintfln("r4_nv12: PSO failed: %s", msg)
+		return false
+	}
+	defer pso->release()
+
+	W, H :: 34, 18
+	Y_STRIDE :: 40
+	CHROMA_OFFSET :: Y_STRIDE * H
+	OUT_BYTES :: CHROMA_OFFSET + Y_STRIDE * (H / 2)
+
+	rgba := make([]u8, W * H * 4)
+	defer delete(rgba)
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			i := (y * W + x) * 4
+			rgba[i + 0] = u8((x * 37 + y * 13 + 7) & 0xFF)
+			rgba[i + 1] = u8((x * 19 + y * 53 + 101) & 0xFF)
+			rgba[i + 2] = u8((x * 71 + y * 29 + 211) & 0xFF)
+			rgba[i + 3] = 255
+		}
+	}
+	img := oksl.Channel_Image{format = .Rgba8, pixels = rgba, width = W, height = H, stride = W * 4}
+	mtex := upload_metal_tex(device, img)
+	if mtex == nil {
+		return false
+	}
+	defer mtex->release()
+
+	tex_ids := [1]MTL.ResourceID{mtex->gpuResourceID()}
+	tex_buf := device->newBufferWithBytes(slice.bytes_from_ptr(&tex_ids[0], size_of(tex_ids)), {})
+	defer tex_buf->release()
+	tables_buf := make_metal_tables(device, tex_buf)
+	defer tables_buf->release()
+
+	dst_buf := device->newBufferWithLength(OUT_BYTES, {})
+	if dst_buf == nil {
+		return false
+	}
+	defer dst_buf->release()
+
+	np := Nv12Push{
+		source      = 0x0007_0000,
+		destination = u64(dst_buf->gpuAddress()),
+		ky          = {12000, 40300, 4100, (16 << 16) + (1 << 15)},
+		ku          = {-6500, -21800, 28300, (128 << 18) + (1 << 17)},
+		kv          = {28300, -25700, -2600, 255},
+		size        = {W, H, Y_STRIDE, CHROMA_OFFSET},
+	}
+	push_bytes := slice.bytes_from_ptr(&np, size_of(np))
+
+	gx := NS.UInteger(((Y_STRIDE / 8) + 7) / 8)
+	gy := NS.UInteger(((H / 2) + 7) / 8)
+	cb := queue->commandBuffer()
+	enc := cb->computeCommandEncoder()
+	enc->setComputePipelineState(pso)
+	enc->useResource(cast(^MTL.Resource)mtex, {.Read})
+	enc->useResource(cast(^MTL.Resource)tex_buf, {.Read})
+	enc->useResource(cast(^MTL.Resource)dst_buf, {.Write})
+	enc->setBytes(push_bytes, 0)
+	enc->setBuffer(tables_buf, 0, 1)
+	enc->dispatchThreadgroups(MTL.Size{gx, gy, 1}, MTL.Size{8, 8, 1})
+	enc->endEncoding()
+	cb->commit()
+	cb->waitUntilCompleted()
+
+	gpu_out := ([^]u8)(dst_buf->contents())[:OUT_BYTES]
+	cpu_words := make([]u32, OUT_BYTES / 4)
+	defer delete(cpu_words)
+	cpu_out := slice.to_bytes(cpu_words)
+	scratch: oksl.Scratch
+	defer oksl.scratch_destroy(&scratch)
+	oksl.run_compute(&m.program, push_bytes, {int(gx), int(gy), 1}, &scratch, {
+		textures = {img},
+		spans    = {{base = np.destination, bytes = cpu_out}},
+	})
+
+	max_diff := 0
+	diffs := 0
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			idx := y * Y_STRIDE + x
+			d := abs(int(gpu_out[idx]) - int(cpu_out[idx]))
+			if d > 0 {
+				diffs += 1
+			}
+			max_diff = max(max_diff, d)
+		}
+	}
+	for y in 0 ..< H / 2 {
+		for x in 0 ..< W {
+			idx := CHROMA_OFFSET + y * Y_STRIDE + x
+			d := abs(int(gpu_out[idx]) - int(cpu_out[idx]))
+			if d > 0 {
+				diffs += 1
+			}
+			max_diff = max(max_diff, d)
+		}
+	}
+	fmt.printfln("r4 compute nv12 parity: max byte diff = %d (expected <= 1), differing bytes = %d", max_diff, diffs)
+	return max_diff <= 1
 }

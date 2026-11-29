@@ -202,12 +202,13 @@ check :: proc(u: ^Unit) -> (out: Checked, ok: bool) {
 	if u.stage == .Compute && !c.has_workgroup && len(u.errors) == error_count {
 		add_error(&c, {line = 1, col = 1}, .Missing_Local_Size)
 	}
-	if u.stage == .Compute && len(c.buffers) > 0 {
+	if u.stage == .Compute && (len(c.buffers) > 0 || c.push.present) {
 		for e in u.exprs {
 			if e.kind == .Buffer_Load && e.value == 0 {
-				bd := u.buffer_decls[c.buffer_decls[u.syms[e.sym].index]]
-				if bd.writeonly {
-					add_error(&c, e.pos, .Write_Only, u.syms[e.sym].name)
+				sym := u.syms[e.sym]
+				wo := sym.writeonly if sym.storage == .Push_Ptr else u.buffer_decls[c.buffer_decls[sym.index]].writeonly
+				if wo {
+					add_error(&c, e.pos, .Write_Only, sym.name)
 				}
 			}
 		}
@@ -837,10 +838,30 @@ declare_push :: proc(c: ^Checker, id: Push_Decl_Id) {
 		}
 		seen_fields[f.name] = f.pos
 		if f.is_pointer {
-			if !f.readonly || f.writeonly || f.other_qual {
-				add_error(c, f.pos, .Push_Pointer_Readonly, f.name)
+			if f.has_layout {
+				if !f.bad_layout {
+					add_error(c, f.pos, .Push_Unsupported_Field, f.name, a = "layout")
+				}
 				layout_ok = false
 				continue
+			}
+			if u.stage != .Compute {
+				if !f.readonly || f.writeonly || f.other_qual {
+					add_error(c, f.pos, .Push_Pointer_Readonly, f.name)
+					layout_ok = false
+					continue
+				}
+			} else {
+				if f.readonly && f.writeonly {
+					add_error(c, f.pos, .Readonly_Writeonly, f.name)
+					layout_ok = false
+					continue
+				}
+				if f.other_qual {
+					add_error(c, f.pos, .Push_Unsupported_Field, f.name, a = "qualifier")
+					layout_ok = false
+					continue
+				}
 			}
 			if f.double_ptr {
 				add_error(c, f.pos, .Push_Pointer_Element, f.name, a = "pointer")
@@ -873,12 +894,14 @@ declare_push :: proc(c: ^Checker, id: Push_Decl_Id) {
 			}
 			off = round_up(off, GPU_PTR_ALIGN)
 			sym := Symbol {
-				name     = f.name,
-				type     = intern(u, pt),
-				storage  = .Push_Ptr,
-				is_const = true,
-				pos      = f.pos,
-				index    = off,
+				name      = f.name,
+				type      = intern(u, pt),
+				storage   = .Push_Ptr,
+				is_const  = true,
+				readonly  = f.readonly,
+				writeonly = f.writeonly,
+				pos       = f.pos,
+				index     = off,
 			}
 			sid := add_sym(c, sym)
 			f.sym = sid
@@ -891,6 +914,13 @@ declare_push :: proc(c: ^Checker, id: Push_Decl_Id) {
 			continue
 		}
 		if f.handle_kind != "" {
+			if f.has_layout {
+				if !f.bad_layout {
+					add_error(c, f.pos, .Push_Unsupported_Field, f.name, a = "layout")
+				}
+				layout_ok = false
+				continue
+			}
 			if f.handle_kind == "texture2D" || f.handle_kind == "texture2DArray" || f.handle_kind == "sampler" {
 				if f.readonly || f.writeonly || f.other_qual {
 					add_error(c, f.pos, .Push_Unsupported_Field, f.name, a = f.handle_kind)
@@ -938,7 +968,48 @@ declare_push :: proc(c: ^Checker, id: Push_Decl_Id) {
 			continue
 		}
 		if ft.base == .Image {
-			add_error(c, f.pos, .Push_Unsupported_Field, f.name, a = image_base_name(ft))
+			if f.other_qual {
+				add_error(c, f.pos, .Push_Unsupported_Field, f.name, a = "qualifier")
+				layout_ok = false
+				continue
+			}
+			if .Storage_Images in u.features && f.readonly && !f.writeonly {
+				add_error(c, f.pos, .Push_Image_Readonly, f.name)
+				layout_ok = false
+				continue
+			}
+			if !validate_image_type(c, f.pos, f.name, &ft, f.format, f.readonly, f.writeonly, f.bad_layout) {
+				layout_ok = false
+				continue
+			}
+			off = round_up(off, HANDLE_ALIGN)
+			sym := Symbol {
+				name     = f.name,
+				type     = intern(u, ft),
+				storage  = .Push_Image,
+				is_const = true,
+				pos      = f.pos,
+				index    = off,
+			}
+			sid := add_sym(c, sym)
+			f.sym = sid
+			append(&c.push_fields, sid)
+			if pd.instance == "" {
+				declare(c, sid)
+			}
+			off += HANDLE_SIZE
+			max_align = max(max_align, HANDLE_ALIGN)
+			continue
+		}
+		if f.has_layout {
+			if !f.bad_layout {
+				add_error(c, f.pos, .Push_Unsupported_Field, f.name, a = "layout")
+			}
+			layout_ok = false
+			continue
+		}
+		if f.readonly || f.writeonly || f.other_qual {
+			add_error(c, f.pos, .Push_Unsupported_Field, f.name, a = "qualifier")
 			layout_ok = false
 			continue
 		}
@@ -1105,7 +1176,7 @@ validate_image_type :: proc(c: ^Checker, pos: Pos, name: string, t: ^Type, forma
 		add_error(c, pos, .Image_Format_Mismatch, a = IMAGE_FORMAT_NAMES[format], b = image_base_name(t^), c = want_img)
 		return false
 	}
-	if !readonly && !writeonly && (format == .Rgba8 || format == .Rgba16f || format == .Rgba32f) {
+	if u.layout != .Oplat && !readonly && !writeonly && (format == .Rgba8 || format == .Rgba16f || format == .Rgba32f) {
 		add_error(c, pos, .Image_RW_Format, name, a = IMAGE_FORMAT_NAMES[format])
 		return false
 	}
@@ -2692,7 +2763,7 @@ check_lvalue :: proc(c: ^Checker, id: Expr_Id) -> bool {
 		}
 		s := u.syms[e.sym]
 		switch s.storage {
-		case .Uniform, .Builtin_Uniform, .Channel, .Storage_Image, .Stage_In, .Buffer, .Push_Field, .Push_Block, .Push_Ptr, .Push_Texture, .Push_Sampler:
+		case .Uniform, .Builtin_Uniform, .Channel, .Storage_Image, .Stage_In, .Buffer, .Push_Field, .Push_Block, .Push_Ptr, .Push_Texture, .Push_Sampler, .Push_Image:
 			add_error(c, e.pos, .Read_Only, s.name)
 			return false
 		case .Work_Group_Size:
@@ -2715,13 +2786,20 @@ check_lvalue :: proc(c: ^Checker, id: Expr_Id) -> bool {
 	case .Index:
 		return check_lvalue(c, e.a)
 	case .Buffer_Load:
-		if u.syms[e.sym].storage == .Push_Ptr {
-			add_error(c, e.pos, .Read_Only, u.syms[e.sym].name)
-			return false
+		sym := u.syms[e.sym]
+		if sym.storage == .Push_Ptr {
+			if sym.readonly {
+				add_error(c, e.pos, .Read_Only, sym.name)
+				return false
+			}
+			if c.cur_func != 0 {
+				u.funcs[c.cur_func].writes_state = true
+			}
+			return true
 		}
-		bd := u.buffer_decls[c.buffer_decls[u.syms[e.sym].index]]
+		bd := u.buffer_decls[c.buffer_decls[sym.index]]
 		if bd.readonly {
-			add_error(c, e.pos, .Read_Only, u.syms[e.sym].name)
+			add_error(c, e.pos, .Read_Only, sym.name)
 			return false
 		}
 		if c.cur_func != 0 {
@@ -3326,15 +3404,28 @@ check_atomic_op :: proc(c: ^Checker, id: Expr_Id) -> Type {
 	switch {
 	case re.kind == .Ident && re.sym != 0 && u.syms[re.sym].storage == .Shared:
 	case re.kind == .Buffer_Load && re.sym != 0:
-		bd := u.buffer_decls[c.buffer_decls[u.syms[re.sym].index]]
-		if bd.readonly {
-			add_error(c, e.pos, .Read_Only, u.syms[re.sym].name)
-			return T_ERROR
-		}
-		if bd.writeonly {
-			u.exprs[cur].value = 1
-			add_error(c, e.pos, .Write_Only, u.syms[re.sym].name)
-			return T_ERROR
+		sym := u.syms[re.sym]
+		if sym.storage == .Push_Ptr {
+			if sym.readonly {
+				add_error(c, e.pos, .Read_Only, sym.name)
+				return T_ERROR
+			}
+			if sym.writeonly {
+				u.exprs[cur].value = 1
+				add_error(c, e.pos, .Write_Only, sym.name)
+				return T_ERROR
+			}
+		} else {
+			bd := u.buffer_decls[c.buffer_decls[sym.index]]
+			if bd.readonly {
+				add_error(c, e.pos, .Read_Only, sym.name)
+				return T_ERROR
+			}
+			if bd.writeonly {
+				u.exprs[cur].value = 1
+				add_error(c, e.pos, .Write_Only, sym.name)
+				return T_ERROR
+			}
 		}
 	case:
 		add_error(c, e.pos, .Atomic_Target, e.name)
@@ -3801,6 +3892,7 @@ layout_oplat_fixed_rule :: proc(c: ^Checker) {
 		type     = intern(u, Type{base = .Struct, strukt = st_id}),
 		storage  = .Push_Ptr,
 		is_const = true,
+		readonly = true,
 		pos      = {line = 1, col = 1},
 		index    = 0,
 	})

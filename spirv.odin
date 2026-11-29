@@ -329,8 +329,9 @@ Spv :: struct {
 	t_sampled:   [2]u32,
 	t_sampler:   u32,
 	t_storage_image: [Image_Format]u32,
-	// Layout.Oplat descriptor table variables (set 0 bindings 0 and 2).
+	// Layout.Oplat descriptor table variables (set 0 bindings 0, 1 and 2).
 	oplat_tex_var:      [2]u32,
+	oplat_img_var:      [Image_Format][2]u32,
 	oplat_smp_var:      u32,
 	runtime_desc_array: bool,
 	// The ImageQuery capability is declared (textureSize / imageSize).
@@ -345,6 +346,8 @@ Spv :: struct {
 	rw_buffer_type: u32,
 	wo_buffer_type: u32,
 	psb_type:       u32,
+	psb_rw_type:    u32,
+	psb_wo_type:    u32,
 	workgroup_size_id: u32,
 	// Member index of each user uniform symbol in the block.
 	members:     map[Sym_Id]u32,
@@ -626,6 +629,30 @@ oplat_tex_table :: proc(s: ^Spv, arrayed: bool) -> u32 {
 	append(&s.header, v)
 	s.oplat_tex_var[a] = v
 	return v
+}
+
+@(private)
+oplat_img_table :: proc(s: ^Spv, img_t: Type) -> (tbl, img_spv_t: u32) {
+	fmt_q := image_format_of(img_t)
+	wo := int(image_writeonly(img_t))
+	img_spv_t = storage_image_type(s, img_t)
+	if s.oplat_img_var[fmt_q][wo] != 0 {
+		return s.oplat_img_var[fmt_q][wo], img_spv_t
+	}
+	ensure_runtime_desc_cap(s)
+	arr_t := new_id(s)
+	inst(&s.globals, .Type_Runtime_Array, arr_t, img_spv_t)
+	v := new_id(s)
+	inst(&s.globals, .Variable, ptr_type(s, SC_UNIFORM_CONSTANT, arr_t), v, SC_UNIFORM_CONSTANT)
+	inst(&s.annotations, .Decorate, v, DEC_DESCRIPTOR_SET, 0)
+	inst(&s.annotations, .Decorate, v, DEC_BINDING, 1)
+	if wo != 0 {
+		inst(&s.annotations, .Decorate, v, DEC_NON_READABLE)
+	}
+	name(s, v, fmt.tprintf("oksl_img_%s%s", IMAGE_FORMAT_NAMES[fmt_q], "_wo" if wo != 0 else ""))
+	append(&s.header, v)
+	s.oplat_img_var[fmt_q][wo] = v
+	return v, img_spv_t
 }
 
 @(private)
@@ -959,22 +986,41 @@ wo_buffer_type :: proc(s: ^Spv) -> u32 {
 }
 
 // A PhysicalStorageBuffer words block: `struct { uint w[]; }`, Block +
-// Offset 0 + ArrayStride 4 + NonWritable.
+// Offset 0 + ArrayStride 4 (+ NonWritable / NonReadable).
 @(private)
-psb_buffer_type :: proc(s: ^Spv) -> u32 {
-	if s.psb_type != 0 {
-		return s.psb_type
-	}
+make_psb_type :: proc(s: ^Spv, type_name: string, dec := u32(0)) -> u32 {
 	words := new_id(s)
 	inst(&s.globals, .Type_Runtime_Array, words, type_id(s, T_UINT))
 	inst(&s.annotations, .Decorate, words, DEC_ARRAY_STRIDE, 4)
-	s.psb_type = new_id(s)
-	inst(&s.globals, .Type_Struct, s.psb_type, words)
-	inst(&s.annotations, .Decorate, s.psb_type, DEC_BLOCK)
-	inst(&s.annotations, .Member_Decorate, s.psb_type, 0, DEC_OFFSET, 0)
-	inst(&s.annotations, .Member_Decorate, s.psb_type, 0, DEC_NON_WRITABLE)
-	name(s, s.psb_type, "Oksl_Psb_Words")
-	return s.psb_type
+	t := new_id(s)
+	inst(&s.globals, .Type_Struct, t, words)
+	inst(&s.annotations, .Decorate, t, DEC_BLOCK)
+	inst(&s.annotations, .Member_Decorate, t, 0, DEC_OFFSET, 0)
+	if dec != 0 {
+		inst(&s.annotations, .Member_Decorate, t, 0, dec)
+	}
+	name(s, t, type_name)
+	return t
+}
+
+@(private)
+psb_buffer_type :: proc(s: ^Spv, readonly := true, writeonly := false) -> u32 {
+	if readonly {
+		if s.psb_type == 0 {
+			s.psb_type = make_psb_type(s, "Oksl_Psb_Words", DEC_NON_WRITABLE)
+		}
+		return s.psb_type
+	}
+	if writeonly {
+		if s.psb_wo_type == 0 {
+			s.psb_wo_type = make_psb_type(s, "Oksl_Psb_Words_WO", DEC_NON_READABLE)
+		}
+		return s.psb_wo_type
+	}
+	if s.psb_rw_type == 0 {
+		s.psb_rw_type = make_psb_type(s, "Oksl_Psb_Words_RW")
+	}
+	return s.psb_rw_type
 }
 
 // The value of type `t` at `word` words past word `base` of buffer `v`:
@@ -1025,14 +1071,24 @@ buffer_value :: proc(s: ^Spv, v: u32, t: Type, base: u32, word: int, sc := u32(S
 
 // Writes value `val` of type `t` to `word` words past word `base` of buffer `v`.
 @(private)
-buffer_store :: proc(s: ^Spv, v: u32, t: Type, base: u32, word: int, val: u32) {
+buffer_store :: proc(s: ^Spv, v: u32, t: Type, base: u32, word: int, val: u32, sc := u32(SC_UNIFORM), aligned := u32(0)) {
 	u := s.u
+	if t.array > 0 {
+		et := elem_type(t)
+		et_id := type_id(s, et)
+		step := buf_stride(u, et) / 4
+		for i in 0 ..< int(t.array) {
+			fv := extract(s, et_id, val, u32(i))
+			buffer_store(s, v, et, base, word + i * step, fv, sc, aligned)
+		}
+		return
+	}
 	if t.base == .Struct {
 		for f, i in struct_fields(u, t.strukt) {
 			ft := ty(u, f.type)
-			off := std430_field_offset(u, t.strukt, i32(i))
+			off := buf_field_offset(u, t.strukt, i32(i))
 			fv := extract(s, type_id(s, ft), val, u32(i))
-			buffer_store(s, v, ft, base, word + off / 4, fv)
+			buffer_store(s, v, ft, base, word + off / 4, fv, sc, aligned)
 		}
 		return
 	}
@@ -1045,8 +1101,12 @@ buffer_store :: proc(s: ^Spv, v: u32, t: Type, base: u32, word: int, val: u32) {
 		}
 		w := base if word + i == 0 else binop_raw(s, .I_Add, t_uint, base, const_u32(s, u32(word + i)))
 		ptr := new_id(s)
-		inst(&s.body, .Access_Chain, ptr_type(s, SC_UNIFORM, t_uint), ptr, v, const_u32(s, 0), w)
-		inst(&s.body, .Store, ptr, comp)
+		inst(&s.body, .Access_Chain, ptr_type(s, sc, t_uint), ptr, v, const_u32(s, 0), w)
+		if aligned != 0 {
+			inst(&s.body, .Store, ptr, comp, MEM_ALIGNED, aligned)
+		} else {
+			inst(&s.body, .Store, ptr, comp)
+		}
 	}
 }
 
@@ -1150,8 +1210,8 @@ declare_push_block :: proc(s: ^Spv) {
 	for id in c.push.fields {
 		sym := s.u.syms[id]
 		if sym.storage == .Push_Ptr {
-			append(&member_types, ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, psb_buffer_type(s)))
-		} else if sym.storage == .Push_Texture || sym.storage == .Push_Sampler {
+			append(&member_types, ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, psb_buffer_type(s, sym.readonly, sym.writeonly)))
+		} else if sym.storage == .Push_Texture || sym.storage == .Push_Sampler || sym.storage == .Push_Image {
 			append(&member_types, type_id(s, T_UINT))
 		} else {
 			append(&member_types, push_type_id(s, ty(s.u, sym.type)))
@@ -1238,7 +1298,7 @@ emit_function :: proc(s: ^Spv, fid: Func_Id) {
 	for p in ps {
 		pt := ty(u, p.type)
 		switch {
-		case is_handle(pt):
+		case is_handle(pt) || (pt.base == .Image && u.layout == .Oplat):
 			append(&param_types, type_id(s, T_UINT))
 		case pt.base == .Sampler && u.layout == .Oplat:
 			append(&param_types, type_id(s, vec_type(.Uint, 2)))
@@ -1258,7 +1318,7 @@ emit_function :: proc(s: ^Spv, fid: Func_Id) {
 		pid = new_id(s)
 		inst(&header, .Function_Parameter, param_types[i], pid)
 		pt := ty(u, ps[i].type)
-		if pt.base == .Image {
+		if pt.base == .Image && u.layout != .Oplat {
 			if image_readonly(pt) {
 				inst(&s.annotations, .Decorate, pid, DEC_NON_WRITABLE)
 			}

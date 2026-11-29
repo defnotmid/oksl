@@ -205,6 +205,11 @@ Oplat_Channel_Bind :: struct {
 	smp_offset: i32,
 }
 
+Oplat_Image_Bind :: struct {
+	offset: i32,
+	format: Image_Format,
+}
+
 Program :: struct {
 	code:       []Instr,
 	// code[:init_len] computes what is the same in every lane and batch
@@ -225,6 +230,7 @@ Program :: struct {
 	layout:         Layout,
 	channel_arrays: bit_set[0 ..< SAMPLER_COUNT],
 	oplat_channels: []Oplat_Channel_Bind,
+	oplat_images:   []Oplat_Image_Bind,
 	local_size:     [3]u32,
 	num_buffers:    int,
 	ptr_offsets:    []int,
@@ -356,16 +362,26 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 	p.local_size = c.local_size
 	if u.layout == .Oplat && c.push.present {
 		offs := make([dynamic]int)
+		imgs := make([dynamic]Oplat_Image_Bind)
+		ifmts := make([dynamic]Image_Format)
 		for sid in c.push.fields {
 			st := u.syms[sid].storage
-			if st == .Push_Ptr {
+			#partial switch st {
+			case .Push_Ptr:
 				append(&offs, u.syms[sid].index)
-			} else if st == .Push_Texture || st == .Push_Sampler {
+			case .Push_Texture, .Push_Sampler:
 				l.sym_handle[sid] = sid
+			case .Push_Image:
+				fmt_q := image_format_of(sym_type(u, sid))
+				l.sym_img[sid] = i32(len(imgs))
+				append(&imgs, Oplat_Image_Bind{offset = i32(u.syms[sid].index), format = fmt_q})
+				append(&ifmts, fmt_q)
 			}
 		}
 		p.ptr_offsets = offs[:]
 		p.num_buffers = len(p.ptr_offsets)
+		p.oplat_images = imgs[:]
+		p.image_formats = ifmts[:]
 	} else {
 		p.num_buffers = len(c.buffers)
 	}
@@ -975,6 +991,15 @@ buffer_loads :: proc(l: ^Lower, t: Type, dst, idx, stride: i32, word, buf: int, 
 
 @(private)
 buffer_stores :: proc(l: ^Lower, t: Type, src, idx, stride: i32, word, buf: int) -> i32 {
+	if t.array > 0 {
+		et := elem_type(t)
+		step := buf_stride(l.u, et) / 4
+		next := src
+		for i in 0 ..< int(t.array) {
+			next = buffer_stores(l, et, next, idx, stride, word + i * step, buf)
+		}
+		return next
+	}
 	if t.base != .Struct {
 		v := canonical(l, src, int(t.rows)) if t.base == .Float else src
 		emit(l, .Store_Buf, n = int(t.rows), k = buf, a = idx, b = v, c = stride, d = i32(word))
@@ -1002,8 +1027,16 @@ VM_Buf_LV :: struct {
 @(private)
 lower_buf_lvalue :: proc(l: ^Lower, p: Buf_Path) -> VM_Buf_LV {
 	u := l.u
-	buf_idx := u.syms[p.sym].index
-	writable := !u.buffer_decls[l.checked.buffer_decls[buf_idx]].readonly
+	sym := u.syms[p.sym]
+	buf_idx: int
+	writable: bool
+	if sym.storage == .Push_Ptr {
+		buf_idx = push_ptr_slot(u, l.checked, p.sym)
+		writable = !sym.readonly
+	} else {
+		buf_idx = sym.index
+		writable = !u.buffer_decls[l.checked.buffer_decls[buf_idx]].readonly
+	}
 	mark := l.next_slot
 	idx := lower_expr(l, p.elem_idx)
 	if p.dyn_comp == 0 {
@@ -1075,7 +1108,7 @@ addressable_vm :: proc(l: ^Lower, id: Expr_Id) -> bool {
 	#partial switch e.kind {
 	case .Ident:
 		st := l.u.syms[e.sym].storage
-		return st != .Channel && st != .Storage_Image && st != .Push_Texture && st != .Push_Sampler
+		return st != .Channel && st != .Storage_Image && st != .Push_Texture && st != .Push_Sampler && st != .Push_Image
 	case .Index:
 		return addressable_vm(l, e.a)
 	case .Field:
@@ -1548,6 +1581,7 @@ lower_expr :: proc(l: ^Lower, id: Expr_Id) -> Val {
 		writable := false
 		if u.syms[e.sym].storage == .Push_Ptr {
 			buf_idx = push_ptr_slot(u, l.checked, e.sym)
+			writable = !u.syms[e.sym].readonly
 		} else {
 			buf_idx = u.syms[e.sym].index
 			writable = !u.buffer_decls[l.checked.buffer_decls[buf_idx]].readonly

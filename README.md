@@ -296,11 +296,11 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   order since every buffer is `readonly`. Word addresses are 32-bit (they
   wrap) on every backend; a read past the buffer gives 0 on the CPU and is
   undefined on the GPU (Metal reads past it).
-- **Oplat layout (rung 3):** `Options.layout = .Oplat` targets Vulkan 1.3
+- **Oplat layout (rung 4):** `Options.layout = .Oplat` targets Vulkan 1.3
   (`SPIR-V 1.6`, `PhysicalStorageBuffer64` addressing model with
   `PhysicalStorageBufferAddresses`, `RuntimeDescriptorArray`, `PushConstant`
   block, `OpTerminateInvocation` for `discard`) and Metal 3.0 (`[[buffer(0)]]`
-  with `packed_*` types, `static_assert` offset/size checks, `const device
+  with `packed_*` types, `static_assert` offset/size checks, `(const) device
   uint*` pointers, descriptor `Tables` at `[[buffer(1)]]` and `Smp*` at
   `[[buffer(2)]]`, and early return on `discard_fragment()` so nothing runs
   after `discard`). Derivatives after a non-uniform `discard` are undefined on
@@ -310,21 +310,30 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   DXBC are rejected under `.Oplat`.
   GLSL shaders declare `push Name { ... } inst;` (optional instance name) with
   value fields (32-bit scalars/vectors, `mat2`, `mat3`, `mat4`, structs of
-  those, and fixed arrays of non-matrix values), `readonly T* name;` buffer
-  pointer fields (8 bytes, align 8; `T` is any 32-bit float/int/uint scalar,
+  those, and fixed arrays of non-matrix values), buffer pointer fields (`T*`,
+  8 bytes, align 8; `readonly` in graphics stages, and `readonly`, read-write,
+  or `writeonly` in compute shaders; `T` is any 32-bit float/int/uint scalar,
   vector, or struct of those and their fixed arrays; indexed only via `p[i]`
-  with `int`/`uint`, no pointer arithmetic/assignment/passing), and opaque
-  handle fields (`texture2D`, `texture2DArray`, `sampler`: 4 bytes, align 4,
-  upper 16 bits reserved for generation tags and masked with `& 0xFFFF`).
-  Handles may be passed as `in` helper function parameters (`sampler2D` in
-  Shadertoy helpers, `texture2D`/`texture2DArray`/`sampler` in GLSL helpers),
-  must not be stored in locals, structs, or arrays, and support `texture`,
-  `textureLod`, `textureGrad` (takes explicit sampler handle as arg 2),
-  `texelFetch`, and `textureSize`. `Module.push` reflects each field
-  (`Value`, `Pointer`, `Texture`, or `Sampler`) and `Module.structs` reflects
-  pointee and value structs with Odin offsets (`okslc --oplat --odin-asserts`
-  prints Odin `#assert` lines). `compile_pipeline` checks that vertex and
-  fragment stages declare identical push blocks.
+  with `int`/`uint`, no pointer arithmetic/assignment/passing; compute shaders
+  also support all eight `atomic*` ops on `int`/`uint` fields through read-write
+  pointers), opaque handle fields (`texture2D`, `texture2DArray`, `sampler`:
+  4 bytes, align 4), and in compute shaders **storage image handles**
+  (`layout(<fmt>) [writeonly] image2D/uimage2D/iimage2D`: 4 bytes, align 4, for
+  `rgba8`, `rgba16f`, `rgba32f`, `r32f`, `r32ui`, and `r32i`, supporting
+  `imageStore`, `imageLoad` on read-write images, `imageSize`, and passing to
+  `in` helper parameters). Upper 16 bits of all handles are reserved for
+  generation tags and masked with `& 0xFFFF`. Texture handles may be passed as
+  `in` helper function parameters (`sampler2D` in Shadertoy helpers,
+  `texture2D`/`texture2DArray`/`sampler` in GLSL helpers), must not be stored in
+  locals, structs, or arrays, and support `texture`, `textureLod`,
+  `textureGrad` (takes explicit sampler handle as arg 2), `texelFetch`, and
+  `textureSize` in graphics and compute stages. `Module.push` reflects each
+  field (`Value`, `Pointer`, `Texture`, `Sampler`, or `Image` with format and
+  `readonly`/`writeonly` flags) and `Module.structs` reflects pointee and
+  value structs with Odin offsets (`okslc --oplat --odin-asserts` prints Odin
+  `#assert` lines, plus `#assert(<Block>_GROUP_SIZE == [3]u32{x, y, z})` for
+  compute modules). `compile_pipeline` checks that vertex and fragment stages
+  declare identical push blocks.
   Sources without a push block that use uniforms or channels (Shadertoy, SkSL,
   or plain GLSL with loose uniforms/`uniform sampler2D`) follow the **fixed rule**:
   oksl synthesizes `push Oksl_Push { readonly Oksl_Uniforms* u; ... }` starting
@@ -336,22 +345,27 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   iChannelN_smp)` handle pairs (40 B total `Oksl_Push`), while SkSL and plain
   GLSL append one `(<name>_tex, <name>_smp)` pair per declared child shader or
   `uniform sampler2D` / `sampler2DArray` in declaration order.
-  On Vulkan, sampled shaders emit `OpTypeRuntimeArray` descriptor tables at
-  set 0 binding 0 (aliased `texture2D` / `texture2DArray` image arrays) and
-  binding 2 (samplers); shaders that perform no sampling emit no descriptor
-  sets or Metal `Tables` buffers. Integer textures (`itexture2D`/
-  `utexture2D`), `textureProj`/`textureOffset`/etc., `image2D`/storage
-  buffers, `bool`/matrix uniforms in fixed-rule records, and `writeonly`/rw
-  pointers remain diagnosed until later rungs; plain GLSL with no uniforms or
+  On Vulkan, shaders using textures, storage images, or samplers emit
+  `OpTypeRuntimeArray` descriptor tables at set 0 binding 0 (`texture2D` /
+  `texture2DArray`), binding 1 (aliased storage images per format/access), and
+  binding 2 (samplers); shaders that use none emit no descriptor sets or Metal
+  `Tables` buffers. `readonly` storage images (`readonly image2D`), image
+  atomics (`imageAtomic*`), `image2DArray`, format-less storage image declarations
+  in push blocks, storage images or writable pointers in vertex/fragment stages,
+  integer textures (`itexture2D`/`utexture2D`), `textureProj`/`textureOffset`/etc.,
+  `uniform image2D`/`buffer` globals alongside or under `.Oplat`, and `bool`/matrix
+  uniforms in fixed-rule records are diagnosed; plain GLSL with no uniforms or
   samplers gets an empty block.
   On the CPU under `.Oplat`, pass the push block's bytes as `uniforms`, GPU
   memory mappings as `Run_Options.spans` (`Gpu_Span{base, bytes}` with
-  4-byte-aligned `bytes`), and texture/sampler tables as
-  `Run_Options.textures` (`[]Channel_Image`) and `Run_Options.samplers`
-  (`[]Gpu_Sampler{filter, wrap}`, or `OPLAT_SAMPLERS[:]` for `gpu/`'s 8 fixed
-  samplers `filter | (address_u << 1) | (address_v << 2)`); empty or
-  out-of-range handles resolve to a 1x1 RGBA8 zero texture (`textureSize`
-  returns `1x1` / `1x1x1`, samples read `0`), and `Run_Options.buffers` /
+  4-byte-aligned `bytes`), texture/sampler tables as `Run_Options.textures`
+  (`[]Channel_Image`) and `Run_Options.samplers` (`[]Gpu_Sampler{filter, wrap}`,
+  or `OPLAT_SAMPLERS[:]` for `gpu/`'s 8 fixed samplers), and the storage-view
+  table as `Run_Options.images` (`[]Storage_Image`, indexed by `handle & 0xFFFF`);
+  empty or out-of-range texture handles resolve to a 1x1 RGBA8 zero texture,
+  empty (`width == 0 && height == 0 && len(data) == 0`) or out-of-range storage
+  image handles read `0`, drop stores, and return `0x0` for `imageSize` (while
+  non-empty entries enforce format matching), and `Run_Options.buffers` /
   `channel_images` / `sampler` must not be passed.
 - **Taps:** `Options.taps` (in a pipeline, the vertex stage's) runs what
   a vertex shader's `main` does toward `gl_Position` again for other

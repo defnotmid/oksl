@@ -120,7 +120,16 @@ msl_array_helper :: proc(m: ^Msl, b: Builtin) -> string {
 }
 
 emit_msl :: proc(u: ^Unit, c: ^Checked) -> string {
-	uses_tables := u.layout == .Oplat && len(c.oplat_channels) > 0
+	has_oplat_images := false
+	if u.layout == .Oplat {
+		for sid in c.push.fields {
+			if u.syms[sid].storage == .Push_Image {
+				has_oplat_images = true
+				break
+			}
+		}
+	}
+	uses_tables := u.layout == .Oplat && (len(c.oplat_channels) > 0 || has_oplat_images)
 	uses_samplers := false
 	if uses_tables {
 		for ch in c.oplat_channels {
@@ -196,7 +205,7 @@ emit_msl :: proc(u: ^Unit, c: ^Checked) -> string {
 	}
 	m.params = strings.to_string(pb)
 	m.args = strings.to_string(ab)
-	if len(c.images) > 0 {
+	if len(c.images) > 0 || has_oplat_images {
 		strings.write_string(&m.helpers, "template<typename T> inline void oksl_fence(texture2d<T, access::read_write> t) { t.fence(); }\n")
 		strings.write_string(&m.helpers, "template<typename T> inline void oksl_fence(texture2d<T, access::write> t) {}\n")
 	}
@@ -246,7 +255,8 @@ emit_msl :: proc(u: ^Unit, c: ^Checked) -> string {
 	}
 	if u.layout == .Oplat && !c.push.fixed_rule {
 		for sid in c.push.fields {
-			if u.syms[sid].storage == .Push_Ptr {
+			sym := u.syms[sid]
+			if sym.storage == .Push_Ptr && !sym.writeonly {
 				emit_buffer_load(&m, sid)
 			}
 		}
@@ -506,12 +516,13 @@ emit_uniform_struct :: proc(m: ^Msl, out: ^strings.Builder) {
 // ---- push block (Layout.Oplat) ---------------------------------------------------------
 
 @(private)
-msl_push_field_decl :: proc(out: ^strings.Builder, u: ^Unit, name: string, t: Type, is_ptr := false) {
+msl_push_field_decl :: proc(out: ^strings.Builder, u: ^Unit, name: string, t: Type, is_ptr := false, readonly := true) {
 	if is_ptr {
-		fmt.sbprintf(out, "\tconst device uint* ok_%s;\n", name)
+		qual := "const device uint*" if readonly else "device uint*"
+		fmt.sbprintf(out, "\t%s ok_%s;\n", qual, name)
 		return
 	}
-	if is_handle(t) {
+	if is_handle(t) || t.base == .Image {
 		fmt.sbprintf(out, "\tuint ok_%s;\n", name)
 		return
 	}
@@ -681,7 +692,7 @@ emit_push_struct :: proc(m: ^Msl, out: ^strings.Builder) {
 		#partial switch sym.storage {
 		case .Push_Ptr:
 			fsize = GPU_PTR_SIZE
-		case .Push_Texture, .Push_Sampler:
+		case .Push_Texture, .Push_Sampler, .Push_Image:
 			fsize = HANDLE_SIZE
 		case:
 			fsize, _, _ = odin_layout(u, t)
@@ -690,7 +701,7 @@ emit_push_struct :: proc(m: ^Msl, out: ^strings.Builder) {
 			fmt.sbprintf(out, "\tchar _pad%d[%d];\n", pad, sym.index - cur)
 			pad += 1
 		}
-		msl_push_field_decl(out, u, sym.name, t, is_ptr)
+		msl_push_field_decl(out, u, sym.name, t, is_ptr, sym.readonly)
 		cur = sym.index + fsize
 	}
 	if cur < c.push.size {
@@ -1509,16 +1520,32 @@ msl_oplat_smp_ref :: proc(smp_u32: string) -> string {
 // Text of a storage image argument.
 @(private)
 msl_image :: proc(m: ^Msl, id: Expr_Id) -> string {
-	e := m.u.exprs[id]
-	name := m.u.syms[e.sym].name if e.sym != 0 else e.name
-	pfx := "okp" if e.sym != 0 && m.u.syms[e.sym].storage == .Param else "ok"
+	u := m.u
+	e := u.exprs[id]
+	if u.layout == .Oplat && e.sym != 0 && u.syms[e.sym].storage == .Push_Image {
+		sym := u.syms[e.sym]
+		t := ty(u, sym.type)
+		field: string
+		#partial switch image_format_of(t) {
+		case .R32ui:
+			field = "uimg2d_rw"
+		case .R32i:
+			field = "iimg2d_rw"
+		case:
+			field = "img2d_w" if image_writeonly(t) else "img2d_rw"
+		}
+		return fmt.aprintf("tables.%s[(u.ok_%s) & 0xFFFFu].t", field, sym.name)
+	}
+	name := u.syms[e.sym].name if e.sym != 0 else e.name
+	pfx := "okp" if e.sym != 0 && u.syms[e.sym].storage == .Param else "ok"
 	return fmt.aprintf("%s_%s_img", pfx, name)
 }
 
 @(private)
 msl_buf_prepare :: proc(m: ^Msl, p: Buf_Path, pre: ^[dynamic]string) -> (buf_ptr, base_var: string) {
 	u := m.u
-	buf_ptr = fmt.aprintf("oksl_buf_%s", u.syms[p.sym].name)
+	sym := u.syms[p.sym]
+	buf_ptr = fmt.aprintf("u.ok_%s", sym.name) if sym.storage == .Push_Ptr else fmt.aprintf("oksl_buf_%s", sym.name)
 	base_var = msl_temp(m, T_UINT)
 	base_str := fmt.aprintf("uint(%s) * %du", msl_expr(m, p.elem_idx), p.stride_words)
 	if p.word_off != 0 {
@@ -1544,6 +1571,15 @@ msl_buf_prepare :: proc(m: ^Msl, p: Buf_Path, pre: ^[dynamic]string) -> (buf_ptr
 @(private)
 msl_buf_read_at :: proc(m: ^Msl, buf_ptr, base_var: string, t: Type, word: int) -> string {
 	u := m.u
+	if t.array > 0 {
+		et := elem_type(t)
+		step := buf_stride(u, et) / 4
+		parts := make([dynamic]string, 0, int(t.array), context.temp_allocator)
+		for k in 0 ..< int(t.array) {
+			append(&parts, msl_buf_read_at(m, buf_ptr, base_var, et, word + k * step))
+		}
+		return fmt.aprintf("%s{{%s}}", msl_type(m, t), strings.join(parts[:], ", "))
+	}
 	if t.base == .Struct {
 		parts := make([dynamic]string, context.temp_allocator)
 		for f, i in struct_fields(u, t.strukt) {
@@ -1587,6 +1623,14 @@ msl_buf_read :: proc(m: ^Msl, p: Buf_Path, buf_ptr, base_var: string) -> string 
 @(private)
 msl_buf_write_at :: proc(m: ^Msl, buf_ptr, base_var: string, t: Type, word: int, val_ref: string, post: ^[dynamic]string) {
 	u := m.u
+	if t.array > 0 {
+		et := elem_type(t)
+		step := buf_stride(u, et) / 4
+		for k in 0 ..< int(t.array) {
+			msl_buf_write_at(m, buf_ptr, base_var, et, word + k * step, fmt.aprintf("%s[%d]", val_ref, k), post)
+		}
+		return
+	}
 	if t.base == .Struct {
 		for f, i in struct_fields(u, t.strukt) {
 			ft := ty(u, f.type)
@@ -1933,7 +1977,7 @@ msl_expr :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 		case .Shared:
 			sp, _ := msl_sh_path(m, id)
 			return msl_sh_read(m, sp, "")
-		case .Local, .Param, .Channel, .Buffer, .Storage_Image, .Push_Block, .Push_Ptr, .Push_Texture, .Push_Sampler:
+		case .Local, .Param, .Channel, .Buffer, .Storage_Image, .Push_Block, .Push_Ptr, .Push_Texture, .Push_Sampler, .Push_Image:
 		}
 		return fmt.aprintf("ok_%s", sym.name)
 	case .Convert:
