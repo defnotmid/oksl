@@ -7237,3 +7237,166 @@ void mainImage(out vec4 c, in vec2 p) {
 		testing.expect(t, !strings.contains(em.msl, "const device uint*"), "empty fixed unexpected const device uint*")
 	}
 }
+
+@(test)
+test_oplat_always_inline_msl :: proc(t: ^testing.T) {
+	check_all_non_entry_always_inline :: proc(t: ^testing.T, label, msl: string) {
+		entries := 0
+		non_entries := 0
+		lines := strings.split_lines(msl, context.temp_allocator)
+		for line in lines {
+			trimmed := strings.trim_right(line, " \t\r")
+			if trimmed == "" || line[0] == '\t' || line[0] == '}' {
+				continue
+			}
+			if !strings.contains(trimmed, "(") || !strings.contains(trimmed, "{") {
+				continue
+			}
+			if strings.has_prefix(trimmed, "struct ") ||
+			   strings.has_prefix(trimmed, "static_assert") ||
+			   strings.has_prefix(trimmed, "//") ||
+			   strings.has_prefix(trimmed, "#") {
+				continue
+			}
+			if strings.has_prefix(trimmed, "vertex ") ||
+			   strings.has_prefix(trimmed, "fragment ") ||
+			   strings.has_prefix(trimmed, "kernel ") {
+				testing.expectf(t, !strings.contains(trimmed, "__attribute__((always_inline))"), "%s entry must not have always_inline: %s", label, trimmed)
+				entries += 1
+				continue
+			}
+			testing.expectf(t, strings.contains(trimmed, "__attribute__((always_inline))"), "%s non-entry missing always_inline: %s", label, trimmed)
+			testing.expectf(t, !strings.has_prefix(trimmed, "__attribute__((always_inline)) template<"), "%s attribute before template: %s", label, trimmed)
+			non_entries += 1
+		}
+		testing.expectf(t, entries == 1, "%s expected 1 entry point, got %d", label, entries)
+		testing.expectf(t, non_entries >= 20, "%s expected >= 20 non-entry functions, got %d", label, non_entries)
+	}
+
+	frag_src := `#version 300 es
+precision highp float;
+struct Inner { vec3 p; mat3 m; };
+struct Outer { Inner a; vec4 c; texture2DArray arr; sampler smp; };
+push P {
+	float weights[2];
+	readonly Outer* outers;
+} u;
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 o;
+float helper_a(float x) {
+	return pow(x, 3.0);
+}
+vec4 helper_b(Inner inn, vec2 uv) {
+	float w = u.weights[0] + u.weights[1];
+	vec4 s = textureLod(u.outers[0].arr, u.outers[0].smp, vec3(uv, 0.0), 0.0);
+	vec4 f = texelFetch(u.outers[0].arr, ivec3(0, 0, 0), 0);
+	return (s + f) * helper_a(w) + vec4(inn.m * inn.p, 1.0);
+}
+void main() {
+	o = helper_b(u.outers[0].a, v_uv) * u.outers[0].c;
+}`
+	mf, ferrs, fok := compile(frag_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, fok, "oplat frag compile: %s", format_errors(ferrs, context.temp_allocator))
+	defer destroy(mf)
+	if fok {
+		expect_spirv_v13(t, "always_inline_frag", mf.spirv)
+		check_all_non_entry_always_inline(t, "oplat_frag", mf.msl)
+		for sub in ([?]string{
+			"template<typename T, typename U> __attribute__((always_inline)) inline T oksl_mod(",
+			"__attribute__((always_inline)) inline uint oksl_layer(",
+			"__attribute__((always_inline)) inline float4 oksl_sample_level(",
+			"__attribute__((always_inline)) inline float4 oksl_fetch_array(",
+			"__attribute__((always_inline)) inline float3x3 oksl_unpack_mat3(",
+			"__attribute__((always_inline)) inline ok_Inner oksl_unpack_Inner(",
+			"__attribute__((always_inline)) inline ok_Outer oksl_unpack_Outer(",
+			"__attribute__((always_inline)) inline array<float, 2> oksl_push_arr_weights(",
+			"template<int N, typename T> __attribute__((always_inline)) inline T oksl_powi(",
+			"__attribute__((always_inline)) inline float ok_helper_a(",
+			"__attribute__((always_inline)) inline float4 ok_helper_b(",
+			"__attribute__((always_inline)) inline void ok_main(",
+			"fragment Oksl_Out oksl_main(",
+		}) {
+			testing.expectf(t, strings.contains(mf.msl, sub), "oplat frag missing %q:\n%s", sub, mf.msl)
+		}
+	}
+
+	comp_src := `#version 310 es
+layout(local_size_x = 1) in;
+push P {
+	layout(rgba8) writeonly image2D img;
+	uint* rw;
+} u;
+void write_px(writeonly highp image2D im, ivec2 q, vec4 v) {
+	imageStore(im, q, v);
+}
+void main() {
+	uint prev = atomicCompSwap(u.rw[0], 0u, 1u);
+	write_px(u.img, ivec2(0, 0), vec4(float(prev), 0.0, 0.0, 1.0));
+}`
+	mc, cerrs, cok := compile(comp_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, cok, "oplat comp compile: %s", format_errors(cerrs, context.temp_allocator))
+	defer destroy(mc)
+	if cok {
+		expect_spirv_v13(t, "always_inline_comp", mc.spirv)
+		check_all_non_entry_always_inline(t, "oplat_comp", mc.msl)
+		for sub in ([?]string{
+			"template<typename T> __attribute__((always_inline)) inline void oksl_fence(",
+			"template<typename P, typename T> __attribute__((always_inline)) inline T oksl_cas(",
+			"template<access oksl_a0>\n__attribute__((always_inline)) inline void ok_write_px(",
+			"__attribute__((always_inline)) inline void ok_main(",
+			"kernel void oksl_main(",
+		}) {
+			testing.expectf(t, strings.contains(mc.msl, sub), "oplat comp missing %q:\n%s", sub, mc.msl)
+		}
+	}
+
+	sdl_src := `#version 300 es
+precision highp float;
+uniform sampler2DArray tex;
+layout(std430) readonly buffer B { vec4 data[]; } b;
+in vec2 v_uv;
+out vec4 o;
+float helper_a(float x) {
+	return pow(x, 3.0);
+}
+void main() {
+	o = textureLod(tex, vec3(v_uv, 0.0), 0.0) + texelFetch(tex, ivec3(0, 0, 0), 0) + helper_a(b.data[0].x);
+}`
+	msdl, serrs, sok := compile(sdl_src, {profile = .Glsl, stage = .Fragment, layout = .Sdl_Gpu})
+	testing.expectf(t, sok, "sdl_gpu compile: %s", format_errors(serrs, context.temp_allocator))
+	defer destroy(msdl)
+	if sok {
+		testing.expect(t, !strings.contains(msdl.msl, "always_inline"), "SDL_GPU MSL must not emit always_inline")
+	}
+
+	// Recursion is rejected under Oplat as in all profiles, so always_inline can never hit a cycle.
+	rec_cases := [?]string{
+		`#version 300 es
+		precision highp float;
+		out vec4 o;
+		float f(float x) { return x > 0.0 ? f(x - 1.0) : 1.0; }
+		void main() { o = vec4(f(2.0)); }`,
+		`#version 300 es
+		precision highp float;
+		out vec4 o;
+		float g(float x);
+		float f(float x) { return x > 0.0 ? g(x - 1.0) : 1.0; }
+		float g(float x) { return f(x); }
+		void main() { o = vec4(f(2.0)); }`,
+	}
+	for rsrc, ri in rec_cases {
+		rm, rerrs, rok := compile(rsrc, {profile = .Glsl, stage = .Fragment, layout = .Oplat, no_spirv = true, no_msl = true, no_cpu = true})
+		defer destroy(rm)
+		testing.expectf(t, !rok, "recursion case %d must fail", ri)
+		if !rok {
+			has_rec := false
+			for er in rerrs {
+				if er.code == .Recursion {
+					has_rec = true
+					break
+				}
+			}
+			testing.expectf(t, has_rec, "recursion case %d expected .Recursion, got %s", ri, format_errors(rerrs, context.temp_allocator))
+		}
+	}
+}

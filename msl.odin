@@ -261,20 +261,50 @@ emit_msl :: proc(u: ^Unit, c: ^Checked) -> string {
 	emit_msl_entry(&m)
 
 	out := strings.builder_make()
-	strings.write_string(&out, MSL_PRELUDE)
 	if u.layout == .Oplat {
+		tmp := strings.builder_make()
+		defer strings.builder_destroy(&tmp)
+		strings.write_string(&tmp, MSL_PRELUDE)
 		if m.uses_tables {
-			strings.write_string(&out, MSL_OPLAT_TABLES)
+			strings.write_string(&tmp, MSL_OPLAT_TABLES)
 		}
 		if has_push {
-			emit_push_struct(&m, &out)
+			emit_push_struct(&m, &tmp)
 		}
+		strings.write_string(&tmp, strings.to_string(m.helpers))
+		strings.write_string(&tmp, strings.to_string(m.b))
+		msl_write_marked(&out, strings.to_string(tmp))
 	} else {
+		strings.write_string(&out, MSL_PRELUDE)
 		emit_uniform_struct(&m, &out)
+		strings.write_string(&out, strings.to_string(m.helpers))
+		strings.write_string(&out, strings.to_string(m.b))
 	}
-	strings.write_string(&out, strings.to_string(m.helpers))
-	strings.write_string(&out, strings.to_string(m.b))
 	return strings.to_string(out)
+}
+
+@(private)
+msl_write_marked :: proc(out: ^strings.Builder, s: string) {
+	rest := s
+	for len(rest) > 0 {
+		nl := strings.index_byte(rest, '\n')
+		line := rest if nl < 0 else rest[:nl + 1]
+		rest = "" if nl < 0 else rest[nl + 1:]
+		if strings.has_prefix(line, "inline ") {
+			strings.write_string(out, "__attribute__((always_inline)) ")
+			strings.write_string(out, line)
+		} else if strings.has_prefix(line, "template<") {
+			if idx := strings.index(line, "> inline "); idx >= 0 {
+				strings.write_string(out, line[:idx + 2])
+				strings.write_string(out, "__attribute__((always_inline)) ")
+				strings.write_string(out, line[idx + 2:])
+			} else {
+				strings.write_string(out, line)
+			}
+		} else {
+			strings.write_string(out, line)
+		}
+	}
 }
 
 @(private)
@@ -923,6 +953,9 @@ emit_msl_function :: proc(m: ^Msl, f: Func_Id) {
 			w(m, "access oksl_a%d", k)
 		}
 		w(m, ">\n")
+	}
+	if u.layout == .Oplat {
+		w(m, "inline ")
 	}
 	w(m, "%s ok_%s(", msl_type(m, ty(u, fn.ret)), fn.name)
 	img_idx := 0
