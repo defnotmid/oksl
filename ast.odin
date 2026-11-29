@@ -541,10 +541,30 @@ target_buffer :: proc "contextless" (u: ^Unit, id: Expr_Id) -> (Expr_Id, Sym_Id)
 	return 0, 0
 }
 
+// `u.layout == .Oplat`: location of a handle expression (in push block or pointee).
+Oplat_Handle_Ref :: struct {
+	ptr_sym: Sym_Id,
+	sym:     Sym_Id, // Push_Texture/Push_Sampler or .Param symbol when ptr_sym == 0
+	offset:  i32,    // byte offset in push block or from pointer base (-1 when absent/param)
+}
+
+ABSENT_HANDLE_REF :: Oplat_Handle_Ref{offset = -1}
+
+// Dynamic index step along a buffer lvalue (`expr` clamped to `[0, limit - 1]`,
+// mapped through `swz` when `swz_len > 0`, scaled by `stride` words).
+Buf_Dyn :: struct {
+	expr:    Expr_Id,
+	limit:   int,
+	stride:  int,
+	swz:     [4]u8,
+	swz_len: int,
+}
+
 // Decomposed storage-buffer lvalue: element `elem_idx` of `sym` (`stride_words`
 // words per element), plus static `word_off` words, addressing either a whole
-// `type` (`swz_len == 0 && dyn_comp == 0`), a multi-component vector swizzle
-// (`swz[0 ..< swz_len]`), or a dynamically indexed vector component (`dyn_comp`).
+// `type` (`swz_len == 0 && len(dyns) == 0`), a multi-component vector swizzle
+// (`swz[0 ..< swz_len]`), or dynamically indexed nested array/matrix/vector
+// steps (`dyns`).
 Buf_Path :: struct {
 	sym:          Sym_Id,
 	elem_idx:     Expr_Id,
@@ -553,10 +573,7 @@ Buf_Path :: struct {
 	type:         Type,
 	swz:          [4]u8,
 	swz_len:      int,
-	dyn_comp:     Expr_Id,
-	dyn_rows:     int,
-	dyn_swz:      [4]u8,
-	dyn_swz_len:  int,
+	dyns:         [dynamic]Buf_Dyn,
 }
 
 buf_path :: proc(u: ^Unit, id: Expr_Id) -> (p: Buf_Path, ok: bool) {
@@ -582,6 +599,12 @@ buf_path :: proc(u: ^Unit, id: Expr_Id) -> (p: Buf_Path, ok: bool) {
 	}
 	if !ok {
 		return {}, false
+	}
+	append_dyn :: proc(p: ^Buf_Path, d: Buf_Dyn) {
+		if p.dyns == nil {
+			p.dyns = make([dynamic]Buf_Dyn, 0, 4, context.temp_allocator)
+		}
+		append(&p.dyns, d)
 	}
 	#reverse for step in steps {
 		se := u.exprs[step]
@@ -612,16 +635,33 @@ buf_path :: proc(u: ^Unit, id: Expr_Id) -> (p: Buf_Path, ok: bool) {
 			}
 		case .Index:
 			ix := u.exprs[se.b]
-			if ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
-				c := clamp(int(ix.value), 0, int(p.type.rows) - 1)
-				p.word_off += int(p.swz[c]) if p.swz_len > 0 else c
-				p.swz_len = 0
-			} else {
-				p.dyn_comp = se.b
-				p.dyn_rows = int(p.type.rows)
-				p.dyn_swz = p.swz
-				p.dyn_swz_len = p.swz_len
-				p.swz_len = 0
+			switch {
+			case p.type.array > 0:
+				et := elem_type(p.type)
+				step_w := buf_stride(u, et) / 4
+				limit := int(p.type.array)
+				if ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
+					p.word_off += clamp(int(ix.value), 0, limit - 1) * step_w
+				} else {
+					append_dyn(&p, {expr = se.b, limit = limit, stride = step_w})
+				}
+			case is_matrix(p.type):
+				step_w := odin_matrix_stride(p.type) / 4
+				limit := int(p.type.cols)
+				if ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
+					p.word_off += clamp(int(ix.value), 0, limit - 1) * step_w
+				} else {
+					append_dyn(&p, {expr = se.b, limit = limit, stride = step_w})
+				}
+			case:
+				if ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
+					c := clamp(int(ix.value), 0, int(p.type.rows) - 1)
+					p.word_off += int(p.swz[c]) if p.swz_len > 0 else c
+					p.swz_len = 0
+				} else {
+					append_dyn(&p, {expr = se.b, limit = int(p.type.rows), stride = 1, swz = p.swz, swz_len = p.swz_len})
+					p.swz_len = 0
+				}
 			}
 			p.type = ty(u, se.type)
 		}

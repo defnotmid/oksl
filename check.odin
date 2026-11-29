@@ -50,15 +50,14 @@ Checked :: struct {
 	varying_floats: int,
 	push:           Push_Checked,
 	// Static (tex, smp) handle pairs / fixed-rule channels resolved for VM & backends.
-	oplat_channels: []Oplat_Channel,
+	oplat_channels:     []Oplat_Channel,
+	oplat_handle_exprs: map[Expr_Id]Oplat_Handle_Ref,
 }
 
 Oplat_Channel :: struct {
-	tex_sym:    Sym_Id,
-	smp_sym:    Sym_Id,
-	tex_offset: i32,
-	smp_offset: i32,
-	arrayed:    bool,
+	tex:     Oplat_Handle_Ref,
+	smp:     Oplat_Handle_Ref,
+	arrayed: bool,
 }
 
 Push_Checked :: struct {
@@ -138,29 +137,31 @@ Checker :: struct {
 	// sk_FragCoord.
 	entry_writes:  bool,
 	// Layout.Oplat push block tracking.
-	has_push_top: bool,
-	push:         Push_Checked,
-	push_sym:     Sym_Id,
-	push_fields:  [dynamic]Sym_Id,
+	has_push_top:       bool,
+	push:               Push_Checked,
+	push_sym:           Sym_Id,
+	push_fields:        [dynamic]Sym_Id,
+	oplat_handle_exprs: map[Expr_Id]Oplat_Handle_Ref,
 }
 
 check :: proc(u: ^Unit) -> (out: Checked, ok: bool) {
 	context.allocator = u.allocator
 	c := Checker {
-		u            = u,
-		rules        = &PROFILE_RULES[u.profile],
-		struct_index = make(map[string]i32),
-		scopes         = make([dynamic]map[string]Sym_Id),
-		pending        = make(map[string][dynamic]Func_Decl_Id),
-		resolved_decls = make([]i32, len(u.func_decls)),
-		by_name        = make(map[string][dynamic]Func_Id),
-	globals      = make([dynamic]Sym_Id),
-	shared_vars  = make([dynamic]Sym_Id),
-	uniforms     = make([dynamic]Sym_Id),
-	push_fields  = make([dynamic]Sym_Id),
-	local_size   = {1, 1, 1},
-	next_offset  = OFFSET_USER if PROFILE_RULES[u.profile].header else 0,
-	push         = {record_struct = -1},
+		u                  = u,
+		rules              = &PROFILE_RULES[u.profile],
+		struct_index       = make(map[string]i32),
+		scopes             = make([dynamic]map[string]Sym_Id),
+		pending            = make(map[string][dynamic]Func_Decl_Id),
+		resolved_decls     = make([]i32, len(u.func_decls)),
+		by_name            = make(map[string][dynamic]Func_Id),
+		globals            = make([dynamic]Sym_Id),
+		shared_vars        = make([dynamic]Sym_Id),
+		uniforms           = make([dynamic]Sym_Id),
+		push_fields        = make([dynamic]Sym_Id),
+		oplat_handle_exprs = make(map[Expr_Id]Oplat_Handle_Ref),
+		local_size         = {1, 1, 1},
+		next_offset        = OFFSET_USER if PROFILE_RULES[u.profile].header else 0,
+		push               = {record_struct = -1},
 	}
 	error_count := len(u.errors)
 	push_scope(&c)
@@ -291,6 +292,7 @@ check :: proc(u: ^Unit) -> (out: Checked, ok: bool) {
 	out.varying_floats = c.varying_floats
 	out.push = c.push
 	out.push.fields = c.push_fields[:]
+	out.oplat_handle_exprs = c.oplat_handle_exprs
 	return out, len(u.errors) == error_count
 }
 
@@ -617,7 +619,7 @@ declare_struct :: proc(c: ^Checker, sd_id: Struct_Decl_Id) {
 	for i in sd.fields.start ..< sd.fields.start + sd.fields.count {
 		f := u.vars[i]
 		ft := resolve_type(c, f.spec, f.array_size)
-		if ft.base == .Sampler || ft.base == .Image || is_handle(ft) {
+		if ft.base == .Sampler || ft.base == .Image || (is_handle(elem_type(ft)) && (u.layout != .Oplat || ft.array < 0)) {
 			a := image_base_name(ft) if ft.base == .Image else tn(c, ft)
 			add_error(c, f.pos, .Struct_Sampler, a = a)
 		}
@@ -693,6 +695,10 @@ declare_buffer :: proc(c: ^Checker, b: Buffer_Decl_Id) {
 		add_error(c, d.pos, .Buffer_Element, a = tn(c, t))
 		return
 	}
+	if len(c.buffers) >= 256 {
+		add_error(c, bd.pos, .Too_Many_Channels, a = "storage buffer", n = 256)
+		return
+	}
 	name := bd.instance if bd.instance != "" else d.name
 	id := add_sym(c, Symbol{name = name, pos = d.pos, type = intern(u, t), storage = .Buffer, is_const = bd.readonly, index = len(c.buffers), decl = v})
 	append(&c.buffers, id)
@@ -702,18 +708,12 @@ declare_buffer :: proc(c: ^Checker, b: Buffer_Decl_Id) {
 }
 
 // Validates a push field type recursively for Odin layout compatibility (no
-// bools, no non-square matrices, no matrix arrays, no empty structs or
-// opaque handles).
+// bools, no non-square matrices, no empty structs or opaque handles).
 @(private)
 validate_push_field_type :: proc(c: ^Checker, pos: Pos, field_name: string, t: Type) -> bool {
 	u := c.u
 	if t.array > 0 {
-		e := elem_type(t)
-		if is_matrix(e) {
-			add_error(c, pos, .Push_Matrix_Array, field_name, a = tn(c, t))
-			return false
-		}
-		return validate_push_field_type(c, pos, field_name, e)
+		return validate_push_field_type(c, pos, field_name, elem_type(t))
 	}
 	if is_matrix(t) {
 		if t.cols != t.rows {
@@ -755,7 +755,7 @@ validate_push_field_type :: proc(c: ^Checker, pos: Pos, field_name: string, t: T
 }
 
 // Validates a pointer pointee type under Odin layout: scalars/vectors of
-// 32-bit float/int/uint, and structs of those (and fixed arrays inside structs).
+// 32-bit float/int/uint, square matrices, and structs and fixed arrays of those.
 @(private)
 validate_pointer_pointee :: proc(c: ^Checker, pos: Pos, field_name: string, t: Type, allow_array := false) -> bool {
 	u := c.u
@@ -771,8 +771,11 @@ validate_pointer_pointee :: proc(c: ^Checker, pos: Pos, field_name: string, t: T
 		return validate_pointer_pointee(c, pos, field_name, elem_type(t), true)
 	}
 	if is_matrix(t) {
-		add_error(c, pos, .Push_Pointer_Element, field_name, a = tn(c, t))
-		return false
+		if t.cols != t.rows {
+			add_error(c, pos, .Push_Pointer_Element, field_name, a = tn(c, t))
+			return false
+		}
+		return true
 	}
 	switch t.base {
 	case .Float, .Int, .Uint:
@@ -790,7 +793,13 @@ validate_pointer_pointee :: proc(c: ^Checker, pos: Pos, field_name: string, t: T
 			}
 		}
 		return ok
-	case .Bool, .Sampler, .Void, .Texture, .Sampler_Handle:
+	case .Texture, .Sampler_Handle:
+		if !allow_array {
+			add_error(c, pos, .Push_Pointer_Element, field_name, a = tn(c, t))
+			return false
+		}
+		return true
+	case .Bool, .Sampler, .Void:
 		add_error(c, pos, .Push_Pointer_Element, field_name, a = tn(c, t))
 		return false
 	case .Image:
@@ -1316,6 +1325,10 @@ declare_global :: proc(c: ^Checker, v: Var_Id) {
 			add_error(c, d.pos, .Handle_Not_Push, d.name, a = tn(c, t))
 			return
 		}
+		if contains_handle(u, t) {
+			add_error(c, d.pos, .Handle_Struct_Copy, a = tn(c, t))
+			return
+		}
 		if u.layout == .Oplat {
 			if c.has_push_top {
 				if t.base == .Sampler || t.base == .Image || !is_prelude_src(d.pos.src) {
@@ -1441,6 +1454,10 @@ declare_global :: proc(c: ^Checker, v: Var_Id) {
 		add_error(c, d.pos, .Handle_Not_Push, d.name, a = tn(c, t))
 		return
 	}
+	if contains_handle(u, t) {
+		add_error(c, d.pos, .Handle_Struct_Copy, a = tn(c, t))
+		return
+	}
 	if t.base == .Image {
 		bname := image_base_name(t)
 		if .Storage_Images not_in u.features {
@@ -1483,6 +1500,9 @@ resolve_func_decl :: proc(c: ^Checker, fd_id: Func_Decl_Id) -> Func_Id {
 		a := image_base_name(ret) if ret.base == .Image else tn(c, ret)
 		add_error(c, fd.pos, .Opaque_Return, a = a)
 		ret = T_ERROR
+	} else if contains_handle(u, ret) {
+		add_error(c, fd.pos, .Handle_Struct_Copy, a = tn(c, ret))
+		ret = T_ERROR
 	}
 	params := make([dynamic]Func_Param, context.temp_allocator)
 	for pi in fd.params.start ..< fd.params.start + fd.params.count {
@@ -1501,6 +1521,9 @@ resolve_func_decl :: proc(c: ^Checker, fd_id: Func_Decl_Id) -> Func_Id {
 			} else if prm.readonly || prm.writeonly {
 				add_error(c, prm.pos, .Push_Unsupported_Field, pname, a = tn(c, t))
 			}
+		} else if contains_handle(u, t) {
+			add_error(c, prm.pos, .Handle_Struct_Copy, a = tn(c, t))
+			t = T_ERROR
 		}
 		if t.base == .Image {
 			pname := prm.name if prm.name != "" else image_base_name(t)
@@ -1780,7 +1803,10 @@ check_stmt :: proc(c: ^Checker, id: Stmt_Id) {
 			check_local(c, Var_Id(u.ids[s.decls.start + k]))
 		}
 	case .Expr:
-		check_expr(c, s.expr)
+		et := check_expr(c, s.expr)
+		if !is_error(et) && contains_handle(u, et) && u.exprs[s.expr].kind != .Assign {
+			add_error(c, u.exprs[s.expr].pos, .Handle_Struct_Copy, a = tn(c, et))
+		}
 	case .If:
 		check_condition(c, s.expr)
 		push_scope(c)
@@ -1937,6 +1963,10 @@ check_local :: proc(c: ^Checker, v: Var_Id) {
 	}
 	if is_handle(t) {
 		add_error(c, d.pos, .Handle_Not_Push, d.name, a = tn(c, t))
+		return
+	}
+	if contains_handle(u, t) {
+		add_error(c, d.pos, .Handle_Struct_Copy, a = tn(c, t))
 		return
 	}
 	if t.base == .Image {
@@ -2307,6 +2337,10 @@ check_expr_inner :: proc(c: ^Checker, id: Expr_Id) -> Type {
 			add_error(c, e.pos, .Opaque_Ternary, a = tn(c, tb))
 			return T_ERROR
 		}
+		if contains_handle(u, tb) || contains_handle(u, tc) {
+			add_error(c, e.pos, .Handle_Struct_Copy, a = tn(c, tb if contains_handle(u, tb) else tc))
+			return T_ERROR
+		}
 		if tb != tc {
 			if nc, ok := coerce(c, e.c, tb); ok {
 				u.exprs[id].c = nc
@@ -2624,7 +2658,8 @@ check_binary :: proc(c: ^Checker, op: Token_Kind, a, b: ^Expr_Id, pos: Pos) -> T
 			return bad(c, op, ta, tb, pos)
 		}
 		if ta.base == .Struct || is_array(ta) || ta.base == .Sampler || ta.base == .Image || is_handle(ta) {
-			add_error(c, pos, .Compare_Unsupported, a = tn(c, ta))
+			code := Error_Code.Handle_Struct_Copy if contains_handle(u, ta) && !is_handle(ta) else .Compare_Unsupported
+			add_error(c, pos, code, a = tn(c, ta))
 			return T_ERROR
 		}
 		return T_BOOL
@@ -2756,6 +2791,11 @@ check_swizzle :: proc(c: ^Checker, id: Expr_Id, t: Type) -> Type {
 check_lvalue :: proc(c: ^Checker, id: Expr_Id) -> bool {
 	u := c.u
 	e := u.exprs[id]
+	if lt := expr_type(u, id); is_handle(lt) || contains_handle(u, lt) {
+		lname := e.name if e.name != "" else tn(c, lt)
+		add_error(c, e.pos, .Read_Only, lname)
+		return false
+	}
 	#partial switch e.kind {
 	case .Ident:
 		if e.sym == 0 {
@@ -3175,6 +3215,75 @@ check_texture :: proc(c: ^Checker, id: Expr_Id) -> Type {
 }
 
 @(private)
+resolve_pointee_handle :: proc(c: ^Checker, id: Expr_Id) -> (ref: Oplat_Handle_Ref, ok: bool, is_dynamic: bool) {
+	u := c.u
+	cur := id
+	off := 0
+	saw_dynamic := false
+	for {
+		e := u.exprs[cur]
+		#partial switch e.kind {
+		case .Ident:
+			if e.sym == 0 || off != 0 {
+				return {}, false, false
+			}
+			st := u.syms[e.sym].storage
+			if st == .Push_Texture || st == .Push_Sampler {
+				ref = {sym = e.sym, offset = i32(u.syms[e.sym].index)}
+				c.oplat_handle_exprs[id] = ref
+				return ref, true, false
+			}
+			if st == .Param {
+				ref = {sym = e.sym, offset = -1}
+				c.oplat_handle_exprs[id] = ref
+				return ref, true, false
+			}
+			return {}, false, false
+		case .Field:
+			if e.swizzle_len != 0 {
+				return {}, false, false
+			}
+			bt := expr_type(u, e.a)
+			if bt.base != .Struct || bt.array != 0 {
+				return {}, false, false
+			}
+			off += odin_field_offset(u, bt.strukt, e.field)
+			cur = e.a
+		case .Index:
+			bt := expr_type(u, e.a)
+			stride := odin_array_stride(u, bt)
+			if val, ck := const_int(c, e.b); ck {
+				off += int(val) * stride
+			} else {
+				saw_dynamic = true
+			}
+			cur = e.a
+		case .Buffer_Load:
+			if e.sym == 0 || u.syms[e.sym].storage != .Push_Ptr {
+				return {}, false, false
+			}
+			if saw_dynamic {
+				return {}, false, true
+			}
+			val, ck := const_int(c, e.b)
+			if !ck {
+				return {}, false, true
+			}
+			sz, _, lok := odin_layout(u, sym_type(u, e.sym))
+			if !lok {
+				return {}, false, false
+			}
+			off += int(val) * sz
+			ref = {ptr_sym = e.sym, offset = i32(off)}
+			c.oplat_handle_exprs[id] = ref
+			return ref, true, false
+		case:
+			return {}, false, false
+		}
+	}
+}
+
+@(private)
 check_texture_handles :: proc(c: ^Checker, id: Expr_Id) -> Type {
 	u := c.u
 	e := u.exprs[id]
@@ -3186,7 +3295,14 @@ check_texture_handles :: proc(c: ^Checker, id: Expr_Id) -> Type {
 	}
 	tt := expr_type(u, args[0])
 	tex_e := u.exprs[args[0]]
-	if tt.base != .Texture || tex_e.kind != .Ident || tex_e.sym == 0 {
+	if tt.base != .Texture {
+		add_error(c, tex_e.pos, .Texture_Handle, e.name, a = tn(c, tt))
+		return T_ERROR
+	}
+	if _, ok_t, dyn_t := resolve_pointee_handle(c, args[0]); dyn_t {
+		add_error(c, tex_e.pos, .Handle_Dynamic_Index, a = tn(c, tt))
+		return T_ERROR
+	} else if !ok_t {
 		add_error(c, tex_e.pos, .Texture_Handle, e.name, a = tn(c, tt))
 		return T_ERROR
 	}
@@ -3214,7 +3330,14 @@ check_texture_handles :: proc(c: ^Checker, id: Expr_Id) -> Type {
 	}
 	st := expr_type(u, args[1])
 	smp_e := u.exprs[args[1]]
-	if st != T_SAMPLER_HANDLE || smp_e.kind != .Ident || smp_e.sym == 0 {
+	if st != T_SAMPLER_HANDLE {
+		add_error(c, smp_e.pos, .Sampler_Handle, e.name, a = tn(c, st))
+		return T_ERROR
+	}
+	if _, ok_s, dyn_s := resolve_pointee_handle(c, args[1]); dyn_s {
+		add_error(c, smp_e.pos, .Handle_Dynamic_Index, a = tn(c, st))
+		return T_ERROR
+	} else if !ok_s {
 		add_error(c, smp_e.pos, .Sampler_Handle, e.name, a = tn(c, st))
 		return T_ERROR
 	}
@@ -3510,9 +3633,16 @@ finish_user_call :: proc(c: ^Checker, id: Expr_Id, f: Func_Id) -> Type {
 				}
 			}
 		} else {
-			if is_handle(pt) && (u.exprs[args[i]].kind != .Ident || u.exprs[args[i]].sym == 0) {
+			if is_handle(pt) {
+				at := expr_type(u, args[i])
 				code := Error_Code.Texture_Handle if pt.base == .Texture else .Sampler_Handle
-				add_error(c, u.exprs[args[i]].pos, code, u.funcs[f].name, a = tn(c, expr_type(u, args[i])))
+				if at != pt {
+					add_error(c, u.exprs[args[i]].pos, code, u.funcs[f].name, a = tn(c, at))
+				} else if _, ok_h, dyn_h := resolve_pointee_handle(c, args[i]); dyn_h {
+					add_error(c, u.exprs[args[i]].pos, .Handle_Dynamic_Index, a = tn(c, at))
+				} else if !ok_h {
+					add_error(c, u.exprs[args[i]].pos, code, u.funcs[f].name, a = tn(c, at))
+				}
 			}
 			args[i], _ = coerce(c, args[i], pt)
 		}
@@ -3533,6 +3663,10 @@ check_constructor :: proc(c: ^Checker, id: Expr_Id) -> Type {
 	}
 	if t.base == .Void || t.base == .Sampler || t.base == .Image || is_handle(t) {
 		add_error(c, e.pos, .Not_Constructible, e.name)
+		return T_ERROR
+	}
+	if contains_handle(u, t) {
+		add_error(c, e.pos, .Handle_Struct_Copy, a = tn(c, t))
 		return T_ERROR
 	}
 	if t.array != 0 {
@@ -3686,14 +3820,14 @@ layout_used_uniforms :: proc(c: ^Checker) {
 	c.uniforms = used
 }
 
-// Collects all static (texture, sampler) pairs (for push-handle shaders) or
+// Collects all static (texture, sampler) pairs (for push-handle or pointee-handle shaders) or
 // active fixed-rule channel slots (for Shadertoy / SkSL) in the call graph.
 @(private)
 collect_oplat_channels :: proc(c: ^Checker, entry: Func_Id) -> []Oplat_Channel {
 	u := c.u
 	fixed := c.push.fixed_rule
 	pairs := make([dynamic]Oplat_Channel, context.temp_allocator)
-	pair_set := make(map[[2]Sym_Id]int, context.temp_allocator)
+	pair_set := make(map[[2]Oplat_Handle_Ref]int, context.temp_allocator)
 	fixed_used: [SAMPLER_COUNT]bool
 	fixed_sampled: [SAMPLER_COUNT]bool
 	too_many := false
@@ -3708,17 +3842,39 @@ collect_oplat_channels :: proc(c: ^Checker, entry: Func_Id) -> []Oplat_Channel {
 		return sym
 	}
 
-	visit_expr :: proc(c: ^Checker, e_id: Expr_Id, env: ^map[Sym_Id]Sym_Id, fixed: bool, pairs: ^[dynamic]Oplat_Channel, pair_set: ^map[[2]Sym_Id]int, fixed_used, fixed_sampled: ^[SAMPLER_COUNT]bool, too_many: ^bool) {
+	resolve_handle_arg :: proc(c: ^Checker, arg: Expr_Id, h_env: ^map[Sym_Id]Oplat_Handle_Ref) -> Oplat_Handle_Ref {
+		if arg == 0 {
+			return ABSENT_HANDLE_REF
+		}
+		if ref, ok := c.oplat_handle_exprs[arg]; ok {
+			if ref.ptr_sym == 0 && ref.sym != 0 && c.u.syms[ref.sym].storage == .Param {
+				if mapped, mk := h_env[ref.sym]; mk {
+					return mapped
+				}
+			}
+			return ref
+		}
+		sym := c.u.exprs[arg].sym
+		if sym == 0 {
+			return ABSENT_HANDLE_REF
+		}
+		if mapped, mk := h_env[sym]; mk {
+			return mapped
+		}
+		return {sym = sym, offset = i32(c.u.syms[sym].index)}
+	}
+
+	visit_expr :: proc(c: ^Checker, e_id: Expr_Id, env: ^map[Sym_Id]Sym_Id, h_env: ^map[Sym_Id]Oplat_Handle_Ref, fixed: bool, pairs: ^[dynamic]Oplat_Channel, pair_set: ^map[[2]Oplat_Handle_Ref]int, fixed_used, fixed_sampled: ^[SAMPLER_COUNT]bool, too_many: ^bool) {
 		if e_id == 0 {
 			return
 		}
 		u := c.u
 		ex := u.exprs[e_id]
-		visit_expr(c, ex.a, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
-		visit_expr(c, ex.b, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
-		visit_expr(c, ex.c, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_expr(c, ex.a, env, h_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_expr(c, ex.b, env, h_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_expr(c, ex.c, env, h_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
 		for a in list(u, ex.args) {
-			visit_expr(c, Expr_Id(a), env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+			visit_expr(c, Expr_Id(a), env, h_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
 		}
 		if ex.kind != .Call {
 			return
@@ -3728,14 +3884,20 @@ collect_oplat_channels :: proc(c: ^Checker, entry: Func_Id) -> []Oplat_Channel {
 			ps := fparams(u, ex.func)
 			args := args_of(u, e_id)
 			child_env := make(map[Sym_Id]Sym_Id, len(ps), context.temp_allocator)
+			child_h_env := make(map[Sym_Id]Oplat_Handle_Ref, len(ps), context.temp_allocator)
 			for p, i in ps {
 				pt := ty(u, p.type)
-				if p.sym != 0 && (is_handle(pt) || pt.base == .Sampler) && i < len(args) {
+				if p.sym == 0 || i >= len(args) {
+					continue
+				}
+				if pt.base == .Sampler {
 					child_env[p.sym] = resolve_sym(u.exprs[args[i]].sym, env)
+				} else if is_handle(pt) {
+					child_h_env[p.sym] = resolve_handle_arg(c, args[i], h_env)
 				}
 			}
 			body := u.func_decls[fn.decl].body
-			visit_stmt(c, body, &child_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+			visit_stmt(c, body, &child_env, &child_h_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
 			return
 		}
 		if ex.call == .Builtin {
@@ -3752,12 +3914,12 @@ collect_oplat_channels :: proc(c: ^Checker, entry: Func_Id) -> []Oplat_Channel {
 						}
 					}
 				} else if c.push.present {
-					tex_sym := resolve_sym(u.exprs[args[0]].sym, env)
-					smp_sym := Sym_Id(0)
+					tex_ref := resolve_handle_arg(c, args[0], h_env)
+					smp_ref := ABSENT_HANDLE_REF
 					if ex.builtin == .Texture || ex.builtin == .Texture_Lod || ex.builtin == .Texture_Grad {
-						smp_sym = resolve_sym(u.exprs[args[1]].sym, env)
+						smp_ref = resolve_handle_arg(c, args[1], h_env)
 					}
-					key := [2]Sym_Id{tex_sym, smp_sym}
+					key := [2]Oplat_Handle_Ref{tex_ref, smp_ref}
 					if _, seen := pair_set[key]; !seen {
 						if len(pairs) >= SAMPLER_COUNT {
 							if !too_many^ {
@@ -3768,11 +3930,9 @@ collect_oplat_channels :: proc(c: ^Checker, entry: Func_Id) -> []Oplat_Channel {
 						}
 						pair_set[key] = len(pairs)
 						append(pairs, Oplat_Channel{
-							tex_sym    = tex_sym,
-							smp_sym    = smp_sym,
-							tex_offset = i32(u.syms[tex_sym].index),
-							smp_offset = i32(u.syms[smp_sym].index) if smp_sym != 0 else -1,
-							arrayed    = ty(u, u.syms[tex_sym].type) == T_TEXTURE_2D_ARRAY,
+							tex     = tex_ref,
+							smp     = smp_ref,
+							arrayed = expr_type(u, args[0]) == T_TEXTURE_2D_ARRAY,
 						})
 					}
 				}
@@ -3780,27 +3940,28 @@ collect_oplat_channels :: proc(c: ^Checker, entry: Func_Id) -> []Oplat_Channel {
 		}
 	}
 
-	visit_stmt :: proc(c: ^Checker, s_id: Stmt_Id, env: ^map[Sym_Id]Sym_Id, fixed: bool, pairs: ^[dynamic]Oplat_Channel, pair_set: ^map[[2]Sym_Id]int, fixed_used, fixed_sampled: ^[SAMPLER_COUNT]bool, too_many: ^bool) {
+	visit_stmt :: proc(c: ^Checker, s_id: Stmt_Id, env: ^map[Sym_Id]Sym_Id, h_env: ^map[Sym_Id]Oplat_Handle_Ref, fixed: bool, pairs: ^[dynamic]Oplat_Channel, pair_set: ^map[[2]Oplat_Handle_Ref]int, fixed_used, fixed_sampled: ^[SAMPLER_COUNT]bool, too_many: ^bool) {
 		if s_id == 0 {
 			return
 		}
 		u := c.u
 		st := u.stmts[s_id]
 		for b in list(u, st.body) {
-			visit_stmt(c, Stmt_Id(b), env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+			visit_stmt(c, Stmt_Id(b), env, h_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
 		}
 		for d in list(u, st.decls) {
-			visit_expr(c, u.vars[d].init, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+			visit_expr(c, u.vars[d].init, env, h_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
 		}
-		visit_expr(c, st.expr, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
-		visit_stmt(c, st.init, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
-		visit_expr(c, st.step, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
-		visit_stmt(c, st.then_, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
-		visit_stmt(c, st.else_, env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_expr(c, st.expr, env, h_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_stmt(c, st.init, env, h_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_expr(c, st.step, env, h_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_stmt(c, st.then_, env, h_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
+		visit_stmt(c, st.else_, env, h_env, fixed, pairs, pair_set, fixed_used, fixed_sampled, too_many)
 	}
 
 	env := make(map[Sym_Id]Sym_Id, 0, context.temp_allocator)
-	visit_stmt(c, u.func_decls[u.funcs[entry].decl].body, &env, fixed, &pairs, &pair_set, &fixed_used, &fixed_sampled, &too_many)
+	h_env := make(map[Sym_Id]Oplat_Handle_Ref, 0, context.temp_allocator)
+	visit_stmt(c, u.func_decls[u.funcs[entry].decl].body, &env, &h_env, fixed, &pairs, &pair_set, &fixed_used, &fixed_sampled, &too_many)
 	if fixed {
 		max_ch := -1
 		for ch in 0 ..< SAMPLER_COUNT {
@@ -3814,17 +3975,15 @@ collect_oplat_channels :: proc(c: ^Checker, entry: Func_Id) -> []Oplat_Channel {
 		out := make([]Oplat_Channel, max_ch + 1, u.allocator)
 		for ch in 0 ..= max_ch {
 			if !fixed_used[ch] {
-				out[ch] = {tex_offset = -1, smp_offset = -1}
+				out[ch] = {tex = ABSENT_HANDLE_REF, smp = ABSENT_HANDLE_REF}
 				continue
 			}
 			tex_sym := c.push.channel_tex[ch]
 			smp_sym := c.push.channel_smp[ch] if fixed_sampled[ch] else Sym_Id(0)
 			out[ch] = {
-				tex_sym    = tex_sym,
-				smp_sym    = smp_sym,
-				tex_offset = i32(u.syms[tex_sym].index),
-				smp_offset = i32(u.syms[smp_sym].index) if smp_sym != 0 else -1,
-				arrayed    = ty(u, u.syms[tex_sym].type) == T_TEXTURE_2D_ARRAY,
+				tex     = {sym = tex_sym, offset = i32(u.syms[tex_sym].index)},
+				smp     = {sym = smp_sym, offset = i32(u.syms[smp_sym].index)} if smp_sym != 0 else ABSENT_HANDLE_REF,
+				arrayed = ty(u, u.syms[tex_sym].type) == T_TEXTURE_2D_ARRAY,
 			}
 		}
 		return out

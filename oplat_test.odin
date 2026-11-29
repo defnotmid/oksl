@@ -529,13 +529,13 @@ out vec4 c; void main() { c = vec4(u.m * vec2(1.0), 1.0); }`,
 			.Push_Matrix_Shape, false,
 		},
 		{
-			"matrix array",
+			"non-square matrix array",
 			`#version 300 es
 precision highp float;
-push P { mat2 m[2]; } u;
+push P { mat2x3 m[2]; } u;
 out vec4 c; void main() { c = vec4(u.m[0][0], 0.0, 1.0); }`,
 			{profile = .Glsl, stage = .Fragment, layout = .Oplat},
-			.Push_Matrix_Array, false,
+			.Push_Matrix_Shape, false,
 		},
 		{
 			"write to push field",
@@ -1828,19 +1828,19 @@ out vec4 c; void main() { c = vec4(1.0); }`,
 			.Push_Pointer_Element,
 		},
 		{
-			"readonly ptr to mat4",
+			"readonly ptr to non-square mat2x3",
 			`#version 300 es
 precision highp float;
-push P { readonly mat4* p; } u;
+push P { readonly mat2x3* p; } u;
 out vec4 c; void main() { c = vec4(1.0); }`,
 			{profile = .Glsl, stage = .Fragment, layout = .Oplat},
 			.Push_Pointer_Element,
 		},
 		{
-			"readonly ptr to struct with matrix",
+			"readonly ptr to struct with non-square matrix",
 			`#version 300 es
 precision highp float;
-struct S { vec3 a; mat2 m; };
+struct S { vec3 a; mat3x2 m; };
 push P { readonly S* p; } u;
 out vec4 c; void main() { c = vec4(1.0); }`,
 			{profile = .Glsl, stage = .Fragment, layout = .Oplat},
@@ -2608,13 +2608,22 @@ test_oplat_rung3_diagnostics_and_pipeline :: proc(t: ^testing.T) {
 			.Glsl, .Fragment, .Handle_Not_Push,
 		},
 		{
-			"struct_texture_handle",
+			"struct_storage_image",
+			`#version 310 es
+			precision highp float;
+			struct S { image2D im; };
+			void main() {}`,
+			.Glsl, .Compute, .Struct_Sampler,
+		},
+		{
+			"handle_struct_in_push_value",
 			`#version 300 es
 			precision highp float;
 			struct S { texture2D t; };
+			push Draw { S s; } d;
 			layout(location = 0) out vec4 c;
 			void main() { c = vec4(0.0); }`,
-			.Glsl, .Fragment, .Struct_Sampler,
+			.Glsl, .Fragment, .Push_Unsupported_Field,
 		},
 		{
 			"handle_array_in_push",
@@ -4958,5 +4967,1291 @@ out vec4 c; void main() { c = vec4(f.v); }`
 		bs, bout, berr, be := os.process_exec({command = {"odin", "check", bad_path, "-file", "-vet", "-strict-style"}}, context.temp_allocator)
 		combined := fmt.tprintf("%s%s", bout, berr)
 		testing.expectf(t, be == nil && bs.exit_code != 0 && strings.contains(combined, "Compile time assertion"), "mismatched group size assert did not fail properly (exit=%d): %s", bs.exit_code, combined)
+	}
+}
+
+@(test)
+test_oplat_part_a_layout_oracle :: proc(t: ^testing.T) {
+	// Pointee struct with mat2, mat3, mat4 after float, vec3, vec2, plus direct mat4*,
+	// plus mat4 shadow[4] and mat3 m[2] in both a pointee struct and a push block.
+	PointeeMats :: struct {
+		f:  f32,
+		m2: matrix[2, 2]f32,
+		v3: [3]f32,
+		m3: matrix[3, 3]f32,
+		v2: [2]f32,
+		m4: matrix[4, 4]f32,
+	}
+	PointeeMatArrays :: struct {
+		tag:    u32,
+		shadow: [4]matrix[4, 4]f32,
+		m:      [2]matrix[3, 3]f32,
+	}
+	PushPointees :: struct {
+		mats:   u64,
+		direct: u64,
+		arrays: u64,
+		k:      i32,
+	}
+
+	src1 := `#version 300 es
+precision highp float;
+struct PointeeMats {
+	float f;
+	mat2  m2;
+	vec3  v3;
+	mat3  m3;
+	vec2  v2;
+	mat4  m4;
+};
+struct PointeeMatArrays {
+	uint tag;
+	mat4 shadow[4];
+	mat3 m[2];
+};
+push PushPointees {
+	readonly PointeeMats*      mats;
+	readonly mat4*             direct;
+	readonly PointeeMatArrays* arrays;
+	int k;
+} u;
+out vec4 color;
+void main() {
+	PointeeMats pm = u.mats[0];
+	mat4 dm = u.direct[0];
+	PointeeMatArrays pa = u.arrays[0];
+	vec4 r = pm.m4 * vec4(pm.m3 * pm.v3, 1.0) + dm * vec4(pm.m2 * pm.v2, pm.f, 1.0);
+	vec3 a = pa.m[u.k & 1] * vec3(1.0);
+	color = pa.shadow[u.k & 3] * r + vec4(a, float(pa.tag));
+}`
+	m1, errs1, ok1 := compile(src1, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, ok1, "PointeeMats compile: %s", format_errors(errs1, context.temp_allocator))
+	defer destroy(m1)
+	if ok1 {
+		expect_spirv_v13(t, "part_a_pointee_mats", m1.spirv)
+		s1, found1 := find_struct(m1, "PointeeMats")
+		testing.expect(t, found1)
+		if found1 {
+			testing.expect_value(t, s1.size, size_of(PointeeMats))
+			testing.expect_value(t, s1.align, align_of(PointeeMats))
+			testing.expect_value(t, s1.fields[0].offset, int(offset_of(PointeeMats, f)))
+			testing.expect_value(t, s1.fields[1].offset, int(offset_of(PointeeMats, m2)))
+			testing.expect_value(t, s1.fields[2].offset, int(offset_of(PointeeMats, v3)))
+			testing.expect_value(t, s1.fields[3].offset, int(offset_of(PointeeMats, m3)))
+			testing.expect_value(t, s1.fields[4].offset, int(offset_of(PointeeMats, v2)))
+			testing.expect_value(t, s1.fields[5].offset, int(offset_of(PointeeMats, m4)))
+		}
+		s2, found2 := find_struct(m1, "PointeeMatArrays")
+		testing.expect(t, found2)
+		if found2 {
+			testing.expect_value(t, s2.size, size_of(PointeeMatArrays))
+			testing.expect_value(t, s2.align, align_of(PointeeMatArrays))
+			testing.expect_value(t, s2.fields[0].offset, int(offset_of(PointeeMatArrays, tag)))
+			testing.expect_value(t, s2.fields[1].offset, int(offset_of(PointeeMatArrays, shadow)))
+			testing.expect_value(t, s2.fields[2].offset, int(offset_of(PointeeMatArrays, m)))
+		}
+		testing.expect_value(t, m1.push.size, size_of(PushPointees))
+		testing.expect_value(t, m1.push.align, align_of(PushPointees))
+
+		asserts1 := format_odin_asserts(m1, context.temp_allocator)
+		testing.expect(t, strings.contains(asserts1, fmt.tprintf("#assert(size_of(PointeeMats) == %d)", size_of(PointeeMats))), asserts1)
+		testing.expect(t, strings.contains(asserts1, fmt.tprintf("#assert(offset_of(PointeeMats, m4) == %d)", offset_of(PointeeMats, m4))), asserts1)
+		testing.expect(t, strings.contains(asserts1, fmt.tprintf("#assert(offset_of(PointeeMatArrays, shadow) == %d)", offset_of(PointeeMatArrays, shadow))), asserts1)
+	}
+
+	// Push-block arrays of square matrices (`mat3 m[2]` and `mat2 m2[2]` fit in 128 B; `mat4 m4[2]` is 128 B).
+	PushMatArrays :: struct {
+		f:  f32,
+		m2: [2]matrix[2, 2]f32,
+		m:  [2]matrix[3, 3]f32,
+	}
+	PushMat4Array :: struct {
+		shadow: [2]matrix[4, 4]f32,
+	}
+	src2 := `#version 300 es
+precision highp float;
+push PushMatArrays {
+	float f;
+	mat2  m2[2];
+	mat3  m[2];
+} u;
+out vec4 color;
+void main() {
+	vec3 a = u.m[int(u.f) & 1] * vec3(1.0, 2.0, 3.0);
+	vec2 b = u.m2[1] * vec2(0.5, 1.5);
+	color = vec4(a.x + b.x, a.y + b.y, a.z, u.f);
+}`
+	m2, errs2, ok2 := compile(src2, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, ok2, "PushMatArrays compile: %s", format_errors(errs2, context.temp_allocator))
+	defer destroy(m2)
+	if ok2 {
+		expect_spirv_v13(t, "part_a_push_mat_arrays", m2.spirv)
+		testing.expect_value(t, m2.push.size, size_of(PushMatArrays))
+		testing.expect_value(t, m2.push.align, align_of(PushMatArrays))
+		testing.expect_value(t, m2.push.fields[0].offset, int(offset_of(PushMatArrays, f)))
+		testing.expect_value(t, m2.push.fields[1].offset, int(offset_of(PushMatArrays, m2)))
+		testing.expect_value(t, m2.push.fields[2].offset, int(offset_of(PushMatArrays, m)))
+		testing.expect_value(t, m2.push.fields[2].size, size_of([2]matrix[3, 3]f32))
+	}
+
+	src3 := `#version 300 es
+precision highp float;
+push PushMat4Array {
+	mat4 shadow[2];
+} u;
+out vec4 color;
+void main() {
+	color = u.shadow[1] * vec4(1.0);
+}`
+	m3, errs3, ok3 := compile(src3, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, ok3, "PushMat4Array compile: %s", format_errors(errs3, context.temp_allocator))
+	defer destroy(m3)
+	if ok3 {
+		expect_spirv_v13(t, "part_a_push_mat4_array", m3.spirv)
+		testing.expect_value(t, m3.push.size, size_of(PushMat4Array))
+		testing.expect_value(t, m3.push.align, align_of(PushMat4Array))
+		testing.expect_value(t, m3.push.fields[0].offset, int(offset_of(PushMat4Array, shadow)))
+	}
+}
+
+@(test)
+test_oplat_part_a_diagnostics :: proc(t: ^testing.T) {
+	Case :: struct {
+		name:    string,
+		src:     string,
+		profile: Profile,
+		stage:   Stage,
+		want:    Error_Code,
+	}
+	cases := [?]Case{
+		{
+			"ptr to non-square matrix in struct array",
+			`#version 300 es
+precision highp float;
+struct Bad { mat2x4 m[2]; };
+push P { readonly Bad* p; } u;
+out vec4 c; void main() { c = vec4(1.0); }`,
+			.Glsl, .Fragment, .Push_Pointer_Element,
+		},
+		{
+			"compute rw ptr to non-square matrix",
+			`#version 310 es
+layout(local_size_x = 1) in;
+push P { mat3x2* p; } u;
+void main() { u.p[0] = mat3x2(1.0); }`,
+			.Glsl, .Compute, .Push_Pointer_Element,
+		},
+		{
+			"push block array of non-square matrices",
+			`#version 300 es
+precision highp float;
+push P { mat3x2 m[2]; } u;
+out vec4 c; void main() { c = vec4(1.0); }`,
+			.Glsl, .Fragment, .Push_Matrix_Shape,
+		},
+		{
+			"fixed-rule matrix uniform still diagnosed",
+			`#version 300 es
+precision highp float;
+uniform mat4 u_m;
+out vec4 c; void main() { c = u_m * vec4(1.0); }`,
+			.Glsl, .Fragment, .Oplat_Record_Type,
+		},
+		{
+			"fixed-rule bool uniform still diagnosed",
+			`#version 300 es
+precision highp float;
+uniform bool u_b;
+out vec4 c; void main() { c = vec4(u_b ? 1.0 : 0.0); }`,
+			.Glsl, .Fragment, .Push_Bool,
+		},
+	}
+	for tc in cases {
+		m, errs, ok := compile(tc.src, {profile = tc.profile, stage = tc.stage, layout = .Oplat})
+		defer destroy(m)
+		testing.expectf(t, !ok, "%s: expected error", tc.name)
+		testing.expectf(t, has_error_code(errs, tc.want), "%s: want %v, got %s", tc.name, tc.want, format_errors(errs, context.temp_allocator))
+	}
+}
+
+@(test)
+test_oplat_part_a_cpu_and_compute_writes :: proc(t: ^testing.T) {
+	// 1. Vertex shader pulling `Inst` per gl_InstanceID + reading `mat4 shadow[4]` and `mat3 m[2]`
+	//    at dynamic indices from both a pointee struct and a push block.
+	Inst :: struct {
+		model:  matrix[4, 4]f32,
+		normal: matrix[3, 3]f32,
+		uv:     matrix[2, 2]f32,
+		tint:   [4]f32,
+	}
+	VtxExtra :: struct {
+		shadow: [4]matrix[4, 4]f32,
+		m:      [2]matrix[3, 3]f32,
+	}
+	VertPush :: struct {
+		inst:  u64,
+		extra: u64,
+		pm:    [2]matrix[3, 3]f32,
+		pm2:   [2]matrix[2, 2]f32,
+		idx:   i32,
+	}
+	vsrc := `#version 300 es
+precision highp float;
+struct Inst {
+	mat4 model;
+	mat3 normal;
+	mat2 uv;
+	vec4 tint;
+};
+struct VtxExtra {
+	mat4 shadow[4];
+	mat3 m[2];
+};
+push VertPush {
+	readonly Inst*     inst;
+	readonly VtxExtra* extra;
+	mat3 pm[2];
+	mat2 pm2[2];
+	int  idx;
+} d;
+layout(location = 0) out vec4 v_norm_u;
+layout(location = 1) out vec4 v_shadow_uv;
+void main() {
+	Inst ins = d.inst[gl_InstanceID];
+	vec4 pos = ins.model * vec4(float(gl_VertexID) + 0.5, float(gl_InstanceID) - 0.25, 0.75, 1.0);
+	int si = (d.idx + gl_VertexID) & 3;
+	int mi = (d.idx + gl_InstanceID) & 1;
+	pos = d.extra[0].shadow[si] * pos;
+	gl_Position = pos;
+	vec3 n = (ins.normal * d.extra[0].m[mi] * d.pm[mi]) * vec3(1.0, 2.0, -1.0);
+	vec2 uvc = d.pm2[mi] * (ins.uv * vec2(0.5, 0.25));
+	v_norm_u = vec4(n, uvc.x);
+	v_shadow_uv = vec4(uvc.y, ins.tint.rgb + vec3(0.0)) + vec4(0.0, 0.0, 0.0, ins.tint.a);
+}`
+	mv, verrs, vok := compile(vsrc, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	testing.expectf(t, vok, "part_a vert compile: %s", format_errors(verrs, context.temp_allocator))
+	defer destroy(mv)
+	if !vok {
+		return
+	}
+	expect_spirv_v13(t, "part_a_vert_inst", mv.spirv)
+	expect_jit(t, &mv.program, "part_a_vert_inst")
+
+	insts := [2]Inst{
+		{
+			model = matrix[4, 4]f32{
+				1, 0, 0, 0.5,
+				0, 2, 0, -0.25,
+				0, 0, 1, 0.125,
+				0, 0, 0, 1,
+			},
+			normal = matrix[3, 3]f32{
+				1, 0.25, 0,
+				-0.5, 2, 0.125,
+				0, 0.75, 3,
+			},
+			uv = matrix[2, 2]f32{
+				2, -1,
+				0.5, 4,
+			},
+			tint = {0.2, 0.4, 0.6, 0.8},
+		},
+		{
+			model = matrix[4, 4]f32{
+				0.5, -0.5, 0, 1.0,
+				0.5, 0.5, 0, 2.0,
+				0, 0, 1.5, -0.5,
+				0, 0, 0, 1,
+			},
+			normal = matrix[3, 3]f32{
+				2, 0, -0.25,
+				0, 1.5, 0.5,
+				0.25, 0, 0.5,
+			},
+			uv = matrix[2, 2]f32{
+				1.5, 0.25,
+				-0.75, 2.5,
+			},
+			tint = {0.9, 0.1, 0.3, 1.0},
+		},
+	}
+	extra := VtxExtra{
+		shadow = {
+			0 = matrix[4, 4]f32{1, 0, 0, 1,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1},
+			1 = matrix[4, 4]f32{2, 0, 0, 0,  0, 1, 0, 1,  0, 0, 1, 0,  0, 0, 0, 1},
+			2 = matrix[4, 4]f32{1, 0, 0, 0,  0, 3, 0, 0,  0, 0, 1, 2,  0, 0, 0, 1},
+			3 = matrix[4, 4]f32{0.5, 0, 0, 0,  0, 0.5, 0, 0,  0, 0, 2, 0,  0, 0, 0, 1},
+		},
+		m = {
+			0 = matrix[3, 3]f32{1, 0.5, 0,  0, 2, 0.25,  -0.5, 0, 1},
+			1 = matrix[3, 3]f32{2, 0, 0.5,  0.25, 1, 0,  0, -0.5, 1.5},
+		},
+	}
+	vp := VertPush{
+		inst  = 0x1000_0000,
+		extra = 0x2000_0000,
+		pm = {
+			0 = matrix[3, 3]f32{1, 0, 0.5,  0.25, 1, 0,  0, -0.25, 2},
+			1 = matrix[3, 3]f32{0.5, 0, 0,  0, 2, 0.5,  1, 0, 1},
+		},
+		pm2 = {
+			0 = matrix[2, 2]f32{1, 0.5,  -0.5, 2},
+			1 = matrix[2, 2]f32{2, -0.25,  0.25, 0.5},
+		},
+		idx = 1,
+	}
+	spans := []Gpu_Span{
+		{base = vp.inst, bytes = slice.bytes_from_ptr(&insts[0], size_of(insts))},
+		{base = vp.extra, bytes = slice.bytes_from_ptr(&extra, size_of(extra))},
+	}
+	push_bytes := slice.bytes_from_ptr(&vp, size_of(vp))
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+
+	for inst_id in 0 ..< 2 {
+		NV :: 4
+		pos_j, pos_i: [NV][4]f32
+		var_j := make([]f32, NV * mv.varying_floats, context.temp_allocator)
+		var_i := make([]f32, NV * mv.varying_floats, context.temp_allocator)
+		opts := Run_Options{spans = spans, instance = inst_id}
+		run_vertex(&mv.program, push_bytes, nil, NV, pos_j[:], var_j, &scratch, opts)
+		sb, si := mv.program.jit_body, mv.program.jit_init
+		mv.program.jit_body, mv.program.jit_init = nil, nil
+		run_vertex(&mv.program, push_bytes, nil, NV, pos_i[:], var_i, &scratch, opts)
+		mv.program.jit_body, mv.program.jit_init = sb, si
+
+		ins := insts[inst_id]
+		mi := (int(vp.idx) + inst_id) & 1
+		for vid in 0 ..< NV {
+			si_idx := (int(vp.idx) + vid) & 3
+			p4 := [4]f32{f32(vid) + 0.5, f32(inst_id) - 0.25, 0.75, 1.0}
+			want_pos := extra.shadow[si_idx] * (ins.model * p4)
+			want_n := (ins.normal * extra.m[mi] * vp.pm[mi]) * [3]f32{1, 2, -1}
+			want_uvc := vp.pm2[mi] * (ins.uv * [2]f32{0.5, 0.25})
+			want_v0 := [4]f32{want_n.x, want_n.y, want_n.z, want_uvc.x}
+			want_v1 := [4]f32{want_uvc.y, ins.tint.r, ins.tint.g, ins.tint.b + ins.tint.a}
+
+			testing.expect_value(t, transmute([4]u32)pos_j[vid], transmute([4]u32)pos_i[vid])
+			for c in 0 ..< 4 {
+				testing.expectf(t, math.abs(pos_j[vid][c] - want_pos[c]) < 1e-5, "inst=%d v=%d pos[%d]=%v want=%v", inst_id, vid, c, pos_j[vid][c], want_pos[c])
+			}
+			for k in 0 ..< 8 {
+				testing.expect_value(t, transmute(u32)var_j[vid * 8 + k], transmute(u32)var_i[vid * 8 + k])
+			}
+			got_v0 := [4]f32{var_j[vid * 8 + 0], var_j[vid * 8 + 1], var_j[vid * 8 + 2], var_j[vid * 8 + 3]}
+			got_v1 := [4]f32{var_j[vid * 8 + 4], var_j[vid * 8 + 5], var_j[vid * 8 + 6], var_j[vid * 8 + 7]}
+			for c in 0 ..< 4 {
+				testing.expectf(t, math.abs(got_v0[c] - want_v0[c]) < 1e-4, "inst=%d v=%d v0[%d]=%v want=%v", inst_id, vid, c, got_v0[c], want_v0[c])
+				testing.expectf(t, math.abs(got_v1[c] - want_v1[c]) < 1e-4, "inst=%d v=%d v1[%d]=%v want=%v", inst_id, vid, c, got_v1[c], want_v1[c])
+			}
+		}
+	}
+
+	// 2. Compute shader writing matrices through RW pointers (`mat4*` and `MatWrite*` with `mat4 shadow[4]`, `mat3 m[2]`, column writes).
+	MatWrite :: struct {
+		tag:    u32,
+		shadow: [4]matrix[4, 4]f32,
+		m:      [2]matrix[3, 3]f32,
+	}
+	CompWritePush :: struct {
+		direct: u64,
+		items:  u64,
+		k:      i32,
+	}
+	csrc := `#version 310 es
+layout(local_size_x = 2) in;
+struct MatWrite {
+	uint tag;
+	mat4 shadow[4];
+	mat3 m[2];
+};
+push CompWritePush {
+	mat4*     direct;
+	MatWrite* items;
+	int       k;
+} p;
+void main() {
+	uint i = gl_GlobalInvocationID.x;
+	float f = float(i + 1u);
+	p.direct[i] = mat4(
+		vec4(f, 1.0, 2.0, 3.0),
+		vec4(4.0, f + 1.0, 5.0, 6.0),
+		vec4(7.0, 8.0, f + 2.0, 9.0),
+		vec4(10.0, 11.0, 12.0, f + 3.0)
+	);
+	p.direct[i][int(i) & 3] += vec4(100.0);
+	p.items[i].tag = i + 10u;
+	int ks = (p.k + int(i)) & 3;
+	int km = (p.k + int(i)) & 1;
+	p.items[i].shadow[ks] = mat4(f);
+	p.items[i].shadow[ks][km] = vec4(50.0, 60.0, 70.0, 80.0);
+	p.items[i].m[km] = mat3(vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0), vec3(7.0, 8.0, f + 9.0));
+}`
+	mc, cerrs, cok := compile(csrc, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, cok, "part_a comp write compile: %s", format_errors(cerrs, context.temp_allocator))
+	defer destroy(mc)
+	if cok {
+		expect_spirv_v13(t, "part_a_comp_write", mc.spirv)
+		expect_jit(t, &mc.program, "part_a_comp_write")
+		cp := CompWritePush{direct = 0x3000_0000, items = 0x4000_0000, k = 1}
+		Ctx :: struct {
+			d_out:   [2]matrix[4, 4]f32,
+			i_out:   [2]MatWrite,
+			d_jit:   [2]matrix[4, 4]f32,
+			i_jit:   [2]MatWrite,
+			has_jit: bool,
+		}
+		ctx: Ctx
+		run_compute_both_engines(t, &mc.program, slice.bytes_from_ptr(&cp, size_of(cp)), {1, 1, 1},
+			{spans = {
+				{base = cp.direct, bytes = slice.bytes_from_ptr(&ctx.d_out[0], size_of(ctx.d_out))},
+				{base = cp.items, bytes = slice.bytes_from_ptr(&ctx.i_out[0], size_of(ctx.i_out))},
+			}},
+			"part_a_comp_write",
+			proc(u: rawptr) {
+				c := (^Ctx)(u)
+				c.d_out = {}
+				c.i_out = {}
+			},
+			proc(t: ^testing.T, eng: string, u: rawptr) {
+				c := (^Ctx)(u)
+				testing.expect_value(t, c.i_out[0].tag, u32(10))
+				testing.expect_value(t, c.i_out[1].tag, u32(11))
+				// i = 0 -> ks = 1, km = 1 -> column 1 in Odin is [row, 1]
+				testing.expect_value(t, c.i_out[0].shadow[1][0, 1], f32(50))
+				testing.expect_value(t, c.i_out[0].shadow[1][3, 1], f32(80))
+				testing.expect_value(t, c.i_out[0].shadow[1][0, 0], f32(1))
+				testing.expect_value(t, c.i_out[0].m[1][2, 2], f32(10))
+				testing.expect_value(t, c.d_out[0][0, 0], f32(101))
+				testing.expect_value(t, c.d_out[1][1, 1], f32(103))
+				if eng == "jit" {
+					c.d_jit = c.d_out
+					c.i_jit = c.i_out
+					c.has_jit = true
+				} else if c.has_jit {
+					testing.expect(t, slice.equal(slice.bytes_from_ptr(&c.d_out[0], size_of(c.d_out)), slice.bytes_from_ptr(&c.d_jit[0], size_of(c.d_jit))), "direct matrix write jit vs interp mismatch")
+					testing.expect(t, slice.equal(slice.bytes_from_ptr(&c.i_out[0], size_of(c.i_out)), slice.bytes_from_ptr(&c.i_jit[0], size_of(c.i_jit))), "MatWrite struct matrix write jit vs interp mismatch")
+				}
+			}, &ctx)
+	}
+}
+
+@(test)
+test_jit_buffer_table_high_bindings :: proc(t: ^testing.T) {
+	// 8 push pointers: test bindings 4, 5, 6, 7 across uniform, divergent,
+	// straddling-end, past-end, and missing/unresolved spans.
+	fsrc := `#version 300 es
+precision highp float;
+push EightPtrs {
+	readonly vec4* p0;
+	readonly vec4* p1;
+	readonly vec4* p2;
+	readonly vec4* p3;
+	readonly vec4* p4;
+	readonly vec4* p5;
+	readonly vec4* p6;
+	readonly vec4* p7;
+} u;
+out vec4 color;
+void main() {
+	int lx = int(gl_FragCoord.x);
+	vec4 a = u.p4[1];
+	vec4 b = u.p5[lx & 3];
+	vec4 c = u.p6[lx & 1] + u.p6[10];
+	vec4 d = u.p7[0];
+	color = a + b + c + d;
+}`
+	mf, ferrs, fok := compile(fsrc, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, fok, "8-ptr frag compile: %s", format_errors(ferrs, context.temp_allocator))
+	defer destroy(mf)
+	if fok {
+		expect_spirv_v13(t, "jit_buf_8ptrs", mf.spirv)
+		expect_jit(t, &mf.program, "jit_buf_8ptrs")
+
+		EightPush :: struct { p0, p1, p2, p3, p4, p5, p6, p7: u64 }
+		b4 := [2][4]f32{{9, 9, 9, 9}, {1, 2, 3, 4}}
+		b5 := [4][4]f32{{0.5, 0, 0, 0}, {0, 0.5, 0, 0}, {0, 0, 0.5, 0}, {0, 0, 0, 0.5}}
+		// 7 floats: element 0 is in bounds; element 1 straddles (has 3 valid floats, 4th OOB -> 0).
+		b6 := [7]f32{10, 20, 30, 40, 100, 200, 300}
+		pb := EightPush{p4 = 0x4000_0000, p5 = 0x5000_0000, p6 = 0x6000_0000, p7 = 0}
+		spans := []Gpu_Span{
+			{base = pb.p4, bytes = slice.bytes_from_ptr(&b4, size_of(b4))},
+			{base = pb.p5, bytes = slice.bytes_from_ptr(&b5, size_of(b5))},
+			{base = pb.p6, bytes = slice.bytes_from_ptr(&b6, size_of(b6))},
+		}
+		scratch: Scratch
+		defer scratch_destroy(&scratch)
+		out_j, out_i: [8][4]f32
+		run_f32(&mf.program, slice.bytes_from_ptr(&pb, size_of(pb)), 8, 1, out_j[:], &scratch, {spans = spans})
+		sb, si := mf.program.jit_body, mf.program.jit_init
+		mf.program.jit_body, mf.program.jit_init = nil, nil
+		run_f32(&mf.program, slice.bytes_from_ptr(&pb, size_of(pb)), 8, 1, out_i[:], &scratch, {spans = spans})
+		mf.program.jit_body, mf.program.jit_init = sb, si
+
+		for x in 0 ..< 8 {
+			testing.expect_value(t, transmute([4]u32)out_j[x], transmute([4]u32)out_i[x])
+		}
+		// Lane 0 (lx=0 -> b6[0]={10,20,30,40}), Lane 1 (lx=1 -> b6[1]={100,200,300,0}):
+		testing.expect_value(t, out_j[0], [4]f32{11.5, 22, 33, 44})
+		testing.expect_value(t, out_j[1], [4]f32{101, 202.5, 303, 4})
+	}
+
+	// Compute Store_Buf and atomicAdd at binding 5 (6 pointers).
+	csrc := `#version 310 es
+layout(local_size_x = 4, local_size_y = 1) in;
+push SixCompute {
+	readonly uint* b0;
+	readonly uint* b1;
+	readonly uint* b2;
+	readonly uint* b3;
+	uint* dst;
+	uint* hist;
+} c;
+void main() {
+	uint x = gl_GlobalInvocationID.x;
+	c.dst[x] = x * 10u + 7u;
+	uint prev = atomicAdd(c.hist[x & 1u], x + 1u);
+	c.dst[x + 4u] = prev;
+}`
+	mc, cerrs, cok := compile(csrc, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, cok, "6-ptr compute compile: %s", format_errors(cerrs, context.temp_allocator))
+	defer destroy(mc)
+	if cok {
+		expect_spirv_v13(t, "jit_buf_comp5", mc.spirv)
+		expect_jit(t, &mc.program, "jit_buf_comp5")
+
+		SixCompPush :: struct { b0, b1, b2, b3, dst, hist: u64 }
+		dst_j, dst_i: [8]u32
+		hist_j := [2]u32{100, 200}
+		hist_i := [2]u32{100, 200}
+		pb := SixCompPush{dst = 0x5000_0000, hist = 0x6000_0000}
+		pb_bytes := slice.bytes_from_ptr(&pb, size_of(pb))
+		scratch: Scratch
+		defer scratch_destroy(&scratch)
+
+		run_compute(&mc.program, pb_bytes, {1, 1, 1}, &scratch, {spans = {
+			{base = pb.dst, bytes = slice.bytes_from_ptr(&dst_j, size_of(dst_j))},
+			{base = pb.hist, bytes = slice.bytes_from_ptr(&hist_j, size_of(hist_j))},
+		}})
+		sb, si := mc.program.jit_body, mc.program.jit_init
+		mc.program.jit_body, mc.program.jit_init = nil, nil
+		run_compute(&mc.program, pb_bytes, {1, 1, 1}, &scratch, {spans = {
+			{base = pb.dst, bytes = slice.bytes_from_ptr(&dst_i, size_of(dst_i))},
+			{base = pb.hist, bytes = slice.bytes_from_ptr(&hist_i, size_of(hist_i))},
+		}})
+		mc.program.jit_body, mc.program.jit_init = sb, si
+
+		testing.expect_value(t, dst_j, dst_i)
+		testing.expect_value(t, hist_j, hist_i)
+		testing.expect_value(t, hist_j, [2]u32{104, 206})
+		testing.expect_value(t, dst_j[0], u32(7))
+		testing.expect_value(t, dst_j[3], u32(37))
+	}
+
+	// Highest binding k = 255 (256 SDL_GPU storage buffers) checks against u8 overflow,
+	// and 257 storage buffers is diagnosed cleanly.
+	build_many_buf_shader :: proc(count: int, allocator := context.temp_allocator) -> string {
+		sb := strings.builder_make(allocator)
+		strings.write_string(&sb, "#version 300 es\nprecision highp float;\n")
+		for i in 0 ..< count {
+			fmt.sbprintf(&sb, "layout(std430) readonly buffer B%d {{ vec4 data[]; }} b%d;\n", i, i)
+		}
+		fmt.sbprintf(&sb, "out vec4 c;\nvoid main() {{ c = b%d.data[0] + b%d.data[int(gl_FragCoord.x) & 1]; }}\n", count - 1, count - 1)
+		return strings.to_string(sb)
+	}
+	src256 := build_many_buf_shader(256)
+	m256, e256, ok256 := compile(src256, {profile = .Glsl, stage = .Fragment, layout = .Sdl_Gpu, no_spirv = true, no_msl = true})
+	testing.expectf(t, ok256, "256-buf compile: %s", format_errors(e256, context.temp_allocator))
+	defer destroy(m256)
+	if ok256 {
+		expect_jit(t, &m256.program, "jit_buf_256")
+		bufs := make([][]u32, 256, context.temp_allocator)
+		last := [2][4]f32{{1, 2, 3, 4}, {10, 20, 30, 40}}
+		bufs[255] = slice.reinterpret([]u32, slice.bytes_from_ptr(&last, size_of(last)))
+		scratch: Scratch
+		defer scratch_destroy(&scratch)
+		oj, oi: [2][4]f32
+		run_f32(&m256.program, nil, 2, 1, oj[:], &scratch, {buffers = bufs})
+		sb, si := m256.program.jit_body, m256.program.jit_init
+		m256.program.jit_body, m256.program.jit_init = nil, nil
+		run_f32(&m256.program, nil, 2, 1, oi[:], &scratch, {buffers = bufs})
+		m256.program.jit_body, m256.program.jit_init = sb, si
+		testing.expect_value(t, transmute([4]u32)oj[0], transmute([4]u32)oi[0])
+		testing.expect_value(t, transmute([4]u32)oj[1], transmute([4]u32)oi[1])
+		testing.expect_value(t, oj[0], [4]f32{2, 4, 6, 8})
+		testing.expect_value(t, oj[1], [4]f32{11, 22, 33, 44})
+	}
+	src257 := build_many_buf_shader(257)
+	m257, e257, ok257 := compile(src257, {profile = .Glsl, stage = .Fragment, layout = .Sdl_Gpu, no_spirv = true, no_msl = true, no_cpu = true})
+	defer destroy(m257)
+	testing.expect(t, !ok257, "257 buffers should be diagnosed")
+	if !ok257 && len(e257) > 0 {
+		testing.expect_value(t, e257[0].code, Error_Code.Too_Many_Channels)
+	}
+}
+
+@(test)
+test_oplat_part_a_pointee_handles :: proc(t: ^testing.T) {
+	// 1. Layout oracle against Odin structs (including handle arrays and texture2DArray).
+	Odin_Mat :: struct {
+		albedo: u32,
+		smp:    u32,
+		tint:   [4]f32,
+	}
+	Odin_Draw :: struct {
+		pad: f32,
+		tex: [4]u32,
+		smp: u32,
+	}
+	Odin_ArrMat :: struct {
+		arr:  u32,
+		smp:  u32,
+		tint: [4]f32,
+	}
+	#assert(size_of(Odin_Mat) == 24)
+	#assert(align_of(Odin_Mat) == 4)
+	#assert(size_of(Odin_Draw) == 24)
+	#assert(align_of(Odin_Draw) == 4)
+	#assert(size_of(Odin_ArrMat) == 24)
+
+	src_layout := `#version 300 es
+precision highp float;
+struct Mat { texture2D albedo; sampler smp; vec4 tint; };
+struct Draw { float pad; texture2D tex[4]; sampler smp; };
+struct ArrMat { texture2DArray arr; sampler smp; vec4 tint; };
+push P {
+	readonly Mat* mat;
+	readonly Draw* draw;
+	readonly ArrMat* amat;
+	sampler push_smp;
+} d;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 c;
+void main() {
+	vec4 a = texture(d.mat[0].albedo, d.push_smp, uv) * d.mat[0].tint;
+	vec4 b = texture(d.draw[0].tex[3], d.draw[0].smp, uv);
+	vec4 d2 = texture(d.amat[0].arr, d.amat[0].smp, vec3(uv, 1.0)) * d.amat[0].tint;
+	c = a + b + d2;
+}`
+	ml, lerrs, lok := compile(src_layout, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, lok, "pointee handle layout compile: %s", format_errors(lerrs, context.temp_allocator))
+	defer destroy(ml)
+	if lok {
+		expect_spirv_v13(t, "pointee_handle_layout", ml.spirv)
+		sm_mat, mok := find_struct(ml, "Mat")
+		testing.expect(t, mok && sm_mat.size == size_of(Odin_Mat) && sm_mat.align == align_of(Odin_Mat))
+		if mok && len(sm_mat.fields) == 3 {
+			testing.expect_value(t, sm_mat.fields[0].offset, int(offset_of(Odin_Mat, albedo)))
+			testing.expect_value(t, sm_mat.fields[1].offset, int(offset_of(Odin_Mat, smp)))
+			testing.expect_value(t, sm_mat.fields[2].offset, int(offset_of(Odin_Mat, tint)))
+		}
+		sm_draw, dok := find_struct(ml, "Draw")
+		testing.expect(t, dok && sm_draw.size == size_of(Odin_Draw) && sm_draw.align == align_of(Odin_Draw))
+		if dok && len(sm_draw.fields) == 3 {
+			testing.expect_value(t, sm_draw.fields[0].offset, int(offset_of(Odin_Draw, pad)))
+			testing.expect_value(t, sm_draw.fields[1].offset, int(offset_of(Odin_Draw, tex)))
+			testing.expect_value(t, sm_draw.fields[2].offset, int(offset_of(Odin_Draw, smp)))
+		}
+		sm_arr, aok := find_struct(ml, "ArrMat")
+		testing.expect(t, aok && sm_arr.size == size_of(Odin_ArrMat) && sm_arr.align == align_of(Odin_ArrMat))
+	}
+
+	// Validate testdata/oplat/pointee_handles.{vert,frag} pipeline too.
+	vs_ph := #load("testdata/oplat/pointee_handles.vert", string)
+	fs_ph := #load("testdata/oplat/pointee_handles.frag", string)
+	pipe_ph, ph_errs, ph_ok := compile_pipeline({vertex = vs_ph, fragment = fs_ph}, {layout = .Oplat})
+	testing.expectf(t, ph_ok, "pointee_handles pipeline: %s", format_errors(ph_errs, context.temp_allocator))
+	defer destroy_pipeline(pipe_ph)
+	if ph_ok {
+		expect_spirv_v13(t, "pointee_handles_vert", pipe_ph.vertex.spirv)
+		expect_spirv_v13(t, "pointee_handles_frag", pipe_ph.fragment.spirv)
+	}
+
+	// 2. Every required diagnostic.
+	Bad :: struct {
+		name:  string,
+		src:   string,
+		stage: Stage,
+		code:  Error_Code,
+	}
+	bads := [?]Bad{
+		{
+			"dynamic_ptr_element_tex",
+			`#version 300 es
+			precision highp float;
+			struct Mat { texture2D albedo; sampler smp; };
+			push P { readonly Mat* mats; int idx; } d;
+			layout(location = 0) in vec2 uv;
+			layout(location = 0) out vec4 c;
+			void main() { c = texture(d.mats[d.idx].albedo, d.mats[0].smp, uv); }`,
+			.Fragment, .Handle_Dynamic_Index,
+		},
+		{
+			"dynamic_array_member_tex",
+			`#version 300 es
+			precision highp float;
+			struct Draw { texture2D tex[4]; sampler smp; };
+			push P { readonly Draw* draw; int idx; } d;
+			layout(location = 0) in vec2 uv;
+			layout(location = 0) out vec4 c;
+			void main() { c = texture(d.draw[0].tex[d.idx], d.draw[0].smp, uv); }`,
+			.Fragment, .Handle_Dynamic_Index,
+		},
+		{
+			"dynamic_handle_helper_arg",
+			`#version 300 es
+			precision highp float;
+			struct Mat { texture2D albedo; sampler smp; };
+			push P { readonly Mat* mats; sampler s; int idx; } d;
+			vec4 h(texture2D t, sampler s, vec2 uv) { return texture(t, s, uv); }
+			layout(location = 0) in vec2 uv;
+			layout(location = 0) out vec4 c;
+			void main() { c = h(d.mats[d.idx].albedo, d.s, uv); }`,
+			.Fragment, .Handle_Dynamic_Index,
+		},
+		{
+			"whole_handle_struct_copy_local",
+			`#version 300 es
+			precision highp float;
+			struct Mat { texture2D albedo; sampler smp; vec4 tint; };
+			push P { readonly Mat* mat; } d;
+			layout(location = 0) out vec4 c;
+			void main() { Mat m = d.mat[0]; c = m.tint; }`,
+			.Fragment, .Handle_Struct_Copy,
+		},
+		{
+			"handle_struct_param",
+			`#version 300 es
+			precision highp float;
+			struct Mat { texture2D albedo; };
+			float f(Mat m) { return 1.0; }
+			layout(location = 0) out vec4 c;
+			void main() { c = vec4(1.0); }`,
+			.Fragment, .Handle_Struct_Copy,
+		},
+		{
+			"write_handle_field_compute",
+			`#version 310 es
+			layout(local_size_x = 1) in;
+			struct Mat { texture2D albedo; float x; };
+			push P { Mat* mat; } c;
+			void main() { c.mat[0].albedo = c.mat[1].albedo; }`,
+			.Compute, .Read_Only,
+		},
+		{
+			"write_handle_struct_compute",
+			`#version 310 es
+			layout(local_size_x = 1) in;
+			struct Mat { texture2D albedo; float x; };
+			push P { Mat* mat; } c;
+			void main() { c.mat[0] = c.mat[1]; }`,
+			.Compute, .Read_Only,
+		},
+	}
+	for b in bads {
+		bm, berrs, bok := compile(b.src, {profile = .Glsl, stage = b.stage, layout = .Oplat, no_spirv = true, no_msl = true, no_cpu = true})
+		defer destroy(bm)
+		testing.expectf(t, !bok, "%s: expected compile failure", b.name)
+		if !bok && len(berrs) > 0 {
+			has_code := false
+			for er in berrs {
+				if er.code == b.code {
+					has_code = true
+					break
+				}
+			}
+			testing.expectf(t, has_code, "%s: expected %v, got %s", b.name, b.code, format_errors(berrs, context.temp_allocator))
+		}
+	}
+
+	// 3. CPU parity (JIT asserted present == interpreter) against push-handle reference:
+	//    - pointee tex + push smp,
+	//    - both pointee,
+	//    - nested draw[0].tex[3],
+	//    - texture2DArray in pointee struct + reading non-handle struct field,
+	//    - helper taking handles,
+	//    - upper 16-bit generation tags,
+	//    - unresolved pointer & out-of-range offset -> zero texture.
+	ref_src := `#version 300 es
+precision highp float;
+push Ref {
+	texture2D t0;
+	sampler   s0;
+	texture2D t1;
+	sampler   s1;
+	texture2D t3;
+	texture2DArray arr;
+	sampler   sa;
+	vec4      tint;
+} r;
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 c;
+vec4 samp_helper(texture2D t, sampler s, vec2 uv) {
+	return textureLod(t, s, uv, 0.0);
+}
+void main() {
+	vec4 a = texture(r.t0, r.s0, v_uv);
+	vec4 b = samp_helper(r.t1, r.s1, v_uv * 0.5);
+	vec4 c3 = texture(r.t3, r.s0, v_uv + vec2(0.125, 0.25));
+	vec4 d2 = texture(r.arr, r.sa, vec3(v_uv, 1.0)) * r.tint;
+	c = 0.25 * (a + b + c3 + d2);
+}`
+	pt_src := `#version 300 es
+precision highp float;
+struct Mat { texture2D albedo; sampler smp; vec4 tint; };
+struct Draw { float pad; texture2D tex[4]; sampler smp; };
+struct ArrMat { texture2DArray arr; sampler smp; vec4 tint; };
+push Pt {
+	sampler push_smp;
+	readonly Mat* mat;
+	readonly Draw* draw;
+	readonly ArrMat* amat;
+} d;
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 c;
+vec4 samp_helper(texture2D t, sampler s, vec2 uv) {
+	return textureLod(t, s, uv, 0.0);
+}
+void main() {
+	vec4 a = texture(d.mat[0].albedo, d.push_smp, v_uv);
+	vec4 b = samp_helper(d.mat[1].albedo, d.mat[1].smp, v_uv * 0.5);
+	vec4 c3 = texture(d.draw[0].tex[3], d.push_smp, v_uv + vec2(0.125, 0.25));
+	vec4 d2 = texture(d.amat[0].arr, d.amat[0].smp, vec3(v_uv, 1.0)) * d.amat[0].tint;
+	c = 0.25 * (a + b + c3 + d2);
+}`
+	mref, rerrs, rok := compile(ref_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, rok, "push ref compile: %s", format_errors(rerrs, context.temp_allocator))
+	defer destroy(mref)
+	mpt, perrs, pok := compile(pt_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, pok, "pointee handles compile: %s", format_errors(perrs, context.temp_allocator))
+	defer destroy(mpt)
+	if !(rok && pok) {
+		return
+	}
+	expect_spirv_v13(t, "pt_handles_ref", mref.spirv)
+	expect_spirv_v13(t, "pt_handles_pt", mpt.spirv)
+	expect_jit(t, &mpt.program, "pt_handles_pt")
+
+	px0 := [4][4]f32{{0.2, 0.4, 0.6, 1.0}, {0.8, 0.1, 0.3, 1.0}, {0.5, 0.9, 0.2, 1.0}, {0.1, 0.7, 0.9, 1.0}}
+	px1 := [4][4]f32{{0.9, 0.2, 0.4, 1.0}, {0.3, 0.8, 0.7, 1.0}, {0.4, 0.3, 0.9, 1.0}, {0.7, 0.6, 0.2, 1.0}}
+	pxa := [8][4]f32{
+		{0.1, 0.1, 0.1, 1}, {0.2, 0.2, 0.2, 1}, {0.3, 0.3, 0.3, 1}, {0.4, 0.4, 0.4, 1},
+		{0.9, 0.5, 0.2, 1}, {0.3, 0.8, 0.4, 1}, {0.6, 0.2, 0.7, 1}, {0.8, 0.9, 0.1, 1},
+	}
+	textures := [4]Channel_Image{
+		{}, // slot 0 = empty / zero
+		channel_image(px0[:], 2, 2, .Linear),
+		channel_image(px1[:], 2, 2, .Nearest),
+		{data = ([^]f32)(&pxa[0])[:len(pxa) * 4], width = 2, height = 2, components = 4, layers = 2},
+	}
+
+	RefPush :: struct { t0, s0, t1, s1, t3, arr, sa: u32, tint: [4]f32 }
+	PtPush :: struct { push_smp, _pad: u32, mat, draw, amat: u64 }
+	tint := [4]f32{0.75, 0.5, 0.8, 1.0}
+	rp := RefPush{t0 = 1, s0 = 0, t1 = 2, s1 = 1, t3 = 1, arr = 3, sa = 0, tint = tint}
+	mats := [2]Odin_Mat{
+		{albedo = 0x0013_0000 | 1, smp = 0x0021_0000 | 0, tint = tint},
+		{albedo = 0x0045_0000 | 2, smp = 0x0067_0000 | 1, tint = tint},
+	}
+	draw := Odin_Draw{tex = {0, 0, 0, 0x0089_0000 | 1}, smp = 0}
+	amat := Odin_ArrMat{arr = 0x00AB_0000 | 3, smp = 0x00CD_0000 | 0, tint = tint}
+	pp := PtPush{push_smp = 0, mat = 0x1000_0000, draw = 0x2000_0000, amat = 0x3000_0000}
+	spans := []Gpu_Span{
+		{base = pp.mat, bytes = slice.bytes_from_ptr(&mats[0], size_of(mats))},
+		{base = pp.draw, bytes = slice.bytes_from_ptr(&draw, size_of(draw))},
+		{base = pp.amat, bytes = slice.bytes_from_ptr(&amat, size_of(amat))},
+	}
+
+	W, H :: 4, 4
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+	ref_out, pt_jit, pt_int: [W * H][4]f32
+	run_f32(&mref.program, slice.bytes_from_ptr(&rp, size_of(rp)), W, H, ref_out[:], &scratch, {textures = textures[:], samplers = OPLAT_SAMPLERS[:]})
+	run_f32(&mpt.program, slice.bytes_from_ptr(&pp, size_of(pp)), W, H, pt_jit[:], &scratch, {spans = spans, textures = textures[:], samplers = OPLAT_SAMPLERS[:]})
+	sb, si := mpt.program.jit_body, mpt.program.jit_init
+	mpt.program.jit_body, mpt.program.jit_init = nil, nil
+	run_f32(&mpt.program, slice.bytes_from_ptr(&pp, size_of(pp)), W, H, pt_int[:], &scratch, {spans = spans, textures = textures[:], samplers = OPLAT_SAMPLERS[:]})
+	mpt.program.jit_body, mpt.program.jit_init = sb, si
+
+	for i in 0 ..< W * H {
+		testing.expect_value(t, transmute([4]u32)pt_jit[i], transmute([4]u32)ref_out[i])
+		testing.expect_value(t, transmute([4]u32)pt_jit[i], transmute([4]u32)pt_int[i])
+	}
+
+	// Unresolved pointer & out-of-range offset -> reads slot 0 (zero texture).
+	oob_src := `#version 300 es
+precision highp float;
+struct Mat { texture2D albedo; sampler smp; vec4 tint; };
+push Pt { readonly Mat* mat; readonly Mat* short_mat; } d;
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 c;
+void main() {
+	vec4 a = texture(d.mat[0].albedo, d.mat[0].smp, v_uv);
+	vec4 b = texture(d.short_mat[1].albedo, d.short_mat[1].smp, v_uv);
+	c = a + b;
+}`
+	moob, oerrs, ook := compile(oob_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, ook, "oob pointee handle compile: %s", format_errors(oerrs, context.temp_allocator))
+	defer destroy(moob)
+	if ook {
+		expect_spirv_v13(t, "pt_handles_oob", moob.spirv)
+		expect_jit(t, &moob.program, "pt_handles_oob")
+		OobPush :: struct { mat, short_mat: u64 }
+		one_mat := Odin_Mat{albedo = 1, smp = 0}
+		// Unresolved mat=0, short_mat covers only 1 Mat while shader indexes short_mat[1].
+		op := OobPush{mat = 0, short_mat = 0x1000_0000}
+		out_o: [4][4]f32
+		run_f32(&moob.program, slice.bytes_from_ptr(&op, size_of(op)), 2, 2, out_o[:], &scratch, {
+			spans    = {{base = op.short_mat, bytes = slice.bytes_from_ptr(&one_mat, size_of(one_mat))}},
+			textures = textures[:],
+			samplers = OPLAT_SAMPLERS[:],
+		})
+		for px in out_o {
+			testing.expect_value(t, px, [4]f32{0, 0, 0, 0})
+		}
+	}
+}
+
+@(test)
+test_jit_a64_divergent_load_buf :: proc(t: ^testing.T) {
+	// Part E: divergent Load_Buf across all 8 lanes (n = 1..4), strides 1/3/5/11,
+	// OOB lanes, 2^32 index wraparound, missing/empty bindings, self-aliasing,
+	// and partial batches (< 8 live lanes).
+	//
+	// 1. Vertex pulls with divergent indices, strides 1, 3, 5, 11, and partial batches.
+	S1 :: struct { a: u32 }
+	S3 :: struct { a: u32, b: [2]u32 }
+	S5 :: struct { a: [2]u32, b: [3]u32 }
+	S11 :: struct {
+		v4: [4]u32,
+		v3: [3]u32,
+		v2: [2]u32,
+		s0: u32,
+		s1: u32,
+	}
+	#assert(size_of(S1) == 4)
+	#assert(size_of(S3) == 12)
+	#assert(size_of(S5) == 20)
+	#assert(size_of(S11) == 44)
+
+	vsrc := `#version 310 es
+precision highp float;
+struct S1 { uint a; };
+struct S3 { uint a; uvec2 b; };
+struct S5 { uvec2 a; uvec3 b; };
+struct S11 {
+	uvec4 v4;
+	uvec3 v3;
+	uvec2 v2;
+	uint s0;
+	uint s1;
+};
+push DivVertPush {
+	readonly S1*  b1;
+	readonly S3*  b3;
+	readonly S5*  b5;
+	readonly uint* idx;
+	readonly S11* b11;
+	readonly uint* chain;
+	readonly uint* missing;
+} u;
+layout(location = 0) out vec4 v_out0;
+layout(location = 1) out vec4 v_out1;
+void main() {
+	uint vi = uint(gl_VertexID);
+	uint k = u.idx[vi];
+	// Self-aliasing chain load (Load_Buf where dst == a):
+	uint c = u.chain[vi];
+	c = u.chain[c];
+	c = u.chain[c];
+	S1 r1 = u.b1[k];
+	S3 r3 = u.b3[k];
+	S5 r5 = u.b5[k];
+	S11 r11 = u.b11[k];
+	uint m = u.missing[k];
+	uvec4 mix0 = r11.v4 ^ uvec4(r11.v3, r11.s0) ^ uvec4(r5.b, r3.a) ^ uvec4(r1.a, r3.b, r5.a.x) ^ uvec4(c ^ m);
+	uvec4 mix1 = uvec4(r11.v2, r11.s1, r5.a.y) + uvec4(k, r11.v3.x, r5.b.z, r3.b.y);
+	gl_Position = uintBitsToFloat(mix0);
+	v_out0 = uintBitsToFloat(mix0 ^ mix1);
+	v_out1 = uintBitsToFloat(mix1);
+}`
+	mv, verrs, vok := compile(vsrc, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	testing.expectf(t, vok, "divergent vert compile: %s", format_errors(verrs, context.temp_allocator))
+	defer destroy(mv)
+	if vok {
+		expect_spirv_v13(t, "a64_div_vert", mv.spirv)
+		expect_jit(t, &mv.program, "a64_div_vert")
+
+		// Back every slice with sentinel 0xDEAD_BEEF words right past the end.
+		b1_back := [12]S1{}
+		b3_back := [12]S3{}
+		b5_back := [12]S5{}
+		b11_back := [12]S11{}
+		for &x in b1_back { x = {0xDEAD_BEEF} }
+		for &x in b3_back { x = {0xDEAD_BEEF, {0xDEAD_BEEF, 0xDEAD_BEEF}} }
+		for &x in b5_back { x = {{0xDEAD_BEEF, 0xDEAD_BEEF}, {0xDEAD_BEEF, 0xDEAD_BEEF, 0xDEAD_BEEF}} }
+		for &x in b11_back {
+			x = {
+				v4 = {0xDEAD_BEEF, 0xDEAD_BEEF, 0xDEAD_BEEF, 0xDEAD_BEEF},
+				v3 = {0xDEAD_BEEF, 0xDEAD_BEEF, 0xDEAD_BEEF},
+				v2 = {0xDEAD_BEEF, 0xDEAD_BEEF},
+				s0 = 0xDEAD_BEEF,
+				s1 = 0xDEAD_BEEF,
+			}
+		}
+		LEN :: 8
+		for i in 0 ..< LEN {
+			u := u32(i + 1)
+			b1_back[i] = {a = 0x1000_0000 + u}
+			b3_back[i] = {a = 0x2000_0000 + u, b = {0x2100_0000 + u * 3, 0x2200_0000 + u * 5}}
+			b5_back[i] = {a = {0x3000_0000 + u * 7, 0x3100_0000 + u * 11}, b = {0x3200_0000 + u, 0x3300_0000 + u * 2, 0x3400_0000 + u * 3}}
+			b11_back[i] = {
+				v4 = {0x4000_0000 + u, 0x4100_0000 + u * 2, 0x4200_0000 + u * 3, 0x4300_0000 + u * 4},
+				v3 = {0x4400_0000 + u * 5, 0x4500_0000 + u * 6, 0x4600_0000 + u * 7},
+				v2 = {0x4700_0000 + u * 8, 0x4800_0000 + u * 9},
+				s0 = 0x4900_0000 + u * 10,
+				s1 = 0x4A00_0000 + u * 11,
+			}
+		}
+		// 13 vertices so both full (8) and partial (5) batches execute, including
+		// distinct in-bounds indices, exact OOB (8), past-OOB (99), and 2^32 wrap (0xFFFF_FFFF, 0x5555_5556).
+		idx_arr := [13]u32{3, 0, 5, 8, 7, 2, 0xFFFF_FFFF, 4, 6, 1, 99, 0x5555_5556, 7}
+		chain_arr := [13]u32{5, 11, 0, 7, 9, 2, 12, 3, 1, 4, 8, 6, 10}
+
+		DivVertPush :: struct {
+			b1, b3, b5, idx, b11, chain, missing: u64,
+		}
+		pb := DivVertPush {
+			b1      = 0x1000_0000,
+			b3      = 0x2000_0000,
+			b5      = 0x3000_0000,
+			idx     = 0x4000_0000,
+			b11     = 0x5000_0000,
+			chain   = 0x6000_0000,
+			missing = 0, // unresolved binding
+		}
+		spans := [6]Gpu_Span {
+			{base = pb.b1, bytes = slice.bytes_from_ptr(&b1_back[0], LEN * size_of(S1))},
+			{base = pb.b3, bytes = slice.bytes_from_ptr(&b3_back[0], LEN * size_of(S3))},
+			{base = pb.b5, bytes = slice.bytes_from_ptr(&b5_back[0], LEN * size_of(S5))},
+			{base = pb.idx, bytes = slice.bytes_from_ptr(&idx_arr[0], len(idx_arr) * size_of(u32))},
+			{base = pb.b11, bytes = slice.bytes_from_ptr(&b11_back[0], LEN * size_of(S11))},
+			{base = pb.chain, bytes = slice.bytes_from_ptr(&chain_arr[0], len(chain_arr) * size_of(u32))},
+		}
+		uniforms := slice.bytes_from_ptr(&pb, size_of(DivVertPush))
+
+		scratch: Scratch
+		defer scratch_destroy(&scratch)
+
+		pos_j, pos_i: [13][4]f32
+		var_j, var_i: [13 * 8]f32
+
+		// All-8-lanes divergent and in-bounds (exercises the fast gather paths for n=1..4, strides 1/3/5/11):
+		idx_inb := [8]u32{3, 0, 5, 1, 7, 2, 6, 4}
+		spans_inb := spans
+		spans_inb[3] = {base = pb.idx, bytes = slice.bytes_from_ptr(&idx_inb[0], len(idx_inb) * size_of(u32))}
+		run_vertex(&mv.program, uniforms, nil, 8, pos_j[:8], var_j[:8 * 8], &scratch, {spans = spans_inb[:]})
+		sb, si := mv.program.jit_body, mv.program.jit_init
+		mv.program.jit_body, mv.program.jit_init = nil, nil
+		run_vertex(&mv.program, uniforms, nil, 8, pos_i[:8], var_i[:8 * 8], &scratch, {spans = spans_inb[:]})
+		mv.program.jit_body, mv.program.jit_init = sb, si
+		for v in 0 ..< 8 {
+			testing.expectf(
+				t,
+				transmute([4]u32)pos_j[v] == transmute([4]u32)pos_i[v],
+				"vert in-bounds pos mismatch v=%d: jit=%08x interp=%08x",
+				v, transmute([4]u32)pos_j[v], transmute([4]u32)pos_i[v],
+			)
+		}
+		for f in 0 ..< 8 * 8 {
+			testing.expectf(
+				t,
+				transmute(u32)var_j[f] == transmute(u32)var_i[f],
+				"vert in-bounds varying mismatch f=%d: jit=%08x interp=%08x",
+				f, transmute(u32)var_j[f], transmute(u32)var_i[f],
+			)
+		}
+
+		// Run full+partial batches (13), then smaller partial counts (7, 5, 3, 1) reusing scratch
+		// so inactive lanes retain previous batch indices without faulting or diverging.
+		for count in ([?]int{13, 7, 5, 3, 1}) {
+			run_vertex(&mv.program, uniforms, nil, count, pos_j[:count], var_j[:count * 8], &scratch, {spans = spans[:]})
+			mv.program.jit_body, mv.program.jit_init = nil, nil
+			run_vertex(&mv.program, uniforms, nil, count, pos_i[:count], var_i[:count * 8], &scratch, {spans = spans[:]})
+			mv.program.jit_body, mv.program.jit_init = sb, si
+
+			for v in 0 ..< count {
+				testing.expectf(
+					t,
+					transmute([4]u32)pos_j[v] == transmute([4]u32)pos_i[v],
+					"vert pos mismatch count=%d v=%d: jit=%08x interp=%08x",
+					count, v, transmute([4]u32)pos_j[v], transmute([4]u32)pos_i[v],
+				)
+			}
+			for f in 0 ..< count * 8 {
+				testing.expectf(
+					t,
+					transmute(u32)var_j[f] == transmute(u32)var_i[f],
+					"vert varying mismatch count=%d f=%d: jit=%08x interp=%08x",
+					count, f, transmute(u32)var_j[f], transmute(u32)var_i[f],
+				)
+			}
+		}
+	}
+
+	// 2. Fragment shader: exact lane-by-lane control (n = 1, 2, 3, 4) covering
+	//    straddling OOB, exact len boundary, 2^32 wraparound, empty/missing bindings,
+	//    uniform OOB/wrap fallback, and partial-width renders.
+	fsrc := `#version 310 es
+precision highp float;
+struct Stride3 { uint x; uvec2 yz; };
+push DivFragPush {
+	readonly uint*    idxs;
+	readonly uint*    words1;
+	readonly uvec2*   words2;
+	readonly uvec3*   words3;
+	readonly uvec4*   words4;
+	readonly Stride3* s3;
+	readonly uint*    empty;
+	readonly uint*    missing;
+} u;
+layout(location = 0) out vec4 c_out;
+void main() {
+	int lx = int(gl_FragCoord.x);
+	int ly = int(gl_FragCoord.y);
+	int lane = ly * 4 + lx;
+	uint idx = u.idxs[lane & 7];
+
+	// Divergent n = 1, 2, 3, 4 with wrapping & straddling bounds:
+	uint  w1 = u.words1[idx];
+	uvec2 w2 = u.words2[idx];
+	uvec3 w3 = u.words3[idx];
+	uvec4 w4 = u.words4[idx];
+
+	// Divergent stride = 3 + non-zero offset (b.yz is at word offset +1):
+	uvec2 s3yz = u.s3[idx].yz;
+	uint  s3x  = u.s3[idx].x;
+
+	// Uniform OOB & wraparound + empty/missing bindings:
+	uvec4 uoob = u.words4[7];          // uniform index straddling end
+	uvec4 uwrp = u.words4[0xFFFFFFFFu]; // uniform wrap: w=0xFFFFFFFF OOB, w+1..w+3 -> 0,1,2
+	uint  m0 = u.empty[idx] ^ u.missing[idx];
+
+	uvec4 res = w4
+		^ uvec4(w3, w1)
+		^ uvec4(w2, s3yz)
+		^ uvec4(s3x, uoob.x ^ uoob.w, uwrp.x ^ uwrp.y, m0 ^ uwrp.z ^ uwrp.w);
+	c_out = uintBitsToFloat(res);
+}`
+	mf, ferrs, fok := compile(fsrc, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, fok, "divergent frag compile: %s", format_errors(ferrs, context.temp_allocator))
+	defer destroy(mf)
+	if fok {
+		expect_spirv_v13(t, "a64_div_frag", mf.spirv)
+		expect_jit(t, &mf.program, "a64_div_frag")
+
+		// Backing storage with sentinel 0xDEAD_BEEF words immediately after len.
+		BACK :: 48
+		w1_back, w2_back, w3_back, w4_back, s3_back: [BACK]u32
+		for i in 0 ..< BACK {
+			w1_back[i] = 0xDEAD_BEEF
+			w2_back[i] = 0xDEAD_BEEF
+			w3_back[i] = 0xDEAD_BEEF
+			w4_back[i] = 0xDEAD_BEEF
+			s3_back[i] = 0xDEAD_BEEF
+		}
+		// Pick lengths that exercise straddling inside each vector width:
+		// words1: 11 words; words2: 19 words (9 elems + 1 straddling word at index 9);
+		// words3: 29 words (9 elems + 2 straddling words at index 9);
+		// words4: 30 words (7 elems + 2 straddling words at index 7).
+		// Wait: note uvec2/uvec3/uvec4 pointer element stride in words matches rows = 2,3,4.
+		W1_LEN :: 11
+		W2_LEN :: 19
+		W3_LEN :: 29
+		W4_LEN :: 30
+		S3_LEN :: 17
+		for i in 0 ..< W4_LEN {
+			u := u32(i + 1)
+			if i < W1_LEN { w1_back[i] = 0x1100_0000 + u }
+			if i < W2_LEN { w2_back[i] = 0x2200_0000 + u * 3 }
+			if i < W3_LEN { w3_back[i] = 0x3300_0000 + u * 5 }
+			w4_back[i] = 0x4400_0000 + u * 7
+			if i < S3_LEN { s3_back[i] = 0x5500_0000 + u * 11 }
+		}
+
+		// 8 divergent indices matching tricky wrap/boundary spots across word strides:
+		// lane 0: 1 (in bounds everywhere)
+		// lane 1: 7 (straddles W4_LEN=30: words 28,29 valid; 30,31 OOB -> 0)
+		// lane 2: 9 (exact OOB for s3 stride 3: 27>=17; straddles W2_LEN=19 and W3_LEN=29)
+		// lane 3: 5 (straddles S3_LEN=17: words 15,16 valid; word 17 OOB -> 0)
+		// lane 4: 0xFFFF_FFFF (word 0 OOB, wraps cleanly in 32 bits for n=2,3,4!)
+		// lane 5: 0x5555_5556 (stride 3 * 0x5555_5556 = 2 mod 2^32!)
+		// lane 6: 0xFFFF_FFFE (for n=4: words 0xFFFF_FFFE, 0xFFFF_FFFF OOB; 0, 1 valid!)
+		// lane 7: 11 (exact W1_LEN=11 off-by-one boundary!)
+		idxs := [8]u32{1, 7, 9, 5, 0xFFFF_FFFF, 0x5555_5556, 0xFFFF_FFFE, 11}
+		empty_sentinel := [1]u32{0xDEAD_BEEF}
+
+		DivFragPush :: struct {
+			idxs, words1, words2, words3, words4, s3, empty, missing: u64,
+		}
+		pb := DivFragPush {
+			idxs    = 0x1000_0000,
+			words1  = 0x2000_0000,
+			words2  = 0x3000_0000,
+			words3  = 0x4000_0000,
+			words4  = 0x5000_0000,
+			s3      = 0x6000_0000,
+			empty   = 0x7000_0000,
+			missing = 0,
+		}
+		spans := [7]Gpu_Span {
+			{base = pb.idxs, bytes = slice.bytes_from_ptr(&idxs[0], size_of(idxs))},
+			{base = pb.words1, bytes = slice.bytes_from_ptr(&w1_back[0], W1_LEN * 4)},
+			{base = pb.words2, bytes = slice.bytes_from_ptr(&w2_back[0], W2_LEN * 4)},
+			{base = pb.words3, bytes = slice.bytes_from_ptr(&w3_back[0], W3_LEN * 4)},
+			{base = pb.words4, bytes = slice.bytes_from_ptr(&w4_back[0], W4_LEN * 4)},
+			{base = pb.s3, bytes = slice.bytes_from_ptr(&s3_back[0], S3_LEN * 4)},
+			{base = pb.empty, bytes = slice.bytes_from_ptr(&empty_sentinel[0], 0)},
+		}
+		uniforms := slice.bytes_from_ptr(&pb, size_of(DivFragPush))
+
+		scratch: Scratch
+		defer scratch_destroy(&scratch)
+
+		// Test full 4x2 (1 full 8-lane batch) and partial sizes (1x1, 3x1, 5x1, 7x1).
+		sizes := [?][2]int{{4, 2}, {1, 1}, {3, 1}, {5, 1}, {7, 1}}
+		for sz in sizes {
+			w, h := sz.x, sz.y
+			out_j := make([][4]f32, w * h, context.temp_allocator)
+			out_i := make([][4]f32, w * h, context.temp_allocator)
+			run_f32(&mf.program, uniforms, w, h, out_j, &scratch, {spans = spans[:]})
+			sb, si := mf.program.jit_body, mf.program.jit_init
+			mf.program.jit_body, mf.program.jit_init = nil, nil
+			run_f32(&mf.program, uniforms, w, h, out_i, &scratch, {spans = spans[:]})
+			mf.program.jit_body, mf.program.jit_init = sb, si
+
+			for px in 0 ..< w * h {
+				testing.expectf(
+					t,
+					transmute([4]u32)out_j[px] == transmute([4]u32)out_i[px],
+					"frag %dx%d px=%d mismatch: jit=%08x interp=%08x",
+					w, h, px, transmute([4]u32)out_j[px], transmute([4]u32)out_i[px],
+				)
+			}
+		}
+
+		// Explicit golden check on lane 4 (0xFFFF_FFFF) and lane 7 (exact len 11):
+		// On 4x2, lane 4 is (x=0, y=1) -> px = 4, lane 7 is (x=3, y=1) -> px = 7.
+		out_chk: [8][4]f32
+		run_f32(&mf.program, uniforms, 4, 2, out_chk[:], &scratch, {spans = spans[:]})
+		// Check directly against expected non-zero results to ensure optimizer/mask didn't zero everything.
+		// At lane 0 (idx=1): w1=w1_back[1]=0x1100_0002 (non-zero!).
+		px0 := transmute([4]u32)out_chk[0]
+		testing.expect(t, px0 != [4]u32{}, "expected non-zero pixel at lane 0")
+		// At lane 4 (idx=0xFFFF_FFFF): word4[0xFFFF_FFFF] -> (0, w4[0], w4[1], w4[2]).
+		// word3[0xFFFF_FFFF] -> (0, w3[0], w3[1]). word2[0xFFFF_FFFF] -> (0, w2[0]). word1[0xFFFF_FFFF] -> 0.
+		// Confirm lane 4 got wrapped non-zero values rather than all-zero!
+		px4 := transmute([4]u32)out_chk[4]
+		testing.expect(t, px4 != [4]u32{}, "expected wrapped words at lane 4 (0xFFFF_FFFF)")
 	}
 }

@@ -67,8 +67,7 @@ Jit_Ctx :: struct #align(16) {
 	masks:    [^]u8,
 	opts:     ^Run_Options,
 	lanes:    u8,
-	buf_ptr:  [4][^]u32,
-	buf_len:  [4]uint,
+	bufs:     [^]Jit_Buf, // one per binding the program reads (Jit_Meta.num_buf_binds)
 	host_ctx: runtime.Context,
 	// Compute: the workgroup's shared memory (Program.shared_words) and the
 	// storage images (Run_Options.images).
@@ -159,7 +158,7 @@ Jit_Meta :: struct {
 	has_sample_mask:  bool,
 	sample_mask_slot: i32,
 	num_chans:        u8,
-	num_buf_binds:    u8,
+	num_buf_binds:    u16,
 }
 
 @(private)
@@ -184,9 +183,7 @@ OFF_CTX_SLOTS :: i32(offset_of(Jit_Ctx, slots))
 @(private)
 OFF_CTX_MASKS :: i32(offset_of(Jit_Ctx, masks))
 @(private)
-OFF_CTX_BUF_PTR :: i32(offset_of(Jit_Ctx, buf_ptr))
-@(private)
-OFF_CTX_BUF_LEN :: i32(offset_of(Jit_Ctx, buf_len))
+OFF_CTX_BUFS :: i32(offset_of(Jit_Ctx, bufs))
 @(private)
 OFF_CTX_LANES :: i32(offset_of(Jit_Ctx, lanes))
 @(private)
@@ -480,7 +477,7 @@ is_helper_instr :: proc(p: ^Program, in_: Instr) -> bool {
 		// arm64 lowers these in a block of their own (operands and results
 		// in memory): helpers and a uniform fast path.
 		#partial switch in_.op {
-		case .Load_Dyn, .Load_Buf, .Image_Load:
+		case .Load_Dyn, .Image_Load:
 			return true
 		}
 	}
@@ -496,8 +493,6 @@ is_helper_instr :: proc(p: ^Program, in_: Instr) -> bool {
 		return true
 	case .Load_Dyn:
 		return int(in_.n) > 4
-	case .Load_Buf:
-		return int(in_.k) >= 4
 	}
 	// F_Fn1 and F_Fn2's vm_math.odin built-ins call a helper inside their
 	// basic block (x86's emit_math_call, arm64's a_math_call).
@@ -1403,8 +1398,8 @@ jit_compile :: proc(p: ^Program, fma := true, f16c := true) {
 				meta.num_chans = in_.k + 1
 			}
 		case .Load_Buf, .Store_Buf:
-			if in_.k < 4 && in_.k + 1 > meta.num_buf_binds {
-				meta.num_buf_binds = in_.k + 1
+			if int(in_.k) + 1 > int(meta.num_buf_binds) {
+				meta.num_buf_binds = u16(int(in_.k) + 1)
 			}
 		}
 	}
@@ -1488,13 +1483,16 @@ jit_begin :: proc(p: ^Program, scratch: ^Scratch, uniforms: []u8, opts: ^Run_Opt
 		ctx.host_ctx = context
 	}
 	if meta.num_buf_binds > 0 {
-		n_buf := min(len(opts.buffers), int(meta.num_buf_binds))
-		for i in 0 ..< n_buf {
-			b := opts.buffers[i]
-			ctx.buf_ptr[i] = raw_data(b)
-			// Word indices wrap in 32 bits, so clamping len at 2^32 is exact for all u32 indices.
-			ctx.buf_len[i] = min(uint(len(b)), uint(1) << 32)
+		nb := int(meta.num_buf_binds)
+		if len(scratch.jit_bufs) < nb {
+			resize(&scratch.jit_bufs, nb)
 		}
+		for i in 0 ..< nb {
+			b := opts.buffers[i] if i < len(opts.buffers) else nil
+			// Word indices wrap in 32 bits, so clamping len at 2^32 is exact for all u32 indices.
+			scratch.jit_bufs[i] = {raw_data(b), min(uint(len(b)), uint(1) << 32)}
+		}
+		ctx.bufs = raw_data(scratch.jit_bufs)
 	}
 
 	for c in p.consts {

@@ -227,6 +227,23 @@ emit_switch :: proc(s: ^Spv, st: Stmt) {
 
 // True when `e` names memory (so indexing can use access chains).
 @(private)
+is_push_field_root :: proc(u: ^Unit, id: Expr_Id) -> bool {
+	e := u.exprs[id]
+	#partial switch e.kind {
+	case .Ident:
+		if e.sym == 0 {
+			return false
+		}
+		st := u.syms[e.sym].storage
+		return st == .Push_Block || st == .Push_Field
+	case .Index:
+		return is_push_field_root(u, e.a)
+	case .Field:
+		return e.swizzle_len == 0 && is_push_field_root(u, e.a)
+	}
+	return false
+}
+
 addressable :: proc(u: ^Unit, id: Expr_Id) -> bool {
 	e := u.exprs[id]
 	#partial switch e.kind {
@@ -237,6 +254,16 @@ addressable :: proc(u: ^Unit, id: Expr_Id) -> bool {
 		st := u.syms[e.sym].storage
 		return st != .Channel && st != .Storage_Image && st != .Work_Group_Size && !(u.layout == .Oplat && (st == .Uniform || st == .Builtin_Uniform))
 	case .Index:
+		// RADV/ACO lowers divergent PushConstant indexing (OpAccessChain into
+		// PushConstant with a non-constant index) using uniform scalar loads,
+		// so load the composite by value and extract dynamically when indexed
+		// under .Oplat.
+		if u.layout == .Oplat && is_push_field_root(u, e.a) {
+			ix := u.exprs[e.b]
+			if ix.kind != .Int_Lit && ix.kind != .Uint_Lit {
+				return false
+			}
+		}
 		return addressable(u, e.a)
 	case .Field:
 		return e.swizzle_len == 0 && addressable(u, e.a)
@@ -448,23 +475,26 @@ emit_buf_lvalue :: proc(s: ^Spv, p: Buf_Path) -> Spv_Buf_LV {
 	if p.word_off != 0 {
 		base = binop_raw(s, .I_Add, t_uint, base, const_u32(s, u32(p.word_off)))
 	}
-	if p.dyn_comp != 0 {
+	for dyn in p.dyns {
 		t_int := type_id(s, T_INT)
-		ci := emit_expr(s, p.dyn_comp)
-		if expr_type(u, p.dyn_comp).base == .Uint {
+		ci := emit_expr(s, dyn.expr)
+		if expr_type(u, dyn.expr).base == .Uint {
 			ci = unop(s, .Bitcast, t_int, ci)
 		}
-		clamped := ext(s, t_int, .S_Clamp, ci, const_i32(s, 0), const_i32(s, i32(p.dyn_rows - 1)))
+		clamped := ext(s, t_int, .S_Clamp, ci, const_i32(s, 0), const_i32(s, i32(dyn.limit - 1)))
 		cu := unop(s, .Bitcast, t_uint, clamped)
-		if p.dyn_swz_len > 0 {
-			mapped := const_u32(s, u32(p.dyn_swz[0]))
-			for k in 1 ..< p.dyn_rows {
+		if dyn.swz_len > 0 {
+			mapped := const_u32(s, u32(dyn.swz[0]))
+			for k in 1 ..< dyn.limit {
 				cond := binop_raw(s, .I_Equal, type_id(s, T_BOOL), cu, const_u32(s, u32(k)))
 				sel := new_id(s)
-				inst(&s.body, .Select, t_uint, sel, cond, const_u32(s, u32(p.dyn_swz[k])), mapped)
+				inst(&s.body, .Select, t_uint, sel, cond, const_u32(s, u32(dyn.swz[k])), mapped)
 				mapped = sel
 			}
 			cu = mapped
+		}
+		if dyn.stride != 1 {
+			cu = binop_raw(s, .I_Mul, t_uint, cu, const_u32(s, u32(dyn.stride)))
 		}
 		base = binop_raw(s, .I_Add, t_uint, base, cu)
 	}
@@ -667,7 +697,7 @@ emit_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 				}
 			}
 		}
-		if addressable(u, e.a) {
+		if addressable(u, id) {
 			return load_lvalue(s, emit_lvalue(s, id))
 		}
 		base := emit_expr(s, e.a)
@@ -691,7 +721,7 @@ emit_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 		inst(&s.body, .Load, type_id(s, t), r, ptr)
 		return r
 	case .Field:
-		if addressable(u, e.a) {
+		if addressable(u, id) {
 			return load_lvalue(s, emit_lvalue(s, id))
 		}
 		base := emit_expr(s, e.a)
@@ -797,11 +827,21 @@ emit_oplat_sampled_image :: proc(s: ^Spv, tex_u32, smp_u32: u32, arrayed: bool) 
 }
 
 @(private)
+emit_oplat_handle_u32_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
+	if ref, ok := s.checked.oplat_handle_exprs[id]; ok && ref.ptr_sym != 0 {
+		sym := s.u.syms[ref.ptr_sym]
+		psb_ptr := load_push_psb_ptr(s, s.members[ref.ptr_sym], sym.readonly, sym.writeonly)
+		return buffer_value(s, psb_ptr, T_UINT, const_u32(s, 0), int(ref.offset) / 4, SC_PHYSICAL_STORAGE_BUFFER, 4)
+	}
+	return emit_oplat_handle_u32(s, s.u.exprs[id].sym)
+}
+
+@(private)
 emit_oplat_pair_from_args :: proc(s: ^Spv, at: Type, argx: []Expr_Id) -> u32 {
 	u := s.u
 	arrayed := at == T_TEXTURE_2D_ARRAY || at == T_SAMPLER_ARRAY
 	if at.base == .Texture {
-		return emit_oplat_sampled_image(s, emit_oplat_handle_u32(s, u.exprs[argx[0]].sym), emit_oplat_handle_u32(s, u.exprs[argx[1]].sym), arrayed)
+		return emit_oplat_sampled_image(s, emit_oplat_handle_u32_expr(s, argx[0]), emit_oplat_handle_u32_expr(s, argx[1]), arrayed)
 	}
 	th, sh := emit_oplat_channel_handles(s, u.exprs[argx[0]].sym)
 	return emit_oplat_sampled_image(s, th, sh, arrayed)
@@ -826,7 +866,7 @@ emit_oplat_img_from_arg :: proc(s: ^Spv, at: Type, arg: Expr_Id) -> u32 {
 	u := s.u
 	arrayed := at == T_TEXTURE_2D_ARRAY || at == T_SAMPLER_ARRAY
 	if at.base == .Texture {
-		return emit_oplat_image(s, emit_oplat_handle_u32(s, u.exprs[arg].sym), arrayed)
+		return emit_oplat_image(s, emit_oplat_handle_u32_expr(s, arg), arrayed)
 	}
 	th, _ := emit_oplat_channel_handles(s, u.exprs[arg].sym)
 	return emit_oplat_image(s, th, arrayed)
@@ -846,7 +886,9 @@ emit_user_call :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 	for p, i in ps {
 		pt := ty(u, p.type)
 		switch {
-		case is_handle(pt) || (pt.base == .Image && u.layout == .Oplat):
+		case is_handle(pt):
+			vals[i] = emit_oplat_handle_u32_expr(s, args[i])
+		case pt.base == .Image && u.layout == .Oplat:
 			vals[i] = emit_oplat_handle_u32(s, u.exprs[args[i]].sym)
 		case pt.base == .Sampler && u.layout == .Oplat:
 			asym := u.exprs[args[i]].sym
@@ -1040,8 +1082,10 @@ emit_builtin :: proc(s: ^Spv, id: Expr_Id) -> u32 {
 	types := make([]Type, len(argx), context.temp_allocator)
 	for a, i in argx {
 		types[i] = expr_type(u, a)
-		if types[i].base == .Sampler || types[i].base == .Image || is_handle(types[i]) {
+		if types[i].base == .Sampler || types[i].base == .Image {
 			args[i] = s.sym_ids[u.exprs[a].sym]
+		} else if is_handle(types[i]) {
+			args[i] = 0
 		} else {
 			args[i] = emit_expr(s, a)
 		}

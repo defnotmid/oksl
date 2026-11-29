@@ -2123,8 +2123,8 @@ emit_helper_ymm_sub :: proc(buf: ^[dynamic]u8) {
 }
 
 // Internal AVX2 subroutine for cold uniform Load_Buf edge cases (n in 2..4,
-// straddling buf_len or wrapping u32(max)):
-//   in:  rax = u64(u32(w0)), rcx = buf_len, rsi = buf_ptr, edx = n (2..4)
+// straddling Jit_Buf.len or wrapping u32(max)):
+//   in:  rax = u64(u32(w0)), rcx = Jit_Buf.len, rsi = Jit_Buf.ptr, edx = n (2..4)
 //   out: ymm0..ymm(n-1) = broadcast or zeroed components; preserves rbp, rbx, r12..r14 and ymm8..15.
 @(private)
 emit_unif_oob_sub :: proc(buf: ^[dynamic]u8) {
@@ -2153,7 +2153,7 @@ emit_unif_oob_sub :: proc(buf: ^[dynamic]u8) {
 }
 
 // Internal AVX2 subroutine for cold divergent Load_Buf gathers on > 2^31-word buffers:
-//   in:  rcx = buf_len (> 2^31), rdx = 0x8000_0000, rsi = buf_ptr, ymm4 = w0, eax = n (1..4)
+//   in:  rcx = Jit_Buf.len (> 2^31), rdx = 0x8000_0000, rsi = Jit_Buf.ptr, ymm4 = w0, eax = n (1..4)
 //   out: ymm0..ymm(n-1) = gathered components; preserves rbp, rbx, r12..r14 and ymm8..15.
 @(private)
 emit_big_buf_sub :: proc(buf: ^[dynamic]u8) {
@@ -2328,7 +2328,7 @@ emit_store_dyn :: proc(e: ^Jit_Emitter, code: []Instr, pc: int) {
 }
 
 // Store_Buf (its own basic block, so its operands are in memory) of up to 4
-// words into one of the first 4 buffers: lane by lane in ascending order over
+// words into buffer binding k: lane by lane in ascending order over
 // the running lanes, as store_buf_lanes does, words past the buffer dropped.
 // buffer_stores splits a std430 element (scalars, vectors and structs of them)
 // into scalars and vectors, so n is 1 to 4 and the stride at least 1 word.
@@ -2336,10 +2336,12 @@ emit_store_dyn :: proc(e: ^Jit_Emitter, code: []Instr, pc: int) {
 emit_store_buf :: proc(e: ^Jit_Emitter, in_: Instr) {
 	n := i32(in_.n)
 	k := i32(in_.k)
-	emit_bytes(&e.buf, 0x48, 0x8B) // mov rsi, [rbp + buf_ptr[k]]
-	emit_modrm_mem(&e.buf, GPR_RSI, GPR_RBP, OFF_CTX_BUF_PTR + k * 8)
-	emit_bytes(&e.buf, 0x48, 0x8B) // mov rcx, [rbp + buf_len[k]]
-	emit_modrm_mem(&e.buf, GPR_RCX, GPR_RBP, OFF_CTX_BUF_LEN + k * 8)
+	emit_bytes(&e.buf, 0x48, 0x8B) // mov rsi, [rbp + OFF_CTX_BUFS]
+	emit_modrm_mem(&e.buf, GPR_RSI, GPR_RBP, OFF_CTX_BUFS)
+	emit_bytes(&e.buf, 0x48, 0x8B) // mov rcx, [rsi + k*16 + 8] (len)
+	emit_modrm_mem(&e.buf, GPR_RCX, GPR_RSI, k * 16 + 8)
+	emit_bytes(&e.buf, 0x48, 0x8B) // mov rsi, [rsi + k*16] (ptr)
+	emit_modrm_mem(&e.buf, GPR_RSI, GPR_RSI, k * 16)
 	emit_bytes(&e.buf, 0x44, 0x89, 0xEA) // mov edx, r13d
 	emit_bytes(&e.buf, 0x85, 0xD2)       // test edx, edx
 	emit_bytes(&e.buf, 0x0F, 0x84)       // jz done
@@ -3881,10 +3883,6 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 		case .Load_Buf:
 			e.exec_ymask_valid = false
 			k_buf := i32(in_.k)
-			if k_buf >= 4 {
-				emit_helper_call(&e.buf, jit_help_load_buf, &code[pc])
-				break
-			}
 			yidx := read_slot(e, a, 6)
 			pins := pin_bit(yidx)
 			yd: [4]u8
@@ -3892,10 +3890,12 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 				yd[i] = prep_dst(e, dst + i, u8(i), pins)
 				pins |= pin_bit(yd[i])
 			}
-			emit_bytes(&e.buf, 0x48, 0x8B) // mov rcx, [rbp + OFF_CTX_BUF_LEN + k*8]
-			emit_modrm_mem(&e.buf, GPR_RCX, GPR_RBP, OFF_CTX_BUF_LEN + k_buf * 8)
-			emit_bytes(&e.buf, 0x48, 0x8B) // mov rsi, [rbp + OFF_CTX_BUF_PTR + k*8]
-			emit_modrm_mem(&e.buf, GPR_RSI, GPR_RBP, OFF_CTX_BUF_PTR + k_buf * 8)
+			emit_bytes(&e.buf, 0x48, 0x8B) // mov rsi, [rbp + OFF_CTX_BUFS]
+			emit_modrm_mem(&e.buf, GPR_RSI, GPR_RBP, OFF_CTX_BUFS)
+			emit_bytes(&e.buf, 0x48, 0x8B) // mov rcx, [rsi + k*16 + 8] (len)
+			emit_modrm_mem(&e.buf, GPR_RCX, GPR_RSI, k_buf * 16 + 8)
+			emit_bytes(&e.buf, 0x48, 0x8B) // mov rsi, [rsi + k*16] (ptr)
+			emit_modrm_mem(&e.buf, GPR_RSI, GPR_RSI, k_buf * 16)
 
 			// Check if all 8 lanes share lane 0's index (99% of buffer reads in ovg).
 			emit_vex_rr(&e.buf, 2, 1, 1, 0, 0x58, 4, 0, yidx) // vpbroadcastd ymm4, xmm(yidx)
@@ -3920,8 +3920,8 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 				emit_b(&e.buf, 0x05) // add eax, off
 				emit_u32(&e.buf, off)
 			}
-			// ctx.buf_len is clamped at 2^32, so in 64 bits `rax + (n - 1) < rcx` holds iff
-			// `eax + u32(n - 1)` does not wrap 32 bits and all `n` words lie within `buf_len`.
+			// ctx.bufs[k].len is clamped at 2^32, so in 64 bits `rax + (n - 1) < rcx` holds iff
+			// `eax + u32(n - 1)` does not wrap 32 bits and all `n` words lie within `bufs[k].len`.
 			if n == 1 {
 				emit_bytes(&e.buf, 0x48, 0x39, 0xC8) // cmp rax, rcx
 			} else {

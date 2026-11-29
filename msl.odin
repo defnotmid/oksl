@@ -133,7 +133,7 @@ emit_msl :: proc(u: ^Unit, c: ^Checked) -> string {
 	uses_samplers := false
 	if uses_tables {
 		for ch in c.oplat_channels {
-			if ch.smp_offset >= 0 {
+			if ch.smp.offset >= 0 {
 				uses_samplers = true
 				break
 			}
@@ -432,7 +432,7 @@ msl_scalar :: proc(b: Base) -> string {
 		return "bool"
 	case .Int:
 		return "int"
-	case .Uint:
+	case .Uint, .Texture, .Sampler_Handle:
 		return "uint"
 	case .Void:
 		return "void"
@@ -450,6 +450,9 @@ msl_type :: proc(m: ^Msl, t: Type) -> string {
 	}
 	if is_matrix(t) {
 		return fmt.aprintf("float%dx%d", t.cols, t.rows)
+	}
+	if is_handle(t) {
+		return "uint"
 	}
 	if t.rows > 1 {
 		return fmt.aprintf("%s%d", msl_scalar(t.base), t.rows)
@@ -530,6 +533,14 @@ msl_push_field_decl :: proc(out: ^strings.Builder, u: ^Unit, name: string, t: Ty
 		e := elem_type(t)
 		if e.base == .Struct {
 			fmt.sbprintf(out, "\toksl_push_%s ok_%s[%d];\n", u.structs[e.strukt].name, name, t.array)
+			return
+		}
+		if is_matrix(e) {
+			if e.cols == 3 && e.rows == 3 {
+				fmt.sbprintf(out, "\tpacked_float3 ok_%s[%d][3];\n", name, t.array)
+			} else {
+				fmt.sbprintf(out, "\tfloat%dx%d ok_%s[%d];\n", e.cols, e.rows, name, t.array)
+			}
 			return
 		}
 		sb := msl_scalar(e.base)
@@ -967,6 +978,17 @@ emit_buffer_load :: proc(m: ^Msl, b: Sym_Id) {
 				value(m, ft, word + off / 4)
 			}
 			w(m, "}}")
+			return
+		}
+		if is_matrix(t) {
+			ct := column_type(t)
+			step := odin_matrix_stride(t) / 4
+			w(m, "%s(", msl_type(m, t))
+			for c in 0 ..< int(t.cols) {
+				w(m, ", " if c > 0 else "")
+				value(m, ct, word + c * step)
+			}
+			w(m, ")")
 			return
 		}
 		if t.rows > 1 {
@@ -1484,6 +1506,9 @@ msl_sampler :: proc(m: ^Msl, id: Expr_Id) -> (tex, smp: string) {
 
 @(private)
 msl_handle_u32 :: proc(m: ^Msl, id: Expr_Id) -> string {
+	if ref, ok := m.c.oplat_handle_exprs[id]; ok && ref.ptr_sym != 0 {
+		return fmt.aprintf("u.ok_%s[%du]", m.u.syms[ref.ptr_sym].name, u32(ref.offset) / 4)
+	}
 	e := m.u.exprs[id]
 	sym := m.u.syms[e.sym]
 	if sym.storage == .Param {
@@ -1552,16 +1577,19 @@ msl_buf_prepare :: proc(m: ^Msl, p: Buf_Path, pre: ^[dynamic]string) -> (buf_ptr
 		base_str = fmt.aprintf("%s + %du", base_str, p.word_off)
 	}
 	append(pre, fmt.aprintf("(%s = %s)", base_var, base_str))
-	if p.dyn_comp != 0 {
-		clamped := fmt.aprintf("uint(clamp(int(%s), 0, %d))", msl_expr(m, p.dyn_comp), p.dyn_rows - 1)
-		if p.dyn_swz_len > 0 {
+	for dyn in p.dyns {
+		clamped := fmt.aprintf("uint(clamp(int(%s), 0, %d))", msl_expr(m, dyn.expr), dyn.limit - 1)
+		if dyn.swz_len > 0 {
 			ctmp := msl_temp(m, T_UINT)
 			append(pre, fmt.aprintf("(%s = %s)", ctmp, clamped))
-			mapped := fmt.aprintf("%du", p.dyn_swz[0])
-			for k in 1 ..< p.dyn_rows {
-				mapped = fmt.aprintf("(%s == %du ? %du : %s)", ctmp, k, p.dyn_swz[k], mapped)
+			mapped := fmt.aprintf("%du", dyn.swz[0])
+			for k in 1 ..< dyn.limit {
+				mapped = fmt.aprintf("(%s == %du ? %du : %s)", ctmp, k, dyn.swz[k], mapped)
 			}
 			clamped = mapped
+		}
+		if dyn.stride != 1 {
+			clamped = fmt.aprintf("(%s * %du)", clamped, dyn.stride)
 		}
 		append(pre, fmt.aprintf("(%s += %s)", base_var, clamped))
 	}
@@ -1588,6 +1616,18 @@ msl_buf_read_at :: proc(m: ^Msl, buf_ptr, base_var: string, t: Type, word: int) 
 			append(&parts, msl_buf_read_at(m, buf_ptr, base_var, ft, word + off / 4))
 		}
 		return fmt.aprintf("%s{{%s}}", msl_type(m, t), strings.join(parts[:], ", "))
+	}
+	if is_matrix(t) {
+		ct := column_type(t)
+		step := odin_matrix_stride(t) / 4
+		cols := make([dynamic]string, 0, int(t.cols), context.temp_allocator)
+		for c in 0 ..< int(t.cols) {
+			append(&cols, msl_buf_read_at(m, buf_ptr, base_var, ct, word + c * step))
+		}
+		return fmt.aprintf("%s(%s)", msl_type(m, t), strings.join(cols[:], ", "))
+	}
+	if is_handle(t) {
+		return msl_buf_read_at(m, buf_ptr, base_var, T_UINT, word)
 	}
 	comps := make([dynamic]string, context.temp_allocator)
 	for i in 0 ..< int(t.rows) {
@@ -1636,6 +1676,14 @@ msl_buf_write_at :: proc(m: ^Msl, buf_ptr, base_var: string, t: Type, word: int,
 			ft := ty(u, f.type)
 			off := buf_field_offset(u, t.strukt, i32(i))
 			msl_buf_write_at(m, buf_ptr, base_var, ft, word + off / 4, fmt.aprintf("%s.ok_%s", val_ref, f.name), post)
+		}
+		return
+	}
+	if is_matrix(t) {
+		ct := column_type(t)
+		step := odin_matrix_stride(t) / 4
+		for c in 0 ..< int(t.cols) {
+			msl_buf_write_at(m, buf_ptr, base_var, ct, word + c * step, fmt.aprintf("%s[%d]", val_ref, c), post)
 		}
 		return
 	}

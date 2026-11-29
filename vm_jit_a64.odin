@@ -137,23 +137,33 @@ A64_Tex_Stub :: struct {
 
 @(private)
 Jit_Arch_Emitter :: struct {
-	unbound_tex: [dynamic]A64_Tex_Stub,
+	unbound_tex:    [dynamic]A64_Tex_Stub,
+	load_buf_calls: [4][dynamic]int,
 }
 
 @(private)
 jit_arch_init :: proc(e: ^Jit_Emitter, p: ^Program, num_slots: int, fma, f16c: bool, heap: runtime.Allocator) {
 	assert(uintptr(&jit_a64_tables) % 16 == 0)
 	e.unbound_tex = make([dynamic]A64_Tex_Stub, 0, 8, heap)
+	for i in 0 ..< 4 {
+		e.load_buf_calls[i] = make([dynamic]int, 0, 8, heap)
+	}
 }
 
 @(private)
 jit_arch_reset :: proc(e: ^Jit_Emitter) {
 	clear(&e.unbound_tex)
+	for i in 0 ..< 4 {
+		clear(&e.load_buf_calls[i])
+	}
 }
 
 @(private)
 jit_arch_destroy :: proc(e: ^Jit_Emitter, heap: runtime.Allocator) {
 	delete(e.unbound_tex)
+	for i in 0 ..< 4 {
+		delete(e.load_buf_calls[i])
+	}
 }
 
 // ---- executable memory ------------------------------------------------------------------
@@ -217,6 +227,7 @@ when ODIN_OS == .Darwin {
 
 // Condition codes.
 @(private) A_EQ :: 0
+@(private) A_NE :: 1
 @(private) A_HS :: 2
 @(private) A_LS :: 9
 
@@ -282,6 +293,7 @@ when ODIN_OS == .Darwin {
 @(private) V_CMGT0 :: u32(0x4ea08800)
 @(private) V_CMLT0 :: u32(0x4ea0a800)
 @(private) V_UMINV :: u32(0x6eb1a800)
+@(private) V_UMAXV :: u32(0x6eb0a800)
 @(private) V_ADDV_8H :: u32(0x4e71b800)
 @(private) V_XTN :: u32(0x0ea12800)
 @(private) V_XTN2 :: u32(0x4ea12800)
@@ -1990,6 +2002,116 @@ a_emit_fetch_one :: proc(e: ^Jit_Emitter, comp_mask: u8, flip: bool) {
 	a_land(e, gen_done)
 }
 
+// Divergent Load_Buf subroutine for n in 1..4 words: x15 = bufs[k].ptr
+// (possibly nil when len == 0), x2 = bufs[k].len (<= 2^32), pair 4 (v8, v9)
+// = 8 per-lane 32-bit word indices `idx * stride + offset`; returns loaded
+// words in pairs 0 ..< n (0 for any out-of-bounds word, wrapping 32 bits as
+// jit_help_load_buf and the interpreter do). Preserves v16..v31 and x19..x23.
+@(private)
+a_emit_load_buf_sub :: proc(e: ^Jit_Emitter, n: i32) {
+	// Fast bounds check across all 8 lanes via NEON umax + umaxv: if
+	// max(w[0..7]) + (n - 1) < len (64-bit, catching 32-bit wrap and len == 0),
+	// every lane and word is in bounds.
+	a_v3(e, V_UMAX, 12, 8, 9)                     // umax v12.4s, v8.4s, v9.4s
+	a_v2(e, V_UMAXV, 12, 12)                      // umaxv s12, v12.4s
+	ai(e, 0x1e260000 | 12 << 5 | u32(A_X3))       // fmov w3, s12
+	if n > 1 {
+		a_add_imm(e, A_X3, A_X3, n - 1)           // add x3, x3, #(n - 1)
+	}
+	ai(e, 0xeb00001f | u32(A_X2) << 16 | u32(A_X3) << 5) // cmp x3, x2
+	slow := a_branch(e, A_HS)
+
+	a_lane_idx(e, 4) // w3..w10 = zero-extended w[0..7]
+	switch n {
+	case 1:
+		a_gather_s8(e, A_LDR_S, 0)
+	case 2:
+		for l in u8(0) ..< 8 {
+			r := 3 + l
+			ai(e, 0x8b000800 | u32(r) << 16 | 15 << 5 | u32(r)) // add x(r), x15, x(r), lsl #2
+		}
+		for h in u8(0) ..< 2 {
+			for i in u8(0) ..< 4 {
+				ai(e, 0xfd400000 | u32(3 + 4 * h + i) << 5 | u32(8 + i)) // ldr d(8+i), [x(3+4h+i)]
+			}
+			a_v3(e, V_ZIP1_2D, 12, 8, 9)
+			a_v3(e, V_ZIP1_2D, 13, 10, 11)
+			a_v3(e, V_UZP1_4S, h, 12, 13)
+			a_v3(e, V_UZP2_4S, 2 + h, 12, 13)
+		}
+	case 3:
+		for l in u8(0) ..< 8 {
+			r := 3 + l
+			ai(e, 0x8b000800 | u32(r) << 16 | 15 << 5 | u32(r)) // add x(r), x15, x(r), lsl #2
+		}
+		for h in u8(0) ..< 2 {
+			for i in u8(0) ..< 4 {
+				ai(e, 0xfd400000 | u32(3 + 4 * h + i) << 5 | u32(8 + i)) // ldr d(8+i), [x(3+4h+i)]
+			}
+			a_v3(e, V_ZIP1_2D, 12, 8, 9)
+			a_v3(e, V_ZIP1_2D, 13, 10, 11)
+			a_v3(e, V_UZP1_4S, h, 12, 13)
+			a_v3(e, V_UZP2_4S, 2 + h, 12, 13)
+			for i in u8(0) ..< 4 {
+				ai(e, 0xbd400000 | (2 << 10) | u32(3 + 4 * h + i) << 5 | u32(8 + i)) // ldr s(8+i), [x(3+4h+i), #8]
+			}
+			a_v3(e, V_ZIP1_4S, 8, 8, 9)
+			a_v3(e, V_ZIP1_4S, 10, 10, 11)
+			a_v3(e, V_ZIP1_2D, 4 + h, 8, 10)
+		}
+	case 4:
+		for l in u8(0) ..< 8 {
+			r := 3 + l
+			ai(e, 0x8b000800 | u32(r) << 16 | 15 << 5 | u32(r)) // add x(r), x15, x(r), lsl #2
+		}
+		for h in u8(0) ..< 2 {
+			for i in u8(0) ..< 4 {
+				a_ldr_q(e, 8 + i, 3 + 4 * h + i, 0)
+			}
+			a_v3(e, V_TRN1, 12, 8, 9)
+			a_v3(e, V_TRN2, 13, 8, 9)
+			a_v3(e, V_TRN1, 8, 10, 11)
+			a_v3(e, V_TRN2, 9, 10, 11)
+			a_v3(e, V_TRN1_2D, h, 12, 8)
+			a_v3(e, V_TRN2_2D, 4 + h, 12, 8)
+			a_v3(e, V_TRN1_2D, 2 + h, 13, 9)
+			a_v3(e, V_TRN2_2D, 6 + h, 13, 9)
+		}
+	}
+	ai(e, 0xd65f03c0) // ret
+
+	// Slow path for any out-of-bounds lane, 32-bit wraparound, or missing
+	// binding (len == 0): check each lane and word individually, zeroing OOB.
+	a_land(e, slow)
+	ai(e, 0xd10003ff | (160 << 10))                 // sub sp, sp, #160
+	a_pair_mem(e, false, 4, A_SP, 0)                // stp q8, q9, [sp]
+	a_mov_w(e, 11, 0)                               // mov w11, #0 (byte off l*4)
+	loop_l := len(e.buf)
+	ai(e, 0xb8606800 | (11 << 16) | u32(A_SP) << 5 | 12) // ldr w12, [sp, x11]
+	a_add_imm(e, 14, A_SP, 32)                      // add x14, sp, #32
+	ai(e, 0x8b000000 | (11 << 16) | (14 << 5) | 14) // add x14, x14, x11
+	for i in i32(0) ..< n {
+		if i > 0 {
+			ai(e, 0x11000400 | (12 << 5) | 12)      // add w12, w12, #1 (wraps 32 bits)
+		}
+		a_mov_ww(e, 13, A_ZR)                       // mov w13, wzr
+		ai(e, 0xeb00001f | u32(A_X2) << 16 | (12 << 5)) // cmp x12, x2
+		skip_i := a_branch(e, A_HS)
+		ai(e, 0xb8607800 | (12 << 16) | (15 << 5) | 13) // ldr w13, [x15, x12, lsl #2]
+		a_land(e, skip_i)
+		ai(e, 0xb9000000 | u32(8 * i) << 10 | (14 << 5) | 13) // str w13, [x14, #(32*i)]
+	}
+	a_add_imm(e, 11, 11, 4)                         // add x11, x11, #4
+	ai(e, 0xf100001f | (32 << 10) | (11 << 5))      // cmp x11, #32
+	back := a_branch(e, A_NE)
+	a_patch(e, back, loop_l)
+	for i in i32(0) ..< n {
+		a_pair_mem(e, true, u8(i), A_SP, i64(32 + 32 * i))
+	}
+	ai(e, 0x910003ff | (160 << 10))                 // add sp, sp, #160
+	ai(e, 0xd65f03c0)                               // ret
+}
+
 // A bound-channel texture op inside a basic block: inputs already in
 // pairs 0..2 (and 3 when in_.n == 3), x0 = ^Chan_Img; returns live `comp_mask`
 // results in pairs 0..3 while preserving v16..v31.
@@ -3006,44 +3128,75 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 			a_call(e, rawptr(jit_help_texture_size), &code[pc])
 
 		case .Load_Buf:
-			// A block of its own. Every lane at one index into one of the
-			// first 4 buffers, all n words inside it: broadcasts; else the
-			// helper.
-			if in_.k < 4 {
+			// In-block uniform broadcast or inline divergent gather via the shared
+			// per-program load_buf_div_sub[n]. Any binding: table entry k
+			// (Instr.k is u8, so k*16 + 8 fits ldr's scaled 12-bit offset).
+			{
+				e.exec_ymask_valid = false
 				k_buf := u32(in_.k)
-				ai(e, 0xf9400000 | (u32(OFF_CTX_BUF_PTR) / 8 + k_buf) << 10 | u32(A_CTX) << 5 | u32(A_X16)) // ldr x16, buf_ptr[k]
-				ai(e, 0xf9400000 | (u32(OFF_CTX_BUF_LEN) / 8 + k_buf) << 10 | u32(A_CTX) << 5 | u32(A_X2))  // ldr x2, buf_len[k]
-				a_pair_mem(e, true, 0, A_SLOTS, i64(a) * 32)
-				a_uniform_lane0(e, 0, A_X1)
+				ya := read_slot(e, a, 5)
+				pins := pin_bit(ya)
+				yd: [4]u8
+				for i in 0 ..< n {
+					yd[i] = prep_dst(e, dst + i, u8(i), pins, pins)
+					pins |= pin_bit(yd[i])
+				}
+				ai(e, 0xf9400000 | (u32(OFF_CTX_BUFS) / 8) << 10 | u32(A_CTX) << 5 | 15) // ldr x15, [ctx, bufs]
+				ai(e, 0xf9400000 | (2 * k_buf + 1) << 10 | (15 << 5) | u32(A_X2))       // ldr x2, [x15, k*16 + 8] (len)
+				ai(e, 0xf9400000 | (2 * k_buf) << 10 | (15 << 5) | 15)                   // ldr x15, [x15, k*16] (ptr)
+				a_uniform_lane0(e, ya, A_X1)
 				div := a_cbz(e, A_X0, false)
 				// w1 = index * stride + offset, wrapping in 32 bits.
-				if stride := u32(in_.b); stride != 1 {
+				stride := u32(in_.b)
+				off := u32(in_.c)
+				if stride != 1 {
 					a_mov_w(e, A_X3, stride)
 					ai(e, 0x1b007c00 | u32(A_X3) << 16 | u32(A_X1) << 5 | u32(A_X1)) // mul w1, w1, w3
 				}
-				if off := u32(in_.c); off != 0 {
+				if off != 0 {
 					a_mov_w(e, A_X3, off)
 					ai(e, 0x0b000000 | u32(A_X3) << 16 | u32(A_X1) << 5 | u32(A_X1)) // add w1, w1, w3
 				}
-				// buf_len is at most 2^32, so x1 + n - 1 < buf_len holds iff
+				// bufs[k].len is at most 2^32, so x1 + n - 1 < bufs[k].len holds iff
 				// the n words neither wrap 32 bits nor leave the buffer.
-				ai(e, 0x91000000 | u32(n - 1) << 10 | u32(A_X1) << 5 | u32(A_X3)) // add x3, x1, #(n - 1)
-				ai(e, 0xeb00001f | u32(A_X2) << 16 | u32(A_X3) << 5)              // cmp x3, x2
+				if n == 1 {
+					ai(e, 0xeb00001f | u32(A_X2) << 16 | u32(A_X1) << 5) // cmp x1, x2
+				} else {
+					ai(e, 0x91000000 | u32(n - 1) << 10 | u32(A_X1) << 5 | u32(A_X3)) // add x3, x1, #(n - 1)
+					ai(e, 0xeb00001f | u32(A_X2) << 16 | u32(A_X3) << 5)              // cmp x3, x2
+				}
 				oob := a_branch(e, A_HS)
-				ai(e, 0x8b000800 | u32(A_X1) << 16 | u32(A_X16) << 5 | u32(A_X16)) // add x16, x16, x1, lsl #2
+				ai(e, 0x8b000800 | u32(A_X1) << 16 | (15 << 5) | u32(A_X16)) // add x16, x15, x1, lsl #2
 				for i in 0 ..< n {
 					ai(e, 0xb9400000 | u32(i) << 10 | u32(A_X16) << 5 | u32(A_X3)) // ldr w3, [x16, #4i]
-					ai(e, 0x4e040c00 | u32(A_X3) << 5)                              // dup v0.4s, w3
-					ai(e, 0x4ea01c01)                                               // mov v1.16b, v0.16b
-					a_pair_mem(e, false, 0, A_SLOTS, i64(dst + i) * 32)
+					d := yd[i]
+					a_dup_s(e, 2 * d, A_X3)
+					ai(e, V_ORR | u32(2 * d + 1) | u32(2 * d) << 5 | u32(2 * d) << 16) // mov v(2d+1).16b, v(2d).16b
 				}
 				done := a_branch(e, -1)
+
 				a_land(e, div)
 				a_land(e, oob)
-				a_call(e, rawptr(jit_help_load_buf), &code[pc])
+				if stride == 1 {
+					pmov(e, 4, ya)
+				} else {
+					a_mov_w(e, A_X3, stride)
+					a_dup_s(e, 12, A_X3)
+					p3q(e, V_MUL, 4, ya, 12)
+				}
+				if off != 0 {
+					a_mov_w(e, A_X3, off)
+					a_dup_s(e, 12, A_X3)
+					p3q(e, V_ADD, 4, 4, 12)
+				}
+				a_bl(e, &e.load_buf_calls[n - 1])
+				for i in 0 ..< n {
+					pmov(e, yd[i], u8(i))
+				}
 				a_land(e, done)
-			} else {
-				a_call(e, rawptr(jit_help_load_buf), &code[pc])
+				for i in 0 ..< n {
+					commit_dst(e, dst + i, yd[i])
+				}
 			}
 
 		case .Mask_Copy:
@@ -3252,6 +3405,15 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 		e.chan_decode_off = len(e.buf)
 		a_emit_decode_sub(e)
 		for cp in e.decode_calls {a_patch(e, cp, e.chan_decode_off)}
+	}
+	for n_idx in 0 ..< 4 {
+		if len(e.load_buf_calls[n_idx]) > 0 {
+			off := len(e.buf)
+			a_emit_load_buf_sub(e, i32(n_idx + 1))
+			for cp in e.load_buf_calls[n_idx] {
+				a_patch(e, cp, off)
+			}
+		}
 	}
 }
 

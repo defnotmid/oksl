@@ -505,17 +505,14 @@ HANDLE_ALIGN :: 4
 
 // Size and alignment in bytes of a value type under Odin's struct layout:
 // 32-bit scalars and vectors align to 4, mat2 to 8, mat3 to 4 (36 B), mat4
-// to 16; arrays of non-matrix values repeat at element size; structs round
-// up to their largest field alignment.
+// to 16; arrays of values repeat at element size; structs round up to
+// their largest field alignment.
 odin_layout :: proc(u: ^Unit, t: Type) -> (size, align: int, ok: bool) {
 	if t.array < 0 {
 		return 0, 0, false
 	}
 	if t.array > 0 {
 		e := elem_type(t)
-		if is_matrix(e) {
-			return 0, 0, false
-		}
 		es, ea := odin_layout(u, e) or_return
 		return es * int(t.array), ea, true
 	}
@@ -534,7 +531,10 @@ odin_layout :: proc(u: ^Unit, t: Type) -> (size, align: int, ok: bool) {
 		return 0, 0, false
 	}
 	#partial switch t.base {
-	case .Float, .Int, .Uint:
+	case .Float, .Int, .Uint, .Texture, .Sampler_Handle:
+		if is_handle(t) {
+			return 4, 4, true
+		}
 		if t.rows >= 1 && t.rows <= 4 {
 			return 4 * int(t.rows), 4, true
 		}
@@ -551,6 +551,24 @@ odin_layout :: proc(u: ^Unit, t: Type) -> (size, align: int, ok: bool) {
 		return round_up(size, align), align, align > 0
 	}
 	return 0, 0, false
+}
+
+// True when `t` is or recursively contains an opaque texture/sampler handle.
+contains_handle :: proc(u: ^Unit, t: Type) -> bool {
+	if is_handle(t) {
+		return true
+	}
+	if t.array > 0 {
+		return contains_handle(u, elem_type(t))
+	}
+	if t.base == .Struct && t.strukt >= 0 {
+		for f in struct_fields(u, t.strukt) {
+			if contains_handle(u, ty(u, f.type)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Byte stride between elements of an array under Odin layout.

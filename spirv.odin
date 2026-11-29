@@ -1047,6 +1047,18 @@ buffer_value :: proc(s: ^Spv, v: u32, t: Type, base: u32, word: int, sc := u32(S
 		}
 		return construct(s, type_id(s, t), ..parts[:])
 	}
+	if is_matrix(t) {
+		ct := column_type(t)
+		step := odin_matrix_stride(t) / 4
+		cols: [4]u32
+		for c in 0 ..< int(t.cols) {
+			cols[c] = buffer_value(s, v, ct, base, word + c * step, sc, aligned)
+		}
+		return construct(s, type_id(s, t), ..cols[:t.cols])
+	}
+	if is_handle(t) {
+		return buffer_value(s, v, T_UINT, base, word, sc, aligned)
+	}
 	t_uint := type_id(s, T_UINT)
 	comps: [4]u32
 	for i in 0 ..< int(t.rows) {
@@ -1089,6 +1101,16 @@ buffer_store :: proc(s: ^Spv, v: u32, t: Type, base: u32, word: int, val: u32, s
 			off := buf_field_offset(u, t.strukt, i32(i))
 			fv := extract(s, type_id(s, ft), val, u32(i))
 			buffer_store(s, v, ft, base, word + off / 4, fv, sc, aligned)
+		}
+		return
+	}
+	if is_matrix(t) {
+		ct := column_type(t)
+		ct_id := type_id(s, ct)
+		step := odin_matrix_stride(t) / 4
+		for c in 0 ..< int(t.cols) {
+			fv := extract(s, ct_id, val, u32(c))
+			buffer_store(s, v, ct, base, word + c * step, fv, sc, aligned)
 		}
 		return
 	}
@@ -1190,9 +1212,9 @@ push_type_id :: proc(s: ^Spv, t: Type) -> u32 {
 			ft := ty(s.u, f.type)
 			off := odin_field_offset(s.u, t.strukt, i32(fi))
 			inst(&s.annotations, .Member_Decorate, id, u32(fi), DEC_OFFSET, u32(off))
-			if is_matrix(ft) {
+			if is_matrix(elem_type(ft)) {
 				inst(&s.annotations, .Member_Decorate, id, u32(fi), DEC_COL_MAJOR)
-				inst(&s.annotations, .Member_Decorate, id, u32(fi), DEC_MATRIX_STRIDE, u32(odin_matrix_stride(ft)))
+				inst(&s.annotations, .Member_Decorate, id, u32(fi), DEC_MATRIX_STRIDE, u32(odin_matrix_stride(elem_type(ft))))
 			}
 			inst_str(&s.debug, .Member_Name, {id, u32(fi)}, f.name)
 		}
@@ -1229,9 +1251,9 @@ declare_push_block :: proc(s: ^Spv) {
 		sym := s.u.syms[id]
 		ft := ty(s.u, sym.type)
 		inst(&s.annotations, .Member_Decorate, s.block_type, u32(i), DEC_OFFSET, u32(sym.index))
-		if sym.storage != .Push_Ptr && is_matrix(ft) {
+		if sym.storage != .Push_Ptr && is_matrix(elem_type(ft)) {
 			inst(&s.annotations, .Member_Decorate, s.block_type, u32(i), DEC_COL_MAJOR)
-			inst(&s.annotations, .Member_Decorate, s.block_type, u32(i), DEC_MATRIX_STRIDE, u32(odin_matrix_stride(ft)))
+			inst(&s.annotations, .Member_Decorate, s.block_type, u32(i), DEC_MATRIX_STRIDE, u32(odin_matrix_stride(elem_type(ft))))
 		}
 		inst_str(&s.debug, .Member_Name, {s.block_type, u32(i)}, sym.name)
 		s.members[id] = u32(i)

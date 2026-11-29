@@ -200,9 +200,14 @@ Uniform_Fill :: struct {
 	base:   Base,
 }
 
+Oplat_Handle_Bind :: struct {
+	ptr_offset: i32,
+	offset:     i32,
+}
+
 Oplat_Channel_Bind :: struct {
-	tex_offset: i32,
-	smp_offset: i32,
+	tex: Oplat_Handle_Bind,
+	smp: Oplat_Handle_Bind,
 }
 
 Oplat_Image_Bind :: struct {
@@ -289,7 +294,7 @@ Lower :: struct {
 	// Channel / image index each sampler / image symbol refers to; push handle symbol for handles/params.
 	sym_chan:   []i32,
 	sym_img:    []i32,
-	sym_handle: []Sym_Id,
+	sym_handle: []Oplat_Handle_Ref,
 	consts:    map[u32]i32,
 	const_list: [dynamic][2]u32,
 	fills:     [dynamic]Uniform_Fill,
@@ -337,7 +342,7 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 		sym_slot    = make([]i32, len(u.syms)),
 		sym_chan    = make([]i32, len(u.syms)),
 		sym_img     = make([]i32, len(u.syms)),
-		sym_handle  = make([]Sym_Id, len(u.syms)),
+		sym_handle  = make([]Oplat_Handle_Ref, len(u.syms)),
 		switch_decl = make([]bool, len(u.syms)),
 		consts    = make(map[u32]i32),
 		const_list = make([dynamic][2]u32),
@@ -370,7 +375,7 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 			case .Push_Ptr:
 				append(&offs, u.syms[sid].index)
 			case .Push_Texture, .Push_Sampler:
-				l.sym_handle[sid] = sid
+				l.sym_handle[sid] = {sym = sid, offset = i32(u.syms[sid].index)}
 			case .Push_Image:
 				fmt_q := image_format_of(sym_type(u, sid))
 				l.sym_img[sid] = i32(len(imgs))
@@ -386,9 +391,15 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 		p.num_buffers = len(c.buffers)
 	}
 	if u.layout == .Oplat && len(c.oplat_channels) > 0 {
+		to_bind :: proc(u: ^Unit, r: Oplat_Handle_Ref) -> Oplat_Handle_Bind {
+			if r.ptr_sym != 0 {
+				return {ptr_offset = i32(u.syms[r.ptr_sym].index), offset = r.offset}
+			}
+			return {ptr_offset = -1, offset = r.offset}
+		}
 		chans := make([]Oplat_Channel_Bind, len(c.oplat_channels))
 		for ch, i in c.oplat_channels {
-			chans[i] = {tex_offset = ch.tex_offset, smp_offset = ch.smp_offset}
+			chans[i] = {tex = to_bind(u, ch.tex), smp = to_bind(u, ch.smp)}
 			if ch.arrayed {
 				p.channel_arrays += {i}
 			}
@@ -976,6 +987,19 @@ buffer_loads :: proc(l: ^Lower, t: Type, dst, idx, stride: i32, word, buf: int, 
 		}
 		return next
 	}
+	if is_matrix(t) {
+		ct := column_type(t)
+		step := odin_matrix_stride(t) / 4
+		next := dst
+		for c in 0 ..< int(t.cols) {
+			next = buffer_loads(l, ct, next, idx, stride, word + c * step, buf, writable)
+		}
+		return next
+	}
+	if is_handle(t) {
+		emit(l, .Load_Buf, n = 1, k = buf, dst = dst, a = idx, b = stride, c = i32(word), d = 1 if writable else 0)
+		return dst + 1
+	}
 	if t.base != .Struct {
 		emit(l, .Load_Buf, n = int(t.rows), k = buf, dst = dst, a = idx, b = stride, c = i32(word), d = 1 if writable else 0)
 		return dst + i32(t.rows)
@@ -997,6 +1021,15 @@ buffer_stores :: proc(l: ^Lower, t: Type, src, idx, stride: i32, word, buf: int)
 		next := src
 		for i in 0 ..< int(t.array) {
 			next = buffer_stores(l, et, next, idx, stride, word + i * step, buf)
+		}
+		return next
+	}
+	if is_matrix(t) {
+		ct := column_type(t)
+		step := odin_matrix_stride(t) / 4
+		next := src
+		for c in 0 ..< int(t.cols) {
+			next = buffer_stores(l, ct, next, idx, stride, word + c * step, buf)
 		}
 		return next
 	}
@@ -1039,7 +1072,7 @@ lower_buf_lvalue :: proc(l: ^Lower, p: Buf_Path) -> VM_Buf_LV {
 	}
 	mark := l.next_slot
 	idx := lower_expr(l, p.elem_idx)
-	if p.dyn_comp == 0 {
+	if len(p.dyns) == 0 {
 		idx = snapshot_val(l, idx, mark)
 		return {path = p, buf_idx = buf_idx, writable = writable, idx_slot = idx.slot, stride = i32(p.stride_words), word_off = p.word_off}
 	}
@@ -1050,24 +1083,32 @@ lower_buf_lvalue :: proc(l: ^Lower, p: Buf_Path) -> VM_Buf_LV {
 		emit(l, .I_Add, dst = sum, a = base, b = const_slot(l, u32(p.word_off)))
 		base = sum
 	}
-	comp := lower_expr(l, p.dyn_comp)
-	clamped := alloc_slots(l, 1)
-	emit(l, .I_Fn3, k = int(Builtin.Clamp), dst = clamped, a = comp.slot, b = const_val(l, .Int, 0).slot, c = const_val(l, .Int, f64(p.dyn_rows - 1)).slot)
-	cu := clamped
-	if p.dyn_swz_len > 0 {
-		mapped := const_slot(l, u32(p.dyn_swz[0]))
-		for k in 1 ..< p.dyn_rows {
-			cond := alloc_slots(l, 1)
-			emit(l, .I_Eq, dst = cond, a = cu, b = const_slot(l, u32(k)))
-			sel := alloc_slots(l, 1)
-			emit(l, .Select, k = 1, dst = sel, a = const_slot(l, u32(p.dyn_swz[k])), b = mapped, c = cond)
-			mapped = sel
+	for dyn in p.dyns {
+		comp := lower_expr(l, dyn.expr)
+		clamped := alloc_slots(l, 1)
+		emit(l, .I_Fn3, k = int(Builtin.Clamp), dst = clamped, a = comp.slot, b = const_val(l, .Int, 0).slot, c = const_val(l, .Int, f64(dyn.limit - 1)).slot)
+		cu := clamped
+		if dyn.swz_len > 0 {
+			mapped := const_slot(l, u32(dyn.swz[0]))
+			for k in 1 ..< dyn.limit {
+				cond := alloc_slots(l, 1)
+				emit(l, .I_Eq, dst = cond, a = cu, b = const_slot(l, u32(k)))
+				sel := alloc_slots(l, 1)
+				emit(l, .Select, k = 1, dst = sel, a = const_slot(l, u32(dyn.swz[k])), b = mapped, c = cond)
+				mapped = sel
+			}
+			cu = mapped
 		}
-		cu = mapped
+		if dyn.stride != 1 {
+			scaled := alloc_slots(l, 1)
+			emit(l, .I_Mul, dst = scaled, a = cu, b = const_slot(l, u32(dyn.stride)))
+			cu = scaled
+		}
+		word := alloc_slots(l, 1)
+		emit(l, .I_Add, dst = word, a = base, b = cu)
+		base = word
 	}
-	word := alloc_slots(l, 1)
-	emit(l, .I_Add, dst = word, a = base, b = cu)
-	return {path = p, buf_idx = buf_idx, writable = writable, idx_slot = word, stride = 1, word_off = 0}
+	return {path = p, buf_idx = buf_idx, writable = writable, idx_slot = base, stride = 1, word_off = 0}
 }
 
 @(private)
@@ -1449,7 +1490,7 @@ lower_switch :: proc(l: ^Lower, st: Stmt) {
 
 // Inlines a call: `vals` for `in` arguments, `lvs` / `buf_lvs` for out/inout ones.
 @(private)
-inline_call :: proc(l: ^Lower, f: Func_Id, vals: []Val, lvs: []LV, res_args: []i32 = nil, buf_lvs: []VM_Buf_LV = nil, is_buf_lv: []bool = nil) -> Val {
+inline_call :: proc(l: ^Lower, f: Func_Id, vals: []Val, lvs: []LV, res_args: []i32 = nil, buf_lvs: []VM_Buf_LV = nil, is_buf_lv: []bool = nil, handle_args: []Oplat_Handle_Ref = nil) -> Val {
 	u := l.u
 	mark := l.next_slot
 	ps := fparams(u, f)
@@ -1467,7 +1508,7 @@ inline_call :: proc(l: ^Lower, f: Func_Id, vals: []Val, lvs: []LV, res_args: []i
 			continue
 		}
 		if is_handle(t) {
-			l.sym_handle[p.sym] = Sym_Id(res_args[i]) if res_args != nil else 0
+			l.sym_handle[p.sym] = handle_args[i] if handle_args != nil else ABSENT_HANDLE_REF
 			continue
 		}
 		n := cc(l, t)
@@ -1955,6 +1996,20 @@ VM_BINOPS := #partial [Token_Kind][Base]VM_Op {
 // ---- calls ------------------------------------------------------------------------------
 
 @(private)
+lower_handle_ref :: proc(l: ^Lower, id: Expr_Id) -> Oplat_Handle_Ref {
+	if ref, ok := l.checked.oplat_handle_exprs[id]; ok {
+		if ref.ptr_sym == 0 && ref.sym != 0 && l.u.syms[ref.sym].storage == .Param {
+			return l.sym_handle[ref.sym]
+		}
+		return ref
+	}
+	if s := l.u.exprs[id].sym; s != 0 {
+		return l.sym_handle[s]
+	}
+	return ABSENT_HANDLE_REF
+}
+
+@(private)
 lower_user_call :: proc(l: ^Lower, id: Expr_Id) -> Val {
 	u := l.u
 	f := u.exprs[id].func
@@ -1968,6 +2023,7 @@ lower_user_call :: proc(l: ^Lower, id: Expr_Id) -> Val {
 	buf_lvs := make([]VM_Buf_LV, len(args), context.temp_allocator)
 	is_buf_lv := make([]bool, len(args), context.temp_allocator)
 	res_args := make([]i32, len(args), context.temp_allocator)
+	handle_args := make([]Oplat_Handle_Ref, len(args), context.temp_allocator)
 	any_arg_writes := false
 	for a in args {
 		if may_write(u, a) {
@@ -1983,7 +2039,7 @@ lower_user_call :: proc(l: ^Lower, id: Expr_Id) -> Val {
 		case t.base == .Image:
 			res_args[i] = l.sym_img[u.exprs[args[i]].sym]
 		case is_handle(t):
-			res_args[i] = i32(l.sym_handle[u.exprs[args[i]].sym])
+			handle_args[i] = lower_handle_ref(l, args[i])
 		case p.qual == .In:
 			mark := l.next_slot
 			v := lower_expr(l, args[i])
@@ -2017,7 +2073,7 @@ lower_user_call :: proc(l: ^Lower, id: Expr_Id) -> Val {
 			}
 		}
 	}
-	return inline_call(l, f, vals, lvs, res_args, buf_lvs, is_buf_lv)
+	return inline_call(l, f, vals, lvs, res_args, buf_lvs, is_buf_lv, handle_args)
 }
 
 // Components of `v` converted to `base`, as slots.
@@ -2823,9 +2879,9 @@ pack_slots :: proc(p: ^Program, blocks: []Slots) {
 }
 
 @(private)
-find_oplat_channel :: proc(c: ^Checked, tex_sym, smp_sym: Sym_Id) -> int {
+find_oplat_channel :: proc(c: ^Checked, tex_ref, smp_ref: Oplat_Handle_Ref) -> int {
 	for ch, i in c.oplat_channels {
-		if ch.tex_sym == tex_sym && ch.smp_sym == smp_sym {
+		if ch.tex == tex_ref && ch.smp == smp_ref {
 			return i
 		}
 	}
@@ -2851,6 +2907,10 @@ lower_builtin :: proc(l: ^Lower, id: Expr_Id) -> Val {
 		return lower_atomic(l, b, t, argx)
 	}
 	vals := make([]Val, len(argx), context.temp_allocator)
+	arg_handles := make([]Oplat_Handle_Ref, len(argx), context.temp_allocator)
+	for &ah in arg_handles {
+		ah = ABSENT_HANDLE_REF
+	}
 	for a, i in argx {
 		at := expr_type(u, a)
 		if at.base == .Sampler {
@@ -2860,7 +2920,8 @@ lower_builtin :: proc(l: ^Lower, id: Expr_Id) -> Val {
 		} else if at.base == .Image {
 			vals[i] = {l.sym_img[u.exprs[a].sym], at}
 		} else if is_handle(at) {
-			vals[i] = {i32(l.sym_handle[u.exprs[a].sym]), at}
+			arg_handles[i] = lower_handle_ref(l, a)
+			vals[i] = {0, at}
 		} else {
 			mark := l.next_slot
 			v := lower_expr(l, a)
@@ -2917,7 +2978,7 @@ lower_builtin :: proc(l: ^Lower, id: Expr_Id) -> Val {
 		return {vals[0].slot, t}
 	case .Texture_Lod:
 		if at.base == .Texture {
-			ch := find_oplat_channel(l.checked, Sym_Id(vals[0].slot), Sym_Id(vals[1].slot))
+			ch := find_oplat_channel(l.checked, arg_handles[0], arg_handles[1])
 			emit(l, .Texture, n = cc(l, vals[2].t), k = ch, dst = s, a = vals[2].slot, b = vals[3].slot)
 		} else {
 			emit(l, .Texture, n = cc(l, vals[1].t), k = int(vals[0].slot), dst = s, a = vals[1].slot, b = vals[2].slot)
@@ -2926,18 +2987,18 @@ lower_builtin :: proc(l: ^Lower, id: Expr_Id) -> Val {
 		// n: 3 for a sampler2DArray's, its layer at a + 2. An int lod and
 		// a uint one are the same bits: a negative int is out of range as
 		// a huge uint.
-		ch := find_oplat_channel(l.checked, Sym_Id(vals[0].slot), 0) if at.base == .Texture else int(vals[0].slot)
+		ch := find_oplat_channel(l.checked, arg_handles[0], ABSENT_HANDLE_REF) if at.base == .Texture else int(vals[0].slot)
 		emit(l, .Texel_Fetch, n = cc(l, vals[1].t), k = ch, d = i32(PROFILE_RULES[u.profile].flip_y), dst = s, a = vals[1].slot, b = vals[2].slot)
 	case .Texture:
 		if at.base == .Texture {
-			ch := find_oplat_channel(l.checked, Sym_Id(vals[0].slot), Sym_Id(vals[1].slot))
+			ch := find_oplat_channel(l.checked, arg_handles[0], arg_handles[1])
 			emit(l, .Texture_Bias, n = cc(l, vals[2].t), k = ch, dst = s, a = vals[2].slot, b = vals[3].slot)
 		} else {
 			emit(l, .Texture_Bias, n = cc(l, vals[1].t), k = int(vals[0].slot), dst = s, a = vals[1].slot, b = vals[2].slot)
 		}
 	case .Texture_Size:
 		// d: the lod is a uint (a bound channel clamps it unsigned).
-		ch := find_oplat_channel(l.checked, Sym_Id(vals[0].slot), 0) if at.base == .Texture else int(vals[0].slot)
+		ch := find_oplat_channel(l.checked, arg_handles[0], ABSENT_HANDLE_REF) if at.base == .Texture else int(vals[0].slot)
 		emit(l, .Texture_Size, n = n, k = ch, d = i32(vals[1].t.base == .Uint), dst = s, a = vals[1].slot)
 	case .Image_Load:
 		emit(l, .Image_Load, n = 4, k = int(vals[0].slot), dst = s, a = vals[1].slot)
@@ -2948,7 +3009,7 @@ lower_builtin :: proc(l: ^Lower, id: Expr_Id) -> Val {
 		// picks it from the quad's: half the log2 of the longer one's
 		// squared length.
 		// Each step its own temporary, as everywhere: one writer each.
-		ch := find_oplat_channel(l.checked, Sym_Id(vals[0].slot), Sym_Id(vals[1].slot)) if at.base == .Texture else int(vals[0].slot)
+		ch := find_oplat_channel(l.checked, arg_handles[0], arg_handles[1]) if at.base == .Texture else int(vals[0].slot)
 		uv_v := vals[2] if at.base == .Texture else vals[1]
 		dx_v := vals[3] if at.base == .Texture else vals[2]
 		dy_v := vals[4] if at.base == .Texture else vals[3]

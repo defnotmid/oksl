@@ -760,6 +760,13 @@ run_targets :: proc(p: ^Program, uniforms: []u8, width, height: int, targets: []
 @(private)
 Reg :: [LANES]u32
 
+// A bound buffer as the JIT reads it: its words and their count (at most 2^32).
+@(private)
+Jit_Buf :: struct {
+	ptr: [^]u32,
+	len: uint,
+}
+
 // Working memory for running programs (registers and masks). A Program is
 // only read while it runs, so threads may run one at once, each with its
 // own Scratch; it grows to the largest program it has run and is reused,
@@ -772,9 +779,11 @@ Scratch :: struct {
 	resolved_bufs:  [dynamic][]u32,
 	resolved_chans: [dynamic]Channel_Image,
 	resolved_imgs:  [dynamic]Storage_Image,
+	jit_bufs:       [dynamic]Jit_Buf, // the JIT's table of the bound buffers
 }
 
 scratch_destroy :: proc(s: ^Scratch) {
+	delete(s.jit_bufs)
 	delete(s.regs)
 	delete(s.masks)
 	delete(s.shared)
@@ -782,6 +791,36 @@ scratch_destroy :: proc(s: ^Scratch) {
 	delete(s.resolved_bufs)
 	delete(s.resolved_chans)
 	delete(s.resolved_imgs)
+}
+
+read_oplat_handle :: proc(uniforms: []u8, spans: []Gpu_Span, h: Oplat_Handle_Bind) -> (u32, bool) {
+	if h.offset < 0 {
+		return 0, false
+	}
+	if h.ptr_offset < 0 {
+		if int(h.offset) + 4 > len(uniforms) {
+			return 0, false
+		}
+		return intrinsics.unaligned_load((^u32)(&uniforms[h.offset])), true
+	}
+	if int(h.ptr_offset) + 8 > len(uniforms) {
+		return 0, true
+	}
+	ptr := intrinsics.unaligned_load((^u64)(&uniforms[h.ptr_offset]))
+	for sp in spans {
+		if len(sp.bytes) == 0 || ptr < sp.base {
+			continue
+		}
+		rel := ptr - sp.base
+		if rel < u64(len(sp.bytes)) {
+			total := rel + u64(h.offset)
+			if total + 4 <= u64(len(sp.bytes)) {
+				return intrinsics.unaligned_load((^u32)(&sp.bytes[total])), true
+			}
+			break
+		}
+	}
+	return 0, true
 }
 
 // Resolves 64-bit push-block pointer fields from `opts.spans` and texture/sampler
@@ -834,10 +873,10 @@ resolve_run_buffers :: proc(p: ^Program, uniforms: []u8, scratch: ^Scratch, opts
 		}
 		for ch, i in p.oplat_channels {
 			scratch.resolved_chans[i] = oplat_empty_channel()
-			if ch.tex_offset < 0 || int(ch.tex_offset) + 4 > len(uniforms) {
+			tex_h, has_tex := read_oplat_handle(uniforms, opts.spans, ch.tex)
+			if !has_tex {
 				continue
 			}
-			tex_h := intrinsics.unaligned_load((^u32)(&uniforms[ch.tex_offset]))
 			tex_idx := int(tex_h & 0xFFFF)
 			if tex_idx >= len(opts.textures) || !channel_bound(opts.textures[tex_idx]) {
 				continue
@@ -845,11 +884,7 @@ resolve_run_buffers :: proc(p: ^Program, uniforms: []u8, scratch: ^Scratch, opts
 			im := opts.textures[tex_idx]
 			im.filter = .Nearest
 			im.wrap = {.Clamp, .Clamp}
-			if ch.smp_offset >= 0 {
-				if int(ch.smp_offset) + 4 > len(uniforms) {
-					continue
-				}
-				smp_h := intrinsics.unaligned_load((^u32)(&uniforms[ch.smp_offset]))
+			if smp_h, has_smp := read_oplat_handle(uniforms, opts.spans, ch.smp); has_smp {
 				smp_idx := int(smp_h & 0xFFFF)
 				if smp_idx >= len(opts.samplers) {
 					continue

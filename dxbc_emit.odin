@@ -870,19 +870,24 @@ dx_buf_lvalue :: proc(d: ^Dx, p: Buf_Path) -> Dx_LV {
 	u := d.u
 	base := dx_scalar_temp(d)
 	dx_ins2(&d.code, .Imul, dx_null(), base, 1, dx_comp(dx_expr(d, p.elem_idx), 0), dx_imm(u32(p.stride_words)))
-	if p.dyn_comp != 0 {
+	for dyn in p.dyns {
 		c := dx_scalar_temp(d)
-		dx_ins(&d.code, .Imax, 0, c, 1, dx_comp(dx_expr(d, p.dyn_comp), 0), dx_imm(0))
-		dx_ins(&d.code, .Imin, 0, c, 1, c, dx_imm_i(i32(p.dyn_rows - 1)))
-		if p.dyn_swz_len > 0 {
+		dx_ins(&d.code, .Imax, 0, c, 1, dx_comp(dx_expr(d, dyn.expr), 0), dx_imm(0))
+		dx_ins(&d.code, .Imin, 0, c, 1, c, dx_imm_i(i32(dyn.limit - 1)))
+		if dyn.swz_len > 0 {
 			mapped := dx_scalar_temp(d)
 			k := dx_scalar_temp(d)
-			dx_ins(&d.code, .Mov, 0, mapped, 1, dx_imm(u32(p.dyn_swz[0])))
-			for j in 1 ..< p.dyn_rows {
+			dx_ins(&d.code, .Mov, 0, mapped, 1, dx_imm(u32(dyn.swz[0])))
+			for j in 1 ..< dyn.limit {
 				dx_ins(&d.code, .Ieq, 0, k, 1, c, dx_imm(u32(j)))
-				dx_ins(&d.code, .Movc, 0, mapped, 1, k, dx_imm(u32(p.dyn_swz[j])), mapped)
+				dx_ins(&d.code, .Movc, 0, mapped, 1, k, dx_imm(u32(dyn.swz[j])), mapped)
 			}
 			c = mapped
+		}
+		if dyn.stride != 1 {
+			scaled := dx_scalar_temp(d)
+			dx_ins2(&d.code, .Imul, dx_null(), scaled, 1, c, dx_imm(u32(dyn.stride)))
+			c = scaled
 		}
 		dx_ins(&d.code, .Iadd, 0, base, 1, base, c)
 	}

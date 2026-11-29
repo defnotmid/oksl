@@ -296,7 +296,7 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   order since every buffer is `readonly`. Word addresses are 32-bit (they
   wrap) on every backend; a read past the buffer gives 0 on the CPU and is
   undefined on the GPU (Metal reads past it).
-- **Oplat layout (rung 4):** `Options.layout = .Oplat` targets Vulkan 1.3
+- **Oplat layout:** `Options.layout = .Oplat` targets Vulkan 1.3
   (`SPIR-V 1.6`, `PhysicalStorageBuffer64` addressing model with
   `PhysicalStorageBufferAddresses`, `RuntimeDescriptorArray`, `PushConstant`
   block, `OpTerminateInvocation` for `discard`) and Metal 3.0 (`[[buffer(0)]]`
@@ -310,41 +310,61 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   DXBC are rejected under `.Oplat`.
   GLSL shaders declare `push Name { ... } inst;` (optional instance name) with
   value fields (32-bit scalars/vectors, `mat2`, `mat3`, `mat4`, structs of
-  those, and fixed arrays of non-matrix values), buffer pointer fields (`T*`,
-  8 bytes, align 8; `readonly` in graphics stages, and `readonly`, read-write,
-  or `writeonly` in compute shaders; `T` is any 32-bit float/int/uint scalar,
-  vector, or struct of those and their fixed arrays; indexed only via `p[i]`
-  with `int`/`uint`, no pointer arithmetic/assignment/passing; compute shaders
-  also support all eight `atomic*` ops on `int`/`uint` fields through read-write
-  pointers), opaque handle fields (`texture2D`, `texture2DArray`, `sampler`:
-  4 bytes, align 4), and in compute shaders **storage image handles**
+  those, and fixed arrays of those including square matrices), buffer pointer
+  fields (`T*`, 8 bytes, align 8; `readonly` in graphics stages, and `readonly`,
+  read-write, or `writeonly` in compute shaders; `T` is any 32-bit
+  float/int/uint scalar, vector, square matrix, or struct of those, their fixed
+  arrays including square matrices, and `texture2D`/`texture2DArray`/`sampler`
+  handles; indexed only via `p[i]` with `int`/`uint`, no pointer
+  arithmetic/assignment/passing; compute shaders also support all eight
+  `atomic*` ops on `int`/`uint` fields through read-write pointers), opaque
+  handle fields (`texture2D`, `texture2DArray`, `sampler`: 4 bytes, align 4),
+  and in compute shaders **storage image handles**
   (`layout(<fmt>) [writeonly] image2D/uimage2D/iimage2D`: 4 bytes, align 4, for
   `rgba8`, `rgba16f`, `rgba32f`, `r32f`, `r32ui`, and `r32i`, supporting
   `imageStore`, `imageLoad` on read-write images, `imageSize`, and passing to
   `in` helper parameters). Upper 16 bits of all handles are reserved for
-  generation tags and masked with `& 0xFFFF`. Texture handles may be passed as
-  `in` helper function parameters (`sampler2D` in Shadertoy helpers,
+  generation tags and masked with `& 0xFFFF`. Texture and sampler handles may
+  also live inside pointee structs and fixed arrays inside them (4 bytes,
+  align 4 in Odin layout; e.g. `d.mat[0].albedo`, `d.draw[0].tex[3]`) when
+  read at constant element indices (run-time element indices and copying a
+  handle-bearing struct into a value/variable/write are diagnosed; storage
+  images and pointers remain push-only). Texture/sampler handles may be passed
+  as `in` helper function parameters (`sampler2D` in Shadertoy helpers,
   `texture2D`/`texture2DArray`/`sampler` in GLSL helpers), must not be stored in
-  locals, structs, or arrays, and support `texture`, `textureLod`,
+  locals or bare arrays, and support `texture`, `textureLod`,
   `textureGrad` (takes explicit sampler handle as arg 2), `texelFetch`, and
-  `textureSize` in graphics and compute stages. `Module.push` reflects each
-  field (`Value`, `Pointer`, `Texture`, `Sampler`, or `Image` with format and
-  `readonly`/`writeonly` flags) and `Module.structs` reflects pointee and
-  value structs with Odin offsets (`okslc --oplat --odin-asserts` prints Odin
+  `textureSize` in graphics and compute stages (with the x86/arm64 JIT binding
+  buffer pointers via a per-run table without a 4-buffer fast-path cap).
+  `Module.push` reflects each field (`Value`, `Pointer`, `Texture`, `Sampler`,
+  or `Image` with format and `readonly`/`writeonly` flags) and
+  `Module.structs` reflects pointee (including handle members) and value
+  structs with Odin offsets (`okslc --oplat --odin-asserts` prints Odin
   `#assert` lines, plus `#assert(<Block>_GROUP_SIZE == [3]u32{x, y, z})` for
   compute modules). `compile_pipeline` checks that vertex and fragment stages
   declare identical push blocks.
-  Sources without a push block that use uniforms or channels (Shadertoy, SkSL,
-  or plain GLSL with loose uniforms/`uniform sampler2D`) follow the **fixed rule**:
-  oksl synthesizes `push Oksl_Push { readonly Oksl_Uniforms* u; ... }` starting
-  with `u` (8 B, align 8) pointing at an Odin-layout `Oksl_Uniforms` record
-  (for Shadertoy and SkSL, built-ins at `ODIN_OFFSET_USER = 128` bytes
-  followed by user uniforms in declaration order; for plain GLSL, user
-  uniforms from offset `0`), reflected in `Module.uniforms` and
-  `--odin-asserts`. Shadertoy always appends all four `(iChannelN_tex,
-  iChannelN_smp)` handle pairs (40 B total `Oksl_Push`), while SkSL and plain
-  GLSL append one `(<name>_tex, <name>_smp)` pair per declared child shader or
-  `uniform sampler2D` / `sampler2DArray` in declaration order.
+  Sources without a push block follow the **fixed rule** (and must not pass
+  `Options.taps`): plain GLSL with neither loose uniforms nor channels emits an
+  empty push block (`block_size == 0`, no descriptors); otherwise oksl
+  synthesizes `push Oksl_Push { readonly Oksl_Uniforms* u; ... }` starting with
+  `u` (8 bytes, align 8) pointing at an Odin-layout `Oksl_Uniforms` record
+  reflected in `Module.uniforms` and `okslc --oplat --odin-asserts`. For
+  Shadertoy and SkSL, `Oksl_Uniforms` begins with the built-ins in `INPUTS`
+  order (`ODIN_OFFSET_USER = 128` bytes total), followed by user uniforms in
+  declaration order; for plain GLSL, user uniforms start at offset `0` (and
+  built-ins are absent unless accessed). `bool` and matrix uniforms in
+  fixed-rule records are rejected (`Push_Bool`, `Oplat_Record_Type`). After
+  `u`, Shadertoy always appends all four `(iChannelN_tex, iChannelN_smp)`
+  handle pairs (40 bytes total `Oksl_Push`; unset or empty channels read 1x1
+  zero RGBA8), while SkSL and plain GLSL append one `(<name>_tex, <name>_smp)`
+  pair per declared child shader or `uniform sampler2D` / `sampler2DArray` in
+  declaration order. Under the fixed rule, Shadertoy and SkSL fragments read
+  `vec2 uv` at `layout(location = 0)` ranging `0..1` from the top-left of the
+  viewport (so a paired vertex shader must output `uv` at location `0`), and
+  compute `coord = uv * iResolution.xy` (`iResolution` sets coordinate units;
+  SkSL `coord` keeps top-left origin while Shadertoy `fragCoord` has bottom-left
+  origin); plain GLSL fragment shaders read only the `in` attributes they
+  declare.
   On Vulkan, shaders using textures, storage images, or samplers emit
   `OpTypeRuntimeArray` descriptor tables at set 0 binding 0 (`texture2D` /
   `texture2DArray`), binding 1 (aliased storage images per format/access), and
@@ -353,9 +373,8 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   atomics (`imageAtomic*`), `image2DArray`, format-less storage image declarations
   in push blocks, storage images or writable pointers in vertex/fragment stages,
   integer textures (`itexture2D`/`utexture2D`), `textureProj`/`textureOffset`/etc.,
-  `uniform image2D`/`buffer` globals alongside or under `.Oplat`, and `bool`/matrix
-  uniforms in fixed-rule records are diagnosed; plain GLSL with no uniforms or
-  samplers gets an empty block.
+  and `uniform image2D`/`buffer` globals alongside or under `.Oplat` are
+  diagnosed.
   On the CPU under `.Oplat`, pass the push block's bytes as `uniforms`, GPU
   memory mappings as `Run_Options.spans` (`Gpu_Span{base, bytes}` with
   4-byte-aligned `bytes`), texture/sampler tables as `Run_Options.textures`
@@ -1245,6 +1264,7 @@ odin run tools/okslc -- --oplat --odin-asserts a.frag # Layout.Oplat compile + O
 odin run tools/cpu_render -- shader.sksl out.png    # CPU render
 odin run tools/golden -- snapshot ref                # before a refactor: ~95k generated cases + every shader
 odin run tools/golden -- compare ref out             # after (snapshot out first): what changed, by kind
+odin run tools/vk_push                               # headless Vulkan 1.3 Oplat parity against the CPU VM
 odin check . -no-entry-point -target:darwin_arm64
 ```
 
