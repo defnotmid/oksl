@@ -212,7 +212,13 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   vectors, integer ones `flat` (`smooth` and `centroid` are accepted);
   outputs are float, int or uint scalars or vectors, at locations 0..7.
   `Module.stage_inputs` / `stage_outputs` reflect them (name, type,
-  location, flat).
+  location, flat). For fragment modules (from both `compile` and
+  `compile_pipeline`, when the CPU program is built), `stage_inputs`
+  lists only the inputs the program actually reads (including through
+  derivatives, implicit-LOD sampling, interpolation qualifiers and
+  built-ins), preserving each surviving input's original `location` and
+  `offset`; `varying_floats`, vertex `stage_inputs`, every
+  `stage_outputs`, `push`, and the SPIR-V / MSL outputs remain unchanged.
 - **gl_FragCoord:** the fragment's window position, origin top-left
   (Vulkan's and Metal's), pixel centres at .5. **gl_FrontFacing:** whether
   the triangle faces the camera. **gl_VertexID** (vertex shaders): the

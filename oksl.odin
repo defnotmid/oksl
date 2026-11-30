@@ -511,6 +511,19 @@ module_emit :: proc(m: ^Module, u: ^Unit, c: ^Checked, options: Options) {
 	m.stage_outputs = outputs[:]
 	if !options.no_cpu {
 		m.program = build_program(u, c)
+		if u.stage == .Fragment {
+			kept := 0
+			for in_ in m.stage_inputs {
+				for pv in m.program.inputs {
+					if pv.kind == .Stage_In && int(pv.location) == in_.location {
+						m.stage_inputs[kept] = in_
+						kept += 1
+						break
+					}
+				}
+			}
+			m.stage_inputs = m.stage_inputs[:kept]
+		}
 	}
 	if u.layout == .Oplat && (!options.no_spirv || !options.no_msl) {
 		inline_oplat_ptr_helpers(u, c)

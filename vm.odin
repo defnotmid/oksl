@@ -532,9 +532,12 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 	p.num_masks = int(l.next_mask)
 	p.consts = l.const_list[:]
 	p.fills = l.fills[:]
-	trim_buffer_loads(&p, l.blocks[:])
-	hoist_uniform(&p)
-	pack_slots(&p, l.blocks[:])
+	dce_program(&p, l.blocks[:])
+	prune_program_io(&p, l.blocks[:])
+	hoist_uniform(&p, l.blocks[:])
+	new_blocks := rebuild_blocks(&p, l.blocks[:])
+	defer delete(new_blocks, runtime.default_allocator())
+	pack_slots(&p, new_blocks)
 	jit_compile(&p)
 	return p
 }
@@ -2406,7 +2409,7 @@ instr_slots :: proc(in_: Instr) -> (writes: Slots, reads: [4]Slots, pure: bool) 
 // loop or a branch gives what it gave there. Jumps in the rest are
 // renumbered.
 @(private)
-hoist_uniform :: proc(p: ^Program) {
+hoist_uniform :: proc(p: ^Program, blocks: []Slots = nil) {
 	// Writers per register, 2 for many: the run's constants, uniforms and
 	// inputs, and every instruction.
 	writers := make([]u8, p.num_slots, context.temp_allocator)
@@ -2424,7 +2427,25 @@ hoist_uniform :: proc(p: ^Program) {
 	for v in p.inputs {
 		add(writers, {v.slot, v.n})
 	}
+	block_of: []i32
+	if len(blocks) > 0 {
+		for in_ in p.code {
+			if in_.op == .Store_Dyn {
+				block_of = make([]i32, p.num_slots, context.temp_allocator)
+				for b, bi in blocks {
+					for k in 0 ..< b.n {
+						block_of[b.start + k] = i32(bi)
+					}
+				}
+				break
+			}
+		}
+	}
 	for in_ in p.code {
+		if in_.op == .Store_Dyn && len(block_of) > 0 {
+			add(writers, blocks[block_of[in_.dst]])
+			continue
+		}
 		w, _, _ := instr_slots(in_)
 		add(writers, w)
 	}
@@ -2489,18 +2510,235 @@ hoist_uniform :: proc(p: ^Program) {
 	p.init_len = count
 }
 
-// Shrinks each Load_Buf to the [lo, hi] component span the program actually
-// reads (e.g. `P(10).w`, `members.rows[i].clip`), dropping unread loads.
 @(private)
-trim_buffer_loads :: proc(p: ^Program, blocks: []Slots) {
-	has_load := false
-	for in_ in p.code {
-		if in_.op == .Load_Buf {
-			has_load = true
-			break
+dce_set :: #force_inline proc(bits: []u64, slot: i32) {
+	u := uint(slot)
+	bits[u >> 6] |= u64(1) << (u & 63)
+}
+
+@(private)
+dce_clear :: #force_inline proc(bits: []u64, slot: i32) {
+	u := uint(slot)
+	bits[u >> 6] &~= u64(1) << (u & 63)
+}
+
+@(private)
+dce_test :: #force_inline proc(bits: []u64, slot: i32) -> bool {
+	u := uint(slot)
+	return (bits[u >> 6] & (u64(1) << (u & 63))) != 0
+}
+
+@(private)
+dce_set_range :: #force_inline proc(bits: []u64, s: Slots) {
+	for i in s.start ..< s.start + s.n {
+		dce_set(bits, i)
+	}
+}
+
+@(private)
+dce_clear_range :: #force_inline proc(bits: []u64, s: Slots) {
+	for i in s.start ..< s.start + s.n {
+		dce_clear(bits, i)
+	}
+}
+
+@(private)
+dce_any_live :: #force_inline proc(bits: []u64, s: Slots) -> bool {
+	for i in s.start ..< s.start + s.n {
+		if dce_test(bits, i) {
+			return true
 		}
 	}
-	if !has_load || p.num_slots == 0 {
+	return false
+}
+
+@(private)
+Comp_Mask :: [4]u64
+
+@(private)
+comp_get :: #force_inline proc(m: Comp_Mask, k: int) -> bool {
+	return (m[uint(k) >> 6] & (u64(1) << (uint(k) & 63))) != 0
+}
+
+@(private)
+comp_set :: #force_inline proc(m: ^Comp_Mask, k: int) {
+	m[uint(k) >> 6] |= u64(1) << (uint(k) & 63)
+}
+
+// Returns the slots written and read by `in_` for operations that do not
+// split componentwise or access dynamically indexed blocks.
+@(private)
+instr_whole_rw :: proc(in_: Instr) -> (writes: Slots, reads: [4]Slots) {
+	n := i32(in_.n)
+	#partial switch in_.op {
+	case .Deriv_X, .Deriv_Y, .Fwidth:
+		return {in_.dst, n}, {{in_.a, n}, {}, {}, {}}
+	case .Image_Load:
+		return {in_.dst, 4}, {{in_.a, 2}, {}, {}, {}}
+	case .Load_Shared:
+		if in_.k != 0 {
+			reads[0] = {in_.a, 1}
+		}
+		return {in_.dst, n}, reads
+	}
+	w, r, _ := instr_slots(in_)
+	return w, r
+}
+
+// Backward transfer for a single instruction during dead-code elimination.
+@(private)
+dce_transfer :: proc(in_: Instr, live: []u64, block_of: []i32, blocks: []Slots) -> (keep: bool, split: Comp_Mask) {
+	n := i32(in_.n)
+	#partial switch in_.op {
+	case .Nop:
+		return false, {}
+	case .Barrier, .Mask_Copy, .Mask_Restore, .Mask_Or, .Mask_Clear, .Mask_Kill, .Jump, .Jump_If_None:
+		return true, {}
+	case .Mask_Cond:
+		dce_set(live, in_.b)
+		return true, {}
+	case .Store_Buf:
+		dce_set(live, in_.a)
+		dce_set_range(live, {in_.b, n})
+		return true, {}
+	case .Image_Store:
+		dce_set_range(live, {in_.a, 2})
+		dce_set_range(live, {in_.b, 4})
+		return true, {}
+	case .Store_Shared:
+		dce_set_range(live, {in_.a, n})
+		if in_.k != 0 {
+			dce_set(live, in_.b)
+		}
+		return true, {}
+	case .Atomic_Shared, .Atomic_Buf:
+		dce_clear(live, in_.dst)
+		dce_set(live, in_.a)
+		dce_set(live, in_.b)
+		dce_set(live, in_.c)
+		return true, {}
+	case .Texture, .Texture_Bias, .Texel_Fetch:
+		dce_clear_range(live, {in_.dst, 4})
+		dce_set_range(live, {in_.a, n})
+		dce_set(live, in_.b)
+		return true, {}
+	case .Mov:
+		for k in 0 ..< int(in_.n) {
+			if dce_test(live, in_.dst + i32(k)) {
+				comp_set(&split, k)
+			}
+		}
+		if split == {} {
+			return false, {}
+		}
+		for k in 0 ..< int(in_.n) {
+			if comp_get(split, k) {
+				dce_clear(live, in_.dst + i32(k))
+			}
+		}
+		for k in 0 ..< int(in_.n) {
+			if comp_get(split, k) {
+				dce_set(live, in_.a + i32(k))
+			}
+		}
+		return true, split
+	case .Gather:
+		ops := [4]i32{in_.a, in_.b, in_.c, in_.d}
+		for k in 0 ..< int(in_.n) {
+			if dce_test(live, in_.dst + i32(k)) {
+				comp_set(&split, k)
+			}
+		}
+		if split == {} {
+			return false, {}
+		}
+		for k in 0 ..< int(in_.n) {
+			if comp_get(split, k) {
+				dce_clear(live, in_.dst + i32(k))
+			}
+		}
+		for k in 0 ..< int(in_.n) {
+			if comp_get(split, k) {
+				dce_set(live, ops[k])
+			}
+		}
+		return true, split
+	case .Splat, .Load_Buf:
+		for k in 0 ..< int(in_.n) {
+			if dce_test(live, in_.dst + i32(k)) {
+				comp_set(&split, k)
+			}
+		}
+		if split == {} {
+			return false, {}
+		}
+		for k in 0 ..< int(in_.n) {
+			if comp_get(split, k) {
+				dce_clear(live, in_.dst + i32(k))
+			}
+		}
+		dce_set(live, in_.a)
+		return true, split
+	case .Store:
+		for k in 0 ..< int(in_.n) {
+			if dce_test(live, in_.dst + i32(k)) {
+				comp_set(&split, k)
+			}
+		}
+		if split == {} {
+			return false, {}
+		}
+		for k in 0 ..< int(in_.n) {
+			if comp_get(split, k) {
+				dce_set(live, in_.a + i32(k))
+			}
+		}
+		return true, split
+	case .Store_Zero:
+		for k in 0 ..< int(in_.n) {
+			if dce_test(live, in_.dst + i32(k)) {
+				comp_set(&split, k)
+			}
+		}
+		return split != {}, split
+	case .Load_Dyn:
+		if !dce_any_live(live, {in_.dst, n}) {
+			return false, {}
+		}
+		dce_clear_range(live, {in_.dst, n})
+		dce_set_range(live, blocks[block_of[in_.a]])
+		dce_set(live, in_.b)
+		return true, {}
+	case .Store_Dyn:
+		blk := blocks[block_of[in_.dst]]
+		if !dce_any_live(live, blk) {
+			return false, {}
+		}
+		dce_set_range(live, {in_.a, n})
+		dce_set(live, in_.b)
+		return true, {}
+	}
+	w, reads := instr_whole_rw(in_)
+	if !dce_any_live(live, w) {
+		return false, {}
+	}
+	dce_clear_range(live, w)
+	for r in reads {
+		if r.n > 0 {
+			dce_set_range(live, r)
+		}
+	}
+	return true, {}
+}
+
+// Backward-liveness dead-code elimination across the CFG: removes dead
+// computations, splits componentwise copies/stores/gathers to only their live
+// components, and trims Load_Buf spans to [lo, hi] of live components while
+// preserving side effects, derivatives, samplers and dynamic array blocks.
+@(private)
+dce_program :: proc(p: ^Program, blocks: []Slots) {
+	n_code := len(p.code)
+	if n_code == 0 || p.num_slots == 0 {
 		return
 	}
 	heap := runtime.default_allocator()
@@ -2511,107 +2749,411 @@ trim_buffer_loads :: proc(p: ^Program, blocks: []Slots) {
 			block_of[b.start + k] = i32(bi)
 		}
 	}
-	used := make([]bool, p.num_slots, heap)
-	defer delete(used, heap)
+
+	bb_start := make([]bool, n_code + 1, heap)
+	defer delete(bb_start, heap)
+	bb_start[0] = true
+	for in_, pc in p.code {
+		if in_.op == .Jump || in_.op == .Jump_If_None {
+			if in_.a >= 0 && int(in_.a) <= n_code {
+				bb_start[in_.a] = true
+			}
+			if pc + 1 < n_code {
+				bb_start[pc + 1] = true
+			}
+		}
+	}
+
+	pc_to_bb := make([]i32, n_code + 1, heap)
+	defer delete(pc_to_bb, heap)
+	n_bb := 0
+	for pc in 0 ..< n_code {
+		if bb_start[pc] {
+			n_bb += 1
+		}
+		pc_to_bb[pc] = i32(n_bb - 1)
+	}
+	exit_bb := i32(n_bb)
+	pc_to_bb[n_code] = exit_bb
+
+	bb_meta := make([][4]i32, n_bb, heap)
+	defer delete(bb_meta, heap)
+	bi := 0
+	for pc := 0; pc < n_code; {
+		end := pc + 1
+		for end < n_code && !bb_start[end] {
+			end += 1
+		}
+		last := p.code[end - 1]
+		s0 := i32(bi + 1)
+		s1 := i32(-1)
+		#partial switch last.op {
+		case .Jump:
+			s0 = pc_to_bb[last.a] if last.a >= 0 && int(last.a) <= n_code else exit_bb
+		case .Jump_If_None:
+			s1 = pc_to_bb[last.a] if last.a >= 0 && int(last.a) <= n_code else exit_bb
+		}
+		bb_meta[bi] = {i32(pc), i32(end), s0, s1}
+		bi += 1
+		pc = end
+	}
+
+	n_words := (p.num_slots + 63) / 64
+	live_in := make([]u64, (n_bb + 1) * n_words, heap)
+	defer delete(live_in, heap)
+	live := make([]u64, n_words, heap)
+	defer delete(live, heap)
+
+	exit_in := live_in[n_bb * n_words:]
+	for v in p.outputs {
+		dce_set_range(exit_in, {v.slot, v.n})
+	}
+
+	for {
+		changed := false
+		for b := n_bb - 1; b >= 0; b -= 1 {
+			s0, s1 := int(bb_meta[b][2]), int(bb_meta[b][3])
+			s0_base := s0 * n_words
+			if s1 >= 0 {
+				s1_base := s1 * n_words
+				for w in 0 ..< n_words {
+					live[w] = live_in[s0_base + w] | live_in[s1_base + w]
+				}
+			} else {
+				copy(live, live_in[s0_base : s0_base + n_words])
+			}
+			first, end := int(bb_meta[b][0]), int(bb_meta[b][1])
+			for pc := end - 1; pc >= first; pc -= 1 {
+				_, _ = dce_transfer(p.code[pc], live, block_of, blocks)
+			}
+			base := b * n_words
+			for w in 0 ..< n_words {
+				if live[w] != live_in[base + w] {
+					live_in[base + w] = live[w]
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	keep := make([]bool, n_code, heap)
+	defer delete(keep, heap)
+	splits := make([]Comp_Mask, n_code, heap)
+	defer delete(splits, heap)
+	changed := false
+	for b in 0 ..< n_bb {
+		s0, s1 := int(bb_meta[b][2]), int(bb_meta[b][3])
+		s0_base := s0 * n_words
+		if s1 >= 0 {
+			s1_base := s1 * n_words
+			for w in 0 ..< n_words {
+				live[w] = live_in[s0_base + w] | live_in[s1_base + w]
+			}
+		} else {
+			copy(live, live_in[s0_base : s0_base + n_words])
+		}
+		first, end := int(bb_meta[b][0]), int(bb_meta[b][1])
+		for pc := end - 1; pc >= first; pc -= 1 {
+			k, sp := dce_transfer(p.code[pc], live, block_of, blocks)
+			keep[pc] = k
+			splits[pc] = sp
+			if !k {
+				changed = true
+			} else if p.code[pc].op == .Mov || p.code[pc].op == .Gather || p.code[pc].op == .Splat || p.code[pc].op == .Load_Buf || p.code[pc].op == .Store || p.code[pc].op == .Store_Zero {
+				for c in 0 ..< int(p.code[pc].n) {
+					if !comp_get(sp, c) {
+						changed = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if !changed {
+		return
+	}
+
+	new_code := make([dynamic]Instr, 0, n_code, heap)
+	defer delete(new_code)
+	remap := make([]i32, n_code + 1, heap)
+	defer delete(remap, heap)
+	for in_, pc in p.code {
+		remap[pc] = i32(len(new_code))
+		if !keep[pc] {
+			continue
+		}
+		sp := splits[pc]
+		n := int(in_.n)
+		#partial switch in_.op {
+		case .Mov, .Splat, .Store, .Store_Zero:
+			for k := 0; k < n; {
+				if !comp_get(sp, k) {
+					k += 1
+					continue
+				}
+				k1 := k
+				for k1 + 1 < n && comp_get(sp, k1 + 1) {
+					k1 += 1
+				}
+				emitted := in_
+				emitted.n = u8(k1 - k + 1)
+				emitted.dst += i32(k)
+				if in_.op == .Mov || in_.op == .Store {
+					emitted.a += i32(k)
+				}
+				append(&new_code, emitted)
+				k = k1 + 1
+			}
+		case .Gather:
+			ops := [4]i32{in_.a, in_.b, in_.c, in_.d}
+			for k := 0; k < n; {
+				if !comp_get(sp, k) {
+					k += 1
+					continue
+				}
+				k1 := k
+				for k1 + 1 < n && comp_get(sp, k1 + 1) {
+					k1 += 1
+				}
+				cnt := k1 - k + 1
+				if cnt == 1 {
+					append(&new_code, Instr{op = .Mov, n = 1, dst = in_.dst + i32(k), a = ops[k]})
+				} else {
+					g := Instr{op = .Gather, n = u8(cnt), dst = in_.dst + i32(k), a = ops[k], b = ops[k + 1]}
+					if cnt >= 3 {
+						g.c = ops[k + 2]
+					}
+					if cnt == 4 {
+						g.d = ops[k + 3]
+					}
+					append(&new_code, g)
+				}
+				k = k1 + 1
+			}
+		case .Load_Buf:
+			lo, hi := -1, -1
+			for k in 0 ..< n {
+				if comp_get(sp, k) {
+					if lo < 0 {
+						lo = k
+					}
+					hi = k
+				}
+			}
+			emitted := in_
+			emitted.dst += i32(lo)
+			emitted.c = i32(u32(in_.c) + u32(lo))
+			emitted.n = u8(hi - lo + 1)
+			append(&new_code, emitted)
+		case:
+			append(&new_code, in_)
+		}
+	}
+	remap[n_code] = i32(len(new_code))
+	for &in_ in new_code {
+		if in_.op == .Jump || in_.op == .Jump_If_None {
+			in_.a = remap[in_.a]
+		}
+	}
+	if len(new_code) <= len(p.code) {
+		copy(p.code[:len(new_code)], new_code[:])
+		p.code = p.code[:len(new_code)]
+	} else {
+		out_code := make([]Instr, len(new_code))
+		copy(out_code, new_code[:])
+		p.code = out_code
+	}
+}
+
+// Drops dead constants, uniform fills and stage/builtin inputs that nothing in
+// `p.code` or `p.outputs` reads.
+@(private)
+prune_program_io :: proc(p: ^Program, blocks: []Slots) {
+	if p.num_slots == 0 {
+		p.consts = nil
+		p.fills = nil
+		p.inputs = nil
+		return
+	}
+	heap := runtime.default_allocator()
+	block_of := make([]i32, p.num_slots, heap)
+	defer delete(block_of, heap)
+	for b, bi in blocks {
+		for k in 0 ..< b.n {
+			block_of[b.start + k] = i32(bi)
+		}
+	}
+	slot_read := make([]bool, p.num_slots, heap)
+	defer delete(slot_read, heap)
 	mark :: proc(used: []bool, s: Slots) {
 		for i in s.start ..< s.start + s.n {
 			used[i] = true
 		}
 	}
 	for v in p.outputs {
-		mark(used, {v.slot, v.n})
+		mark(slot_read, {v.slot, v.n})
 	}
 	for in_ in p.code {
-		_, reads, pure := instr_slots(in_)
-		if pure {
-			for r in reads {
-				mark(used, r)
-			}
-			continue
-		}
 		n := i32(in_.n)
 		#partial switch in_.op {
-		case .Texture, .Texture_Bias, .Texel_Fetch:
-			mark(used, {in_.a, n})
-			mark(used, {in_.b, 1})
-		case .Store, .Deriv_X, .Deriv_Y, .Fwidth:
-			mark(used, {in_.a, n})
-		case .Load_Buf:
-			mark(used, {in_.a, 1})
+		case .Barrier, .Mask_Copy, .Mask_Restore, .Mask_Or, .Mask_Clear, .Mask_Kill, .Jump, .Jump_If_None, .Nop, .Store_Zero:
+		case .Mask_Cond:
+			slot_read[in_.b] = true
+		case .Store:
+			mark(slot_read, {in_.a, n})
 		case .Store_Buf:
-			mark(used, {in_.a, 1})
-			mark(used, {in_.b, n})
-		case .Image_Load:
-			mark(used, {in_.a, 2})
+			slot_read[in_.a] = true
+			mark(slot_read, {in_.b, n})
 		case .Image_Store:
-			mark(used, {in_.a, 2})
-			mark(used, {in_.b, 4})
-		case .Load_Dyn:
-			mark(used, blocks[block_of[in_.a]])
-			mark(used, {in_.b, 1})
-		case .Store_Dyn:
-			mark(used, {in_.a, n})
-			mark(used, {in_.b, 1})
-		case .Load_Shared:
-			if in_.k != 0 {
-				mark(used, {in_.a, 1})
-			}
+			mark(slot_read, {in_.a, 2})
+			mark(slot_read, {in_.b, 4})
 		case .Store_Shared:
-			mark(used, {in_.a, n})
+			mark(slot_read, {in_.a, n})
 			if in_.k != 0 {
-				mark(used, {in_.b, 1})
+				slot_read[in_.b] = true
 			}
 		case .Atomic_Shared, .Atomic_Buf:
-			mark(used, {in_.a, 1})
-			mark(used, {in_.b, 1})
-			mark(used, {in_.c, 1})
-		case .Mask_Cond:
-			mark(used, {in_.b, 1})
-		}
-	}
-	dropped := false
-	for &in_ in p.code {
-		if in_.op != .Load_Buf {
-			continue
-		}
-		n := i32(in_.n)
-		lo, hi := i32(-1), i32(-1)
-		for i in 0 ..< n {
-			if used[in_.dst + i] {
-				if lo < 0 {
-					lo = i
+			slot_read[in_.a] = true
+			slot_read[in_.b] = true
+			slot_read[in_.c] = true
+		case .Texture, .Texture_Bias, .Texel_Fetch:
+			mark(slot_read, {in_.a, n})
+			slot_read[in_.b] = true
+		case .Load_Dyn:
+			mark(slot_read, blocks[block_of[in_.a]])
+			slot_read[in_.b] = true
+		case .Store_Dyn:
+			mark(slot_read, {in_.a, n})
+			slot_read[in_.b] = true
+		case .Load_Buf:
+			slot_read[in_.a] = true
+		case:
+			_, reads := instr_whole_rw(in_)
+			for r in reads {
+				if r.n > 0 {
+					mark(slot_read, r)
 				}
-				hi = i
-			}
-		}
-		if lo < 0 {
-			in_ = Instr{op = .Nop}
-			dropped = true
-		} else {
-			in_.dst += lo
-			in_.c = i32(u32(in_.c) + u32(lo))
-			in_.n = u8(hi - lo + 1)
-		}
-	}
-	if dropped {
-		remap := make([]i32, len(p.code) + 1, heap)
-		defer delete(remap, heap)
-		out := 0
-		for in_, i in p.code {
-			remap[i] = i32(out)
-			if in_.op != .Nop {
-				p.code[out] = in_
-				out += 1
-			}
-		}
-		remap[len(p.code)] = i32(out)
-		p.code = p.code[:out]
-		for &in_ in p.code {
-			if in_.op == .Jump || in_.op == .Jump_If_None {
-				in_.a = remap[in_.a]
 			}
 		}
 	}
+
+	out_c := 0
+	for c in p.consts {
+		if slot_read[c[0]] {
+			p.consts[out_c] = c
+			out_c += 1
+		}
+	}
+	p.consts = p.consts[:out_c]
+
+	out_f := 0
+	for f in p.fills {
+		if slot_read[f.slot] {
+			p.fills[out_f] = f
+			out_f += 1
+		}
+	}
+	p.fills = p.fills[:out_f]
+
+	out_i := 0
+	for v in p.inputs {
+		live := false
+		for k in 0 ..< v.n {
+			if slot_read[v.slot + k] {
+				live = true
+				break
+			}
+		}
+		if live {
+			p.inputs[out_i] = v
+			out_i += 1
+		}
+	}
+	p.inputs = p.inputs[:out_i]
+}
+
+// Rebuilds minimal contiguous register blocks after DCE so dead fields in
+// local structs/arrays no longer keep sibling fields pinned together, while
+// keeping every multi-slot operand/output and Load_Dyn/Store_Dyn block intact.
+@(private)
+rebuild_blocks :: proc(p: ^Program, orig_blocks: []Slots) -> []Slots {
+	heap := runtime.default_allocator()
+	if p.num_slots == 0 {
+		return make([]Slots, 0, heap)
+	}
+	block_of := make([]i32, p.num_slots, heap)
+	defer delete(block_of, heap)
+	for b, bi in orig_blocks {
+		for k in 0 ..< b.n {
+			block_of[b.start + k] = i32(bi)
+		}
+	}
+	join := make([]bool, p.num_slots, heap)
+	defer delete(join, heap)
+	keep_contiguous :: proc(join: []bool, s: Slots) {
+		for i in s.start ..< s.start + s.n - 1 {
+			join[i] = true
+		}
+	}
+	for v in p.inputs {
+		keep_contiguous(join, {v.slot, v.n})
+	}
+	for v in p.outputs {
+		keep_contiguous(join, {v.slot, v.n})
+	}
+	for in_ in p.code {
+		n := i32(in_.n)
+		#partial switch in_.op {
+		case .Barrier, .Mask_Copy, .Mask_Restore, .Mask_Or, .Mask_Clear, .Mask_Kill, .Jump, .Jump_If_None, .Nop, .Mask_Cond:
+		case .Store_Zero:
+			keep_contiguous(join, {in_.dst, n})
+		case .Store:
+			keep_contiguous(join, {in_.dst, n})
+			keep_contiguous(join, {in_.a, n})
+		case .Store_Buf:
+			keep_contiguous(join, {in_.b, n})
+		case .Image_Store:
+			keep_contiguous(join, {in_.a, 2})
+			keep_contiguous(join, {in_.b, 4})
+		case .Store_Shared:
+			keep_contiguous(join, {in_.a, n})
+		case .Atomic_Shared, .Atomic_Buf:
+		case .Texture, .Texture_Bias, .Texel_Fetch:
+			keep_contiguous(join, {in_.dst, 4})
+			keep_contiguous(join, {in_.a, n})
+		case .Load_Dyn:
+			keep_contiguous(join, {in_.dst, n})
+			keep_contiguous(join, orig_blocks[block_of[in_.a]])
+		case .Store_Dyn:
+			keep_contiguous(join, orig_blocks[block_of[in_.dst]])
+			keep_contiguous(join, {in_.a, n})
+		case .Load_Buf:
+			keep_contiguous(join, {in_.dst, n})
+		case:
+			w, reads := instr_whole_rw(in_)
+			if w.n > 0 {
+				keep_contiguous(join, w)
+			}
+			for r in reads {
+				if r.n > 0 {
+					keep_contiguous(join, r)
+				}
+			}
+		}
+	}
+	new_blocks := make([dynamic]Slots, 0, len(orig_blocks), heap)
+	for s := 0; s < p.num_slots; {
+		end := s
+		for end < p.num_slots - 1 && join[end] {
+			end += 1
+		}
+		append(&new_blocks, Slots{i32(s), i32(end - s + 1)})
+		s = end + 1
+	}
+	return new_blocks[:]
 }
 
 // Pointers to the register-slot fields in `in_` (excluding mask indices,

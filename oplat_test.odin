@@ -6356,6 +6356,8 @@ void main() {
 	acc += f.lights[4] * 0.12 + f.lights[5] * 0.08;
 	acc += f.lights[6] * 0.04 + f.lights[7] * 0.02;
 	acc += vec4(p.x * 0.05, p.y * 0.07, f.offset.x, f.offset.y);
+	int pi = int(p.x) & 255;
+	acc += m.pad0[pi] * 0.001 + f.pad0[pi] * 0.001;
 	fragColor = acc * f.gain;
 }`
 

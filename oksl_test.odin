@@ -8343,9 +8343,10 @@ void main() {{
 		}
 	}
 
-	// 2. trim_buffer_loads preserves Load_Buf operands feeding Load_Shared, Store_Shared, Atomic_Shared, and Atomic_Buf.
+	// 2. dce_program preserves Load_Buf operands feeding Load_Shared, Store_Shared, Atomic_Shared, and Atomic_Buf.
 	{
-		blocks := [6]Slots{{0, 1}, {1, 4}, {5, 4}, {9, 4}, {13, 4}, {17, 1}}
+		blocks := [8]Slots{{0, 1}, {1, 4}, {5, 4}, {9, 4}, {13, 4}, {17, 1}, {18, 1}, {19, 1}}
+		outputs := [1]Program_Var{{kind = .Stage_Out, slot = 17, n = 1}}
 		code := [8]Instr {
 			{op = .Load_Buf, n = 4, dst = 1, a = 0, b = 4},
 			{op = .Load_Buf, n = 4, dst = 5, a = 0, b = 4},
@@ -8353,11 +8354,11 @@ void main() {{
 			{op = .Load_Buf, n = 4, dst = 13, a = 0, b = 4},
 			{op = .Load_Shared, n = 1, k = 1, dst = 17, a = 2, c = 0},                                   // k != 0 -> reads dyn slot a=2 -> block 1[1]
 			{op = .Store_Shared, n = 1, k = 1, a = 6, b = 8, c = 0},                                     // reads value a=6 and dyn b=8 -> block 2[1..3]
-			{op = .Atomic_Shared, n = 1, k = u8(Atomic_Op.Comp_Swap), dst = 17, a = 10, b = 11, c = 12}, // reads a,b,c = 10..12 -> block 3[1..3]
-			{op = .Atomic_Buf, n = 1, k = u8(Atomic_Op.Comp_Swap), dst = 17, a = 13, b = 14, c = 16, d = 0}, // reads a,b,c = 13,14,16 -> block 4[0..3]
+			{op = .Atomic_Shared, n = 1, k = u8(Atomic_Op.Comp_Swap), dst = 18, a = 10, b = 11, c = 12}, // reads a,b,c = 10..12 -> block 3[1..3]
+			{op = .Atomic_Buf, n = 1, k = u8(Atomic_Op.Comp_Swap), dst = 19, a = 13, b = 14, c = 16, d = 0}, // reads a,b,c = 13,14,16 -> block 4[0..3]
 		}
-		p := Program{code = code[:], num_slots = 18}
-		trim_buffer_loads(&p, blocks[:])
+		p := Program{code = code[:], num_slots = 20, outputs = outputs[:]}
+		dce_program(&p, blocks[:])
 		testing.expect_value(t, len(p.code), 8)
 		testing.expect(t, p.code[0].op == .Load_Buf && p.code[0].n == 1)
 		testing.expect(t, p.code[1].op == .Load_Buf && p.code[1].n == 3)
@@ -10209,7 +10210,8 @@ void main() {{
     if (%s > 0) {{
         b[idx2] = t15.x + picked.x;
     }}
-    float s = b[0] + b[2] + b[%s];
+    vec3 a_all = a[0] + a[1] + a[2];
+    float s = b[0] + b[2] + b[%s] + (a_all.x + a_all.y + a_all.z + b[1] + b[3] + float(idx ^ idx2)) * 0.01;
     o = t15 + vec4(picked, s, t0.w + t8.z);
 }}`, idx_expr, "uBase + px" if dynamic_idx else "uBase", "idx2" if dynamic_idx else "1")
 	}
@@ -11599,7 +11601,7 @@ void main() {
 	vec4 hi20 = vec4(fa20[16], fa20[17], fa20[18], fa20[19]) * 0.01;
 
 	// Loop-carried state across back-edge + dynamic array indexing inside loop.
-	vec4 carry = bg.m[3] * 0.1 + bg.tail + hi20;
+	vec4 carry = (bg.m[0] + bg.m[1] + bg.m[2] + bg.m[3]) * 0.1 + bg.tail + hi20;
 	for (int k = 0; k < 4; k++) {
 		vec4 tmp = vec4(float(k), arr[clamp((ix + k) % 3, 0, 2)], carry.z * 0.5, 1.0);
 		if (k == 2 && ix == 1 && iy == 1) {
@@ -19080,5 +19082,247 @@ test_fragment_sample_mask_fast :: proc(t: ^testing.T) {
 				testing.expectf(t, transmute([Q * 4][4]u32)outs[0] == transmute([Q * 4][4]u32)outs[1], "%d qc=%d h=%v: targets differ", si, qc, use_helpers)
 			}
 		}
+	}
+}
+
+@(test)
+test_cpu_dead_struct_and_rebuild :: proc(t: ^testing.T) {
+	src := `#version 310 es
+precision highp float;
+struct Big {
+	vec4 a;
+	mat4 m0;
+	mat4 m1;
+	vec4 pad[6];
+	float tail;
+};
+uniform vec4 uVal;
+layout(location = 0) out vec4 o;
+float pick(Big s) {
+	return s.a.y + s.tail;
+}
+void main() {
+	Big b = Big(
+		vec4(uVal.x * 2.0, uVal.y + 3.0, sin(uVal.z), cos(uVal.w)),
+		mat4(uVal.x), mat4(uVal.y),
+		vec4[6](vec4(1.0), vec4(2.0), vec4(3.0), vec4(4.0), vec4(5.0), vec4(6.0)),
+		uVal.w * 4.0
+	);
+	Big mut_b = b;
+	mut_b.m0[0] = vec4(99.0);
+	mut_b.tail += 1.5;
+	o = vec4(pick(b), mut_b.a.y, mut_b.tail, 1.0);
+}
+`
+	m, errs, ok := compile(src, {profile = .Glsl, stage = .Fragment})
+	defer destroy(m)
+	testing.expectf(t, ok, "compile failed: %s", format_errors(errs, context.temp_allocator))
+	if !ok {
+		return
+	}
+	// Big is 61 floats (4+16+16+24+1) x2 copies; dead fields should drop so num_slots <= 28.
+	testing.expectf(t, m.program.num_slots <= 28, "expected num_slots <= 28 after dead field removal, got %d", m.program.num_slots)
+
+	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	set_uniform(m, block, "uVal", {1.5, 2.25, 0.5, 3.0})
+	p_int := m.program
+	p_int.jit_body, p_int.jit_init = nil, nil
+	oj, oi: [16][4]f32
+	run_f32(&m.program, block, 4, 4, oj[:], temp_scratch())
+	run_f32(&p_int, block, 4, 4, oi[:], temp_scratch())
+	testing.expect(t, slice.equal(slice.reinterpret([]u32, oj[:]), slice.reinterpret([]u32, oi[:])))
+	near(t, {oj[0].x, oj[0].y, oj[0].z, oj[0].w}, {2.25 + 3.0 + 12.0, 2.25 + 3.0, 13.5, 1.0})
+}
+
+@(test)
+test_fragment_stage_inputs_trimming :: proc(t: ^testing.T) {
+	vs := `#version 310 es
+layout(location = 0) in vec3 pos;
+out vec4 v_dead0;
+out vec2 v_live_uv;
+flat out uint v_dead_id;
+out vec2 v_deriv;
+out vec2 v_tex;
+flat out uint v_live_id;
+void main() {
+	gl_Position = vec4(pos, 1.0);
+	v_dead0 = vec4(pos, 1.0);
+	v_live_uv = pos.xy * 0.5;
+	v_dead_id = 7u;
+	v_deriv = pos.xy * 2.0;
+	v_tex = pos.xy;
+	v_live_id = 3u;
+}
+`
+	fs := `#version 310 es
+precision highp float;
+struct S {
+	vec4 dead0;
+	vec2 live_uv;
+	uint dead_id;
+	vec2 deriv;
+	vec2 tex;
+	uint live_id;
+};
+in vec4 v_dead0;
+in vec2 v_live_uv;
+flat in uint v_dead_id;
+in vec2 v_deriv;
+in vec2 v_tex;
+flat in uint v_live_id;
+uniform sampler2D uTex;
+layout(location = 0) out vec4 fragColor;
+vec4 eval_s(S s) {
+	vec2 d = dFdx(s.deriv);
+	vec4 tx = texture(uTex, s.tex);
+	return vec4(s.live_uv.x + d.x, tx.r, float(s.live_id), 1.0);
+}
+void main() {
+	S s = S(normalize(v_dead0), v_live_uv, v_dead_id + 1u, v_deriv, v_tex, v_live_id);
+	fragColor = eval_s(s);
+}
+`
+	// 1. Pipeline compile trims fragment stage_inputs while preserving varying_floats, surviving offsets/locations and vertex outputs.
+	p, perrs, pok := compile_pipeline({vertex = vs, fragment = fs})
+	defer destroy_pipeline(p)
+	testing.expectf(t, pok, "pipeline compile failed: %s", format_errors(perrs, context.temp_allocator))
+	if !pok {
+		return
+	}
+	testing.expect_value(t, len(p.vertex.stage_outputs), 6)
+	testing.expect_value(t, p.fragment.varying_floats, p.vertex.varying_floats)
+
+	v_offsets: map[string]int
+	v_locs: map[string]int
+	defer delete(v_offsets)
+	defer delete(v_locs)
+	for o in p.vertex.stage_outputs {
+		v_offsets[o.name] = o.offset
+		v_locs[o.name] = o.location
+	}
+	testing.expect_value(t, len(p.fragment.stage_inputs), 4)
+	for fin in p.fragment.stage_inputs {
+		testing.expectf(t, fin.name != "v_dead0" && fin.name != "v_dead_id", "dead input %s remained", fin.name)
+		testing.expect_value(t, fin.offset, v_offsets[fin.name])
+		testing.expect_value(t, fin.location, v_locs[fin.name])
+	}
+
+	// 2. Standalone fragment compile() applies the same rule and keeps sampler callbacks & derivatives working.
+	mf, ferrs, fok := compile(fs, {profile = .Glsl, stage = .Fragment})
+	defer destroy(mf)
+	testing.expectf(t, fok, "lone fragment compile failed: %s", format_errors(ferrs, context.temp_allocator))
+	if !fok {
+		return
+	}
+	testing.expect_value(t, len(mf.stage_inputs), 4)
+
+	sampler_hits := 0
+	cb :: proc(user: rawptr, ch: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
+		(^int)(user)^ += 1
+		return {uv.x * 0.5 + 0.1, 0, 0, 1}
+	}
+	nf := p.fragment.varying_floats
+	vals := make([]f32, nf * 4, context.temp_allocator)
+	for l in 0 ..< 4 {
+		lx := f32(l & 1)
+		vals[v_offsets["v_live_uv"] * 4 + l] = 0.25
+		vals[v_offsets["v_deriv"] * 4 + l] = lx * 2.0
+		vals[v_offsets["v_tex"] * 4 + l] = 0.4
+		vals[v_offsets["v_live_id"] * 4 + l] = transmute(f32)u32(5)
+	}
+	origins := [1][2]i32{{0, 0}}
+	shaded: [1]Quad_Lanes
+	out_j, out_i: [4][4]f32
+	t_j := [1][][4]f32{out_j[:]}
+	t_i := [1][][4]f32{out_i[:]}
+	run_fragment(&p.fragment.program, nil, {count = 1, origin = origins[:], varyings = vals}, t_j[:], shaded[:], temp_scratch(), {sampler = cb, user = &sampler_hits, channel_sizes = {{16, 16, 1}}})
+	p_int := p.fragment.program
+	p_int.jit_body, p_int.jit_init = nil, nil
+	run_fragment(&p_int, nil, {count = 1, origin = origins[:], varyings = vals}, t_i[:], shaded[:], temp_scratch(), {sampler = cb, user = &sampler_hits, channel_sizes = {{16, 16, 1}}})
+	testing.expect_value(t, sampler_hits, 8)
+	testing.expect(t, slice.equal(slice.reinterpret([]u32, out_j[:]), slice.reinterpret([]u32, out_i[:])))
+	near(t, out_j[0], {0.25 + 2.0, 0.4 * 0.5 + 0.1, 5.0, 1.0})
+}
+
+@(test)
+test_dce_semantics_and_hoist_safety :: proc(t: ^testing.T) {
+	// 1. Store_Dyn followed by constant-index read must never let hoist_uniform hoist the initial constant read ahead of Store_Dyn.
+	fsrc := `#version 310 es
+precision highp float;
+uniform int uIdx;
+layout(location = 0) out vec4 o;
+void main() {
+	float a[4] = float[4](1.0, 2.0, 3.0, 4.0);
+	int k = clamp(int(gl_FragCoord.x) + uIdx, 0, 3);
+	a[k] = 10.0;
+	vec4 v = vec4(0.0);
+	v[k] = 7.0;
+	if (int(gl_FragCoord.x) == 3) {
+		gl_SampleMask[0] = 5;
+		discard;
+	}
+	o = vec4(a[1], v.y, 1.0, 1.0);
+}
+`
+	mf, ferrs, fok := compile(fsrc, {profile = .Glsl, stage = .Fragment})
+	defer destroy(mf)
+	testing.expectf(t, fok, "frag compile failed: %s", format_errors(ferrs, context.temp_allocator))
+	if fok {
+		ublk := make([]u8, max(mf.block_size, 16), context.temp_allocator)
+		set_uniform(mf, ublk, "uIdx", {1})
+		p_int := mf.program
+		p_int.jit_body, p_int.jit_init = nil, nil
+		origins := [1][2]i32{{0, 0}}
+		shaded_j, shaded_i: [1]Quad_Lanes
+		out_j, out_i: [4][4]f32
+		sm_j, sm_i: [4]u32
+		tj := [1][][4]f32{out_j[:]}
+		ti := [1][][4]f32{out_i[:]}
+		run_fragment(&mf.program, ublk, {count = 1, origin = origins[:]}, tj[:], shaded_j[:], temp_scratch(), {}, sm_j[:])
+		run_fragment(&p_int, ublk, {count = 1, origin = origins[:]}, ti[:], shaded_i[:], temp_scratch(), {}, sm_i[:])
+		testing.expect_value(t, shaded_j[0], shaded_i[0])
+		testing.expect(t, slice.equal(slice.reinterpret([]u32, out_j[:]), slice.reinterpret([]u32, out_i[:])))
+		near(t, out_j[0], {10.0, 7.0, 1.0, 1.0})
+	}
+
+	// 2. Compute barriers, atomics, shared/buffer/image stores and loop back-edge condition with dead body work.
+	csrc := `#version 310 es
+layout(local_size_x = 4) in;
+shared uint sh[4];
+layout(std430) buffer Out { uint v[]; } dst;
+layout(r32ui) writeonly uniform uimage2D img;
+void main() {
+	uint id = gl_LocalInvocationIndex;
+	sh[id] = id + 5u;
+	barrier();
+	float dead_acc = 0.0;
+	for (int i = 0; i < 4; i++) {
+		dead_acc += float(i) * 1.25;
+	}
+	uint prev = atomicAdd(dst.v[0], sh[id ^ 1u]);
+	imageStore(img, ivec2(int(id), 0), uvec4(prev + 1u));
+}
+`
+	mc, cerrs, cok := compile(csrc, {profile = .Glsl, stage = .Compute})
+	defer destroy(mc)
+	testing.expectf(t, cok, "comp compile failed: %s", format_errors(cerrs, context.temp_allocator))
+	if cok {
+		buf_j := make([]u32, 4, context.temp_allocator)
+		buf_i := make([]u32, 4, context.temp_allocator)
+		img_j := make([]u32, 4, context.temp_allocator)
+		img_i := make([]u32, 4, context.temp_allocator)
+		run_compute(&mc.program, nil, {1, 1, 1}, temp_scratch(), {
+			buffers = {buf_j},
+			images  = {{data = slice.to_bytes(img_j), width = 4, height = 1, format = .R32ui}},
+		})
+		p_c := mc.program
+		p_c.jit_body, p_c.jit_init = nil, nil
+		run_compute(&p_c, nil, {1, 1, 1}, temp_scratch(), {
+			buffers = {buf_i},
+			images  = {{data = slice.to_bytes(img_i), width = 4, height = 1, format = .R32ui}},
+		})
+		testing.expect_value(t, buf_j[0], u32(5 + 6 + 7 + 8))
+		testing.expect(t, slice.equal(buf_j, buf_i))
+		testing.expect(t, slice.equal(img_j, img_i))
 	}
 }
