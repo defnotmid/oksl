@@ -338,7 +338,7 @@ Spv :: struct {
 	t_storage_image: [Image_Format]u32,
 	// Layout.Oplat descriptor table variables (set 0 bindings 0, 1 and 2).
 	oplat_tex_var:      [2]u32,
-	oplat_img_var:      [Image_Format][2]u32,
+	oplat_img_var:      [2]u32,
 	oplat_smp_var:      u32,
 	runtime_desc_array: bool,
 	// The ImageQuery capability is declared (textureSize / imageSize).
@@ -638,12 +638,11 @@ oplat_tex_table :: proc(s: ^Spv, arrayed: bool) -> u32 {
 }
 
 @(private)
-oplat_img_table :: proc(s: ^Spv, img_t: Type) -> (tbl, img_spv_t: u32) {
-	fmt_q := image_format_of(img_t)
-	wo := int(image_writeonly(img_t))
-	img_spv_t = storage_image_type(s, img_t)
-	if s.oplat_img_var[fmt_q][wo] != 0 {
-		return s.oplat_img_var[fmt_q][wo], img_spv_t
+oplat_img_table :: proc(s: ^Spv, writeonly: bool) -> (tbl, img_spv_t: u32) {
+	wo := int(writeonly)
+	img_spv_t = storage_image_type(s, with_image_qual(T_IMAGE_2D, .Rgba8, false, writeonly))
+	if s.oplat_img_var[wo] != 0 {
+		return s.oplat_img_var[wo], img_spv_t
 	}
 	ensure_runtime_desc_cap(s)
 	arr_t := new_id(s)
@@ -652,12 +651,12 @@ oplat_img_table :: proc(s: ^Spv, img_t: Type) -> (tbl, img_spv_t: u32) {
 	inst(&s.globals, .Variable, ptr_type(s, SC_UNIFORM_CONSTANT, arr_t), v, SC_UNIFORM_CONSTANT)
 	inst(&s.annotations, .Decorate, v, DEC_DESCRIPTOR_SET, 0)
 	inst(&s.annotations, .Decorate, v, DEC_BINDING, 1)
-	if wo != 0 {
+	if writeonly {
 		inst(&s.annotations, .Decorate, v, DEC_NON_READABLE)
 	}
-	name(s, v, fmt.tprintf("oksl_img_%s%s", IMAGE_FORMAT_NAMES[fmt_q], "_wo" if wo != 0 else ""))
+	name(s, v, "oksl_img_rgba8_wo" if writeonly else "oksl_img_rgba8")
 	append(&s.header, v)
-	s.oplat_img_var[fmt_q][wo] = v
+	s.oplat_img_var[wo] = v
 	return v, img_spv_t
 }
 

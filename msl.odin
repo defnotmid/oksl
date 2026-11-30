@@ -1614,16 +1614,7 @@ msl_image :: proc(m: ^Msl, id: Expr_Id) -> string {
 	e := u.exprs[id]
 	if u.layout == .Oplat && e.sym != 0 && u.syms[e.sym].storage == .Push_Image {
 		sym := u.syms[e.sym]
-		t := ty(u, sym.type)
-		field: string
-		#partial switch image_format_of(t) {
-		case .R32ui:
-			field = "uimg2d_rw"
-		case .R32i:
-			field = "iimg2d_rw"
-		case:
-			field = "img2d_w" if image_writeonly(t) else "img2d_rw"
-		}
+		field := "img2d_w" if image_writeonly(ty(u, sym.type)) else "img2d_rw"
 		return fmt.aprintf("tables.%s[(u.ok_%s) & 0xFFFFu].t", field, sym.name)
 	}
 	name := u.syms[e.sym].name if e.sym != 0 else e.name

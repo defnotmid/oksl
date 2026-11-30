@@ -15,7 +15,7 @@ plain GLSL ES 3.0 / 3.1 vertex, fragment and compute shaders, into:
 It's plain Odin with no external toolchain. Runtime shaders usually mean
 shipping glslang, shaderc, SPIRV-Cross, DXC or Slang; with oksl the compiler
 is part of your binary, so nobody installs anything. The library depends on
-`core:` only; the tools also use `vendor:sdl3` and `vendor:stb`.
+`core:` only; the parity tools use `vendor:stb` (and `tools/gpu_parity` imports `oplat`'s `gpu/` package).
 
 ## Who it's for
 
@@ -367,14 +367,16 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   declare.
   On Vulkan, shaders using textures, storage images, or samplers emit
   `OpTypeRuntimeArray` descriptor tables at set 0 binding 0 (`texture2D` /
-  `texture2DArray`), binding 1 (aliased storage images per format/access), and
-  binding 2 (samplers); shaders that use none emit no descriptor sets or Metal
-  `Tables` buffers. `readonly` storage images (`readonly image2D`), image
-  atomics (`imageAtomic*`), `image2DArray`, format-less storage image declarations
-  in push blocks, storage images or writable pointers in vertex/fragment stages,
-  integer textures (`itexture2D`/`utexture2D`), `textureProj`/`textureOffset`/etc.,
-  and `uniform image2D`/`buffer` globals alongside or under `.Oplat` are
-  diagnosed.
+  `texture2DArray`), binding 1 (`rgba8` storage images, write-only or read-write),
+  and binding 2 (samplers); shaders that use none emit no descriptor sets or Metal
+  `Tables` buffers. Storage images under `Layout.Oplat` support only `rgba8`
+  (other formats are rejected with `Oplat_Image_Format`), while `Layout.Sdl_Gpu`
+  keeps all six formats (`rgba8`, `rgba16f`, `rgba32f`, `r32f`, `r32ui`, `r32i`).
+  `readonly` storage images (`readonly image2D`), image atomics (`imageAtomic*`),
+  `image2DArray`, format-less storage image declarations in push blocks, storage
+  images or writable pointers in vertex/fragment stages, integer textures
+  (`itexture2D`/`utexture2D`), `textureProj`/`textureOffset`/etc., and `uniform
+  image2D`/`buffer` globals alongside or under `.Oplat` are diagnosed.
   On the CPU under `.Oplat`, pass the push block's bytes as `uniforms`, GPU
   memory mappings as `Run_Options.spans` (`Gpu_Span{base, bytes}` with
   4-byte-aligned `bytes`), texture/sampler tables as `Run_Options.textures`
@@ -964,8 +966,8 @@ format as `_UNORM` or `_FLOAT`, `CLAMP_TO_EDGE` or `REPEAT` per axis,
 `NEAREST` or `LINEAR` min and mag filters, `mipmap_mode = LINEAR` with the
 same levels uploaded (so `.Nearest` with levels still blends between two
 levels, on the CPU as on the GPU), `max_lod` at or above the top level
-(`SDL_GPUSamplerCreateInfo`'s zero default pins every sample to level 0;
-`tools/gpu_parity` sets 1000), and no anisotropy (texelFetch takes none of
+(under `Layout.Oplat`, `gpu.sampler` fixes `mipmap_mode = LINEAR` and
+`max_lod` unrestricted), and no anisotropy (texelFetch takes none of
 it). A textureSize lod
 outside the levels (below 0 or past the top) differs: the CPU clamps it,
 GPU backends give 0 or an undefined size. Bindings are validated up front via `ensure` (layers only on a
@@ -1029,8 +1031,7 @@ on the texels as the GPU reads them (`byte / 255`, `u16 / 65535`, halves,
 floats), rounded once to f32 and stored: F32 as it is, Rgba16f to the
 nearest half (even), the unsigned normalized formats `round_even(v *
 255)` (65535). Even sizes come out as the 2x2 box; odd ones spread each
-level over its whole parent. Chosen against RADV's
-`GenerateMipmapsForGPUTexture` (`tools/gpu_parity`'s `built_levels`, each
+level over its whole parent. Chosen against RADV's mip generation (each
 level built from the GPU's level above, every format at even, odd and
 1-pixel sizes up to 1280 x 720):
 
@@ -1254,7 +1255,7 @@ odin test . -vet -strict-style                      # SkSL, GLSL/Shadertoy, the 
                                                     # uniforms, children and channels, programs, corpus
                                                     # (+ spirv-val, and vkd3d for DXBC, when installed)
 odin test . -vet -strict-style -define:OKSL_JIT=false # force the portable interpreter
-odin run tools/gpu_parity -- out_dir                # SDL_GPU vs CPU interpreter on testdata/ through the layer vertex shader, and a tap of it
+odin run tools/gpu_parity -collection:oplat=/path/to/oplat-v0.1.7 -- out_dir # oplat:gpu (pinned v0.1.7, c2f49a6; Layout.Oplat) vs CPU VM on testdata/
 odin run tools/d3d12_parity -- out_dir              # the same checks (compute too) with the DXBC through Direct3D 12 on vkd3d (Linux)
                                                     # or on WARP under the debug layer and GPU-based validation (Windows;
                                                     # -hardware: the first hardware adapter), and the DXBC emitter's
@@ -1294,7 +1295,7 @@ macros, `texture` / `texelFetch` / `textureSize`, `switch` and `discard`.
   blocks, and no array stage variables.
 - **MSL is compiled only on macOS:** Metal has no Linux compiler, so on
   Linux the emitter is checked textually; on macOS `tools/gpu_parity` runs
-  the MSL through SDL_GPU's Metal driver against the CPU interpreter.
+  the MSL through `oplat`'s `gpu/` Metal backend against the CPU VM.
 - **DXBC, not DXIL:** Direct3D 12 takes the shaders as DXBC (SM5.1); a
   compute shader reading `gl_NumWorkGroups` needs the count in a uniform
   (`Options.num_work_groups_uniform`). The DXBC is checked with vkd3d (Wine's D3D12 over Vulkan:

@@ -1982,7 +1982,7 @@ check_compute_storage_and_hist :: proc(ctx: ^Vk_Ctx) -> bool {
 layout(local_size_x = 8, local_size_y = 8) in;
 push Compute_R4_Push {
 	layout(rgba8) writeonly image2D out_rgba8;
-	layout(r32f) image2D accum_r32f;
+	layout(rgba8) image2D accum_rgba8;
 	uint* hist;
 	uvec2 size;
 } c;
@@ -1992,19 +1992,20 @@ void main() {
 		return;
 	}
 	ivec2 p = ivec2(q);
-	float prev = imageLoad(c.accum_r32f, p).r;
-	float next = prev + float(q.x + q.y * 2u) * 0.25;
-	imageStore(c.accum_r32f, p, vec4(next, 0.0, 0.0, 1.0));
-	vec4 rgba = vec4(float(q.x) / float(c.size.x), float(q.y) / float(c.size.y), clamp(next * 0.125, 0.0, 1.0), 1.0);
+	vec4 prev = imageLoad(c.accum_rgba8, p);
+	float delta = float((q.x + q.y * 2u) & 7u) / 32.0;
+	vec4 next = clamp(prev + vec4(delta, 0.125, 0.25, 0.0), vec4(0.0), vec4(1.0));
+	imageStore(c.accum_rgba8, p, next);
+	vec4 rgba = vec4(float(q.x) / float(c.size.x), float(q.y) / float(c.size.y), next.x, 1.0);
 	imageStore(c.out_rgba8, p, rgba);
 	uint bin = (q.x * 3u + q.y * 5u) & 7u;
 	atomicAdd(c.hist[bin], 1u);
 }`
 	Compute_R4_Push :: struct {
-		out_rgba8:  u32,
-		accum_r32f: u32,
-		hist:       u64,
-		size:       [2]u32,
+		out_rgba8:   u32,
+		accum_rgba8: u32,
+		hist:        u64,
+		size:        [2]u32,
 	}
 	m, errs, ok := oksl.compile(comp_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
 	defer oksl.destroy(m)
@@ -2018,17 +2019,21 @@ void main() {
 	W, H :: 16, 16
 	img_out := img_create(ctx, W, H, .R8G8B8A8_UNORM, {.COLOR}, {.STORAGE, .TRANSFER_SRC}) or_return
 	defer img_destroy(ctx, &img_out)
-	img_rw := img_create(ctx, W, H, .R32_SFLOAT, {.COLOR}, {.STORAGE, .TRANSFER_SRC, .TRANSFER_DST}) or_return
+	img_rw := img_create(ctx, W, H, .R8G8B8A8_UNORM, {.COLOR}, {.STORAGE, .TRANSFER_SRC, .TRANSFER_DST}) or_return
 	defer img_destroy(ctx, &img_rw)
 
-	rw_init := make([]f32, W * H)
+	rw_init := make([]u8, W * H * 4)
 	defer delete(rw_init)
 	for y in 0 ..< H {
 		for x in 0 ..< W {
-			rw_init[y * W + x] = 0.5 + f32(x + y) * 0.125
+			i := (y * W + x) * 4
+			rw_init[i + 0] = u8((x * 7 + y * 13 + 17) & 0x7F)
+			rw_init[i + 1] = u8((x * 11 + y * 5 + 3) & 0x7F)
+			rw_init[i + 2] = 30
+			rw_init[i + 3] = 255
 		}
 	}
-	upload_img_data(ctx, &img_rw, slice.to_bytes(rw_init)) or_return
+	upload_img_data(ctx, &img_rw, rw_init) or_return
 
 	set_storage_slot(ctx, 0, &img_out)
 	set_storage_slot(ctx, 1, &img_rw)
@@ -2038,10 +2043,10 @@ void main() {
 	defer buf_destroy(ctx, &hb)
 
 	push := Compute_R4_Push{
-		out_rgba8  = 0x0001_0000,
-		accum_r32f = 0x0002_0001,
-		hist       = hb.addr,
-		size       = {W, H},
+		out_rgba8   = 0x0001_0000,
+		accum_rgba8 = 0x0002_0001,
+		hist        = hb.addr,
+		size        = {W, H},
 	}
 	push_bytes := slice.bytes_from_ptr(&push, size_of(push))
 
@@ -2056,14 +2061,14 @@ void main() {
 	gpu_out := make([]u8, W * H * 4)
 	defer delete(gpu_out)
 	readback_img(ctx, &img_out, gpu_out) or_return
-	gpu_rw := make([]f32, W * H)
+	gpu_rw := make([]u8, W * H * 4)
 	defer delete(gpu_rw)
-	readback_img(ctx, &img_rw, slice.to_bytes(gpu_rw)) or_return
+	readback_img(ctx, &img_rw, gpu_rw) or_return
 	gpu_hist := ([^]u32)(hb.cpu)[:8]
 
 	cpu_out := make([]u8, W * H * 4)
 	defer delete(cpu_out)
-	cpu_rw := make([]f32, W * H)
+	cpu_rw := make([]u8, W * H * 4)
 	defer delete(cpu_rw)
 	copy(cpu_rw, rw_init)
 	cpu_hist: [8]u32
@@ -2073,7 +2078,7 @@ void main() {
 		spans  = {{base = hb.addr, bytes = slice.to_bytes(cpu_hist[:])}},
 		images = {
 			0 = {data = cpu_out, width = W, height = H, format = .Rgba8},
-			1 = {data = slice.to_bytes(cpu_rw), width = W, height = H, format = .R32f},
+			1 = {data = cpu_rw, width = W, height = H, format = .Rgba8},
 		},
 	})
 
@@ -2081,9 +2086,9 @@ void main() {
 	for i in 0 ..< len(cpu_out) {
 		max_u8 = max(max_u8, abs(int(gpu_out[i]) - int(cpu_out[i])))
 	}
-	max_f32 := f32(0)
+	max_rw_u8 := 0
 	for i in 0 ..< len(cpu_rw) {
-		max_f32 = max(max_f32, abs(gpu_rw[i] - cpu_rw[i]))
+		max_rw_u8 = max(max_rw_u8, abs(int(gpu_rw[i]) - int(cpu_rw[i])))
 	}
 	hist_ok := true
 	for i in 0 ..< 8 {
@@ -2092,8 +2097,8 @@ void main() {
 			hist_ok = false
 		}
 	}
-	fmt.printfln("[%s] compute storage+hist parity: rgba8=%d (<=1), r32f=%e (<=1e-5), hist_exact=%v", ctx.device_name, max_u8, max_f32, hist_ok)
-	return max_u8 <= 1 && max_f32 <= 1e-5 && hist_ok
+	fmt.printfln("[%s] compute storage+hist parity: wo_rgba8=%d (<=1), rw_rgba8=%d (<=1), hist_exact=%v", ctx.device_name, max_u8, max_rw_u8, hist_ok)
+	return max_u8 <= 1 && max_rw_u8 <= 1 && hist_ok
 }
 
 NV12_OPLAT_SRC :: #load("../../testdata/oplat/nv12.comp", string)

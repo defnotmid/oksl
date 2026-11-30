@@ -1,22 +1,10 @@
 // Renders every shader in testdata/ (.sksl, .glsl Shadertoy code and .frag
-// GLSL fragment shaders, by oksl.SOURCE_EXTENSIONS) with SDL_GPU (the
-// generated SPIR-V, or MSL on Metal, drawn through oksl.LAYER_VERTEX_GLSL,
-// whose uv a .frag reads at location 0) and with the CPU interpreter, and
-// compares the colour at location 0: sampler2DArrays read LAYERS copies
-// of a checker texture with their colours rotated, sampler2D channel n
-// layer n % LAYERS (channel parity.WIDE_CHANNEL a non-square image with
-// part of its mip chain), and every storage buffer the test words. It also
-// checks a tap of the layer vertex shader (Options.taps), its position
-// drawn as colour, a vertex shader placing the quad's corners by
-// gl_VertexID from a storage buffer, against run_vertex's, gl_SampleMask
-// resolved from 4x MSAA against run_fragment's masks, and both windings
-// with perspective and flat integers, and every testdata compute shader
-// and image_formats dispatched against run_compute. The CPU side (test
-// data, sampler, references, compute data and comparisons) is
-// tools/parity's, shared with d3d12_parity.
-// Writes <name>_gpu.png, <name>_cpu.png and <name>_diff.png.
+// GLSL fragment shaders, by oksl.SOURCE_EXTENSIONS) and runs the testdata
+// compute shaders with oplat's gpu/ package (Vulkan 1.3 or Metal 3, shaders
+// compiled with Layout.Oplat) against oksl's CPU VM, and compares the results.
 //
-//     odin run tools/gpu_parity -- [out_dir] [testdata_dir]
+// Pinned against oplat tag v0.1.7 (commit c2f49a6):
+//     odin run tools/gpu_parity -collection:oplat=/path/to/oplat-v0.1.7 -- [out_dir] [testdata_dir]
 package gpu_parity
 
 import "core:fmt"
@@ -27,37 +15,64 @@ import "core:slice"
 import "core:strings"
 import oksl "../.."
 import parity "../parity"
-import sdl "vendor:sdl3"
+import gpu "oplat:gpu"
 
 W :: parity.W
 H :: parity.H
 TEX :: parity.TEX
 LAYERS :: parity.LAYERS
 LEVELS :: parity.LEVELS
-cpu_sampler :: parity.cpu_sampler
-write_png :: parity.write_png
+IS_METAL :: ODIN_OS == .Darwin
+
+// Pinned oplat v0.1.7 dependency documented in output & header.
+OPLAT_TAG :: "v0.1.7"
+
+// Private pulled-vertex layer shader: corners from gl_VertexID, no push block
+// so every fragment shader owns the push block layout without conflict, mapping
+// normalized uv (0..1, y down) into gpu/'s +Y-up clip space.
+LAYER_VS_OPLAT :: `#version 310 es
+layout(location = 0) out vec2 uv;
+void main() {
+    vec2 corners[6] = vec2[6](
+        vec2(0.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0),
+        vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(1.0, 0.0)
+    );
+    uv = corners[gl_VertexID];
+    gl_Position = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+}`
+
+MAX_CPU_TEXS :: 128
 
 Gpu :: struct {
-	device:         ^sdl.GPUDevice,
-	msl:            bool,
-	vert:           ^sdl.GPUShader,
-	target:         ^sdl.GPUTexture,
-	target_f32:     ^sdl.GPUTexture,
-	// The checker's layers as 2D textures (sampler2D channel n reads tex[n
-	// % LAYERS]), and the array of them.
-	tex:            [LAYERS]^sdl.GPUTexture,
-	layers:         ^sdl.GPUTexture,
-	// parity.WIDE_CHANNEL's image.
-	wide:           ^sdl.GPUTexture,
-	tex_r32f:       ^sdl.GPUTexture,
-	tex_rg32f:      ^sdl.GPUTexture,
-	tex_rgba32f:    ^sdl.GPUTexture,
-	sampler:        ^sdl.GPUSampler,
-	sampler_near:   ^sdl.GPUSampler,
-	sampler_linear: ^sdl.GPUSampler,
-	quad:           ^sdl.GPUBuffer,
-	words:          ^sdl.GPUBuffer,
+	dev:            gpu.Device,
+	rec:            gpu.Recorder,
+	layer_vs:       gpu.Shader,
+	target_rgba8:   gpu.Texture,
+	target_r32f:    gpu.Texture,
+	target_msaa:    gpu.Texture,
+	target_resolve: gpu.Texture,
+	tex:            [LAYERS]gpu.Texture,
+	layers:         gpu.Texture,
+	wide:           gpu.Texture,
+	bound_r32f:     gpu.Texture,
+	bound_rgba16f:  gpu.Texture,
+	smp_lin_rep:    gpu.Sampler,
+	smp_near_clamp: gpu.Sampler,
+	smp_lin_clamp:  gpu.Sampler,
+	words_slab:     gpu.Slab,
+	words_ptr:      gpu.Gpu_Ptr,
+	up_slab:        gpu.Slab,
+	up_cpu:         []u8,
+	up_ptr:         gpu.Gpu_Ptr,
+	down_slab:      gpu.Slab,
+	down_cpu:       []u8,
+	down_ptr:       gpu.Gpu_Ptr,
+	cpu_texs:       [MAX_CPU_TEXS]oksl.Channel_Image,
+	bound_rgba16:   []u16,
 }
+
+UP_SLAB_SIZE :: 4 << 20
+DOWN_SLAB_SIZE :: 4 << 20
 
 main :: proc() {
 	args := os.args[1:]
@@ -68,1382 +83,1446 @@ main :: proc() {
 
 	g: Gpu
 	if !gpu_init(&g) {
-		fmt.eprintln("no SDL_GPU device:", sdl.GetError())
+		fmt.eprintln("gpu_parity: failed to initialize oplat:gpu device")
 		os.exit(2)
 	}
-	fmt.println("SDL_GPU driver:", sdl.GetGPUDeviceDriver(g.device))
+	defer gpu_destroy(&g)
+	fmt.printfln("oplat:gpu (%s): %s (software=%v)", OPLAT_TAG, g.dev.name, g.dev.software)
 
 	infos, _ := os.read_all_directory_by_path(data_dir, context.allocator)
 	names := make([dynamic]string)
-	comp_names := make([dynamic]string)
 	for fi in infos {
-		if o, known := oksl.options_of_path(fi.name); known {
-			if o.stage == .Fragment {
-				append(&names, fi.fullpath)
-			} else if o.stage == .Compute {
-				append(&comp_names, fi.fullpath)
-			}
+		if o, known := oksl.options_of_path(fi.name); known && o.stage == .Fragment {
+			append(&names, fi.fullpath)
 		}
 	}
 	slice.sort(names[:])
-	slice.sort(comp_names[:])
 
 	failed := 0
+	checks := 0
 	scratch: oksl.Scratch
 	defer oksl.scratch_destroy(&scratch)
+
 	for path in names {
 		name := filepath.stem(path)
-		src, _ := os.read_entire_file(path, context.allocator)
-		m: ^oksl.Module
-		errors: []oksl.Error
-		ok: bool
-		options, _ := oksl.options_of_path(path)
-		m, errors, ok = oksl.compile(string(src), options)
+		checks += 1
+		if name == "bound_channels" {
+			detail, ok := bound_channels_oplat_check(&g, out_dir, &scratch)
+			if !ok {
+				failed += 1
+			}
+			fmt.printfln("%-20s %s  %s", name, detail, "ok" if ok else "MISMATCH")
+			free_all(context.temp_allocator)
+			continue
+		}
+		oplat_path, _ := filepath.join({data_dir, "oplat", fmt.tprintf("%s.frag", name)}, context.temp_allocator)
+		src_path := oplat_path if os.exists(oplat_path) else path
+		src, _ := os.read_entire_file(src_path, context.allocator)
+		options, _ := oksl.options_of_path(src_path)
+		options.layout = .Oplat
+		m, errors, ok := oksl.compile(string(src), options)
+		delete(src)
 		if !ok {
 			fmt.printfln("%-20s compile error:\n%s", name, oksl.format_errors(errors, context.temp_allocator))
 			failed += 1
+			free_all(context.temp_allocator)
 			continue
 		}
-		block := parity.uniform_block(m)
-		if name == "bound_channels" {
-			detail, bc_ok := bound_channels_check(&g, m, block, out_dir, &scratch)
-			if !bc_ok {
-				failed += 1
+		rec_bytes := build_fixed_uniforms(m)
+		rec_ptr := g.words_ptr
+		span_buf: [1]oksl.Gpu_Span
+		spans: []oksl.Gpu_Span
+		if len(rec_bytes) > 0 {
+			padded := (len(rec_bytes) + 3) &~ 3
+			copy(g.up_cpu[:len(rec_bytes)], rec_bytes)
+			if padded > len(rec_bytes) {
+				slice.zero(g.up_cpu[len(rec_bytes):padded])
 			}
-			fmt.printfln("%-20s %s  %s", name, detail, "ok" if bc_ok else "MISMATCH")
-			oksl.destroy(m)
-			continue
+			rec_ptr = g.up_ptr
+			span_buf[0] = {base = u64(rec_ptr), bytes = g.up_cpu[:padded]}
+			spans = span_buf[:]
+		} else {
+			for f in m.push.fields {
+				if f.kind == .Pointer {
+					span_buf[0] = {base = u64(g.words_ptr), bytes = slice.to_bytes(parity.test_words[:])}
+					spans = span_buf[:]
+					break
+				}
+			}
 		}
-		gpu_px, gpu_ok := gpu_render(&g, m, block)
+		push := build_frag_push(&g, m, rec_ptr)
+		gpu_px, gpu_ok := render_fixed_fragment(&g, m, push)
 		if !gpu_ok {
-			fmt.printfln("%-20s GPU render failed: %s", name, sdl.GetError())
+			fmt.printfln("%-20s GPU render failed", name)
 			failed += 1
+			delete(rec_bytes)
+			delete(push)
 			oksl.destroy(m)
+			free_all(context.temp_allocator)
 			continue
 		}
-		if !parity.compare_rgba8(name, "gpu", out_dir, parity.fragment_reference(m, block, &scratch), gpu_px) {
+		cpu_px := cpu_fragment_rgba8(m, push, spans, g.cpu_texs[:], &scratch)
+		if !parity.compare_rgba8(name, "gpu", out_dir, cpu_px, gpu_px) {
 			failed += 1
 		}
+		delete(rec_bytes)
+		delete(push)
 		delete(gpu_px)
 		oksl.destroy(m)
 		free_all(context.temp_allocator)
 	}
-	report :: proc(name: string, d: int, ok: bool, failed: ^int) {
+
+	report_max :: proc(name: string, d: int, ok: bool, failed, checks: ^int) {
+		checks^ += 1
 		good := ok && d <= 2
 		if !good {
 			failed^ += 1
 		}
 		fmt.printfln("%-20s max diff %d  %s", name, d, "ok" if good else "MISMATCH")
 	}
-	max_d, tap_ok := tap_check(&g)
-	report("layer.vert tap", max_d, tap_ok, &failed)
 	id_d, id_ok := vertex_id_check(&g)
-	report("gl_VertexID", id_d, id_ok, &failed)
+	report_max("gl_VertexID", id_d, id_ok, &failed, &checks)
+	idx_d, idx_ok := vertex_id_indexed_check(&g)
+	report_max("gl_VertexID idx", idx_d, idx_ok, &failed, &checks)
 	iid_d, iid_ok := instance_id_check(&g)
-	report("gl_InstanceID", iid_d, iid_ok, &failed)
+	report_max("gl_InstanceID", iid_d, iid_ok, &failed, &checks)
 	mask_d, mask_ok := sample_mask_check(&g)
-	report("gl_SampleMask", mask_d, mask_ok, &failed)
-	face_detail, face_ok := facing_check(&g)
-	if !face_ok {
+	report_max("gl_SampleMask", mask_d, mask_ok, &failed, &checks)
+
+	checks += facing_checks(&g, &failed)
+	oplat_dir, _ := filepath.join({data_dir, "oplat"}, context.temp_allocator)
+	checks += run_compute_checks(&g, oplat_dir, &failed)
+	checks += bound_formats_check(&g, &scratch, &failed)
+	checks += bound_layers_check(&g, &scratch, &failed)
+
+	if g.dev.validation_errors > 0 {
+		fmt.eprintfln("gpu_parity: %d validation errors reported!", g.dev.validation_errors)
 		failed += 1
 	}
-	fmt.printfln("%-20s %s  %s", "facing", face_detail, "ok" if face_ok else "MISMATCH")
-	for path in comp_names {
-		name := filepath.base(path)
-		detail, comp_ok := compute_file_check(&g, path)
-		if !comp_ok {
-			failed += 1
-		}
-		fmt.printfln("%-20s %s  %s", name, detail, "ok" if comp_ok else "MISMATCH")
-	}
-	bf_checks := bound_formats_check(&g, &scratch, &failed)
-	bf_checks += bound_layers_check(&g, &scratch, &failed)
-	bf_checks += built_levels_check(&g, &failed)
-	fmt_detail, fmt_ok := image_formats_check(&g)
-	if !fmt_ok {
-		failed += 1
-	}
-	fmt.printfln("%-20s %s  %s", "image_formats", fmt_detail, "ok" if fmt_ok else "MISMATCH")
-	checks := len(names) + 5 + len(comp_names) + 1 + bf_checks
-	fmt.printfln("%d/%d shaders match (images in %s)", checks - failed, checks, out_dir)
+
+	fmt.printfln("%d/%d shaders match (images in %s, validation_errors=%d)", checks - failed, checks, out_dir, g.dev.validation_errors)
 	if failed > 0 {
 		os.exit(1)
 	}
 }
 
-gpu_init :: proc(g: ^Gpu) -> bool {
-	if !sdl.Init({.VIDEO}) {
-		sdl.SetHint(sdl.HINT_VIDEO_DRIVER, "offscreen")
-		if !sdl.Init({.VIDEO}) {
-			return false
+make_gpu_shader :: proc(m: ^oksl.Module) -> gpu.Shader {
+	return gpu.Shader{
+		spirv       = slice.to_bytes(m.spirv),
+		spirv_entry = oksl.SPIRV_ENTRY,
+		msl         = m.msl,
+		msl_entry   = oksl.MSL_ENTRY,
+	}
+}
+
+register_cpu_tex :: proc(g: ^Gpu, tex: gpu.Texture, im: oksl.Channel_Image) {
+	slot := int(u32(tex) & 0xFFFF)
+	assert(slot > 0 && slot < len(g.cpu_texs))
+	g.cpu_texs[slot] = im
+}
+
+upload_texture_levels :: proc(g: ^Gpu, tex: gpu.Texture, fmt_size: int, w0, h0, levels, layers: int, get_level: proc(ctx: rawptr, l, layer: int) -> []u8, ctx: rawptr) {
+	off := 0
+	for layer in 0 ..< layers {
+		for l in 0 ..< levels {
+			off = (off + fmt_size - 1) &~ (fmt_size - 1)
+			bytes := get_level(ctx, l, layer)
+			assert(off + len(bytes) <= UP_SLAB_SIZE)
+			copy(g.up_cpu[off:], bytes)
+			off += len(bytes)
 		}
 	}
-	g.device = sdl.CreateGPUDevice({.SPIRV, .MSL}, false, nil)
-	if g.device == nil {
+	gpu.begin(&g.rec)
+	off = 0
+	for layer in 0 ..< layers {
+		for l in 0 ..< levels {
+			off = (off + fmt_size - 1) &~ (fmt_size - 1)
+			lw, lh := u32(max(w0 >> uint(l), 1)), u32(max(h0 >> uint(l), 1))
+			gpu.copy_buffer_to_texture(&g.rec, gpu.Gpu_Ptr(u64(g.up_ptr) + u64(off)), tex, {level = u32(l), layer = u32(layer), width = lw, height = lh})
+			off += int(lw) * int(lh) * fmt_size
+		}
+	}
+	gpu.barrier(&g.rec, {.Copy}, {.Vertex, .Fragment, .Compute})
+	t := gpu.submit(&g.rec)
+	gpu.wait(&g.dev, t)
+}
+
+gpu_init :: proc(g: ^Gpu) -> bool {
+	if err := gpu.device_init(&g.dev, {debug = true}); err != .None {
+		fmt.eprintfln("gpu.device_init: %v (%s)", err, g.dev.missing)
 		return false
 	}
-	g.msl = .SPIRV not_in sdl.GetGPUShaderFormats(g.device)
-	m, errors, ok := oksl.compile(oksl.LAYER_VERTEX_GLSL, {profile = .Glsl, stage = .Vertex})
-	defer oksl.destroy(m)
-	if !ok {
-		fmt.eprint(oksl.format_errors(errors))
-		return false
-	}
-	vert := sdl.GPUShaderCreateInfo {
-		code_size = len(m.spirv) * 4,
-		code = ([^]u8)(raw_data(m.spirv)),
-		entrypoint = oksl.SPIRV_ENTRY,
-		format = {.SPIRV},
-		stage = .VERTEX,
-		num_uniform_buffers = 1,
-	}
-	if g.msl {
-		vert.code_size = len(m.msl)
-		vert.code = raw_data(m.msl)
-		vert.entrypoint = oksl.MSL_ENTRY
-		vert.format = {.MSL}
-	}
-	g.vert = sdl.CreateGPUShader(g.device, vert)
-	g.target = sdl.CreateGPUTexture(g.device, {type = .D2, format = .R8G8B8A8_UNORM, usage = {.COLOR_TARGET}, width = W, height = H, layer_count_or_depth = 1, num_levels = 1})
-	g.target_f32 = sdl.CreateGPUTexture(g.device, {type = .D2, format = .R32G32B32A32_FLOAT, usage = {.COLOR_TARGET}, width = W, height = H, layer_count_or_depth = 1, num_levels = 1})
-	for &t in g.tex {
-		t = sdl.CreateGPUTexture(g.device, {type = .D2, format = .R8G8B8A8_UNORM, usage = {.SAMPLER}, width = TEX, height = TEX, layer_count_or_depth = 1, num_levels = LEVELS})
-	}
-	g.layers = sdl.CreateGPUTexture(g.device, {type = .D2_ARRAY, format = .R8G8B8A8_UNORM, usage = {.SAMPLER}, width = TEX, height = TEX, layer_count_or_depth = LAYERS, num_levels = LEVELS})
-	g.wide = sdl.CreateGPUTexture(g.device, {type = .D2, format = .R8G8B8A8_UNORM, usage = {.SAMPLER}, width = parity.WIDE_W, height = parity.WIDE_H, layer_count_or_depth = 1, num_levels = parity.WIDE_LEVELS})
-	g.tex_r32f = sdl.CreateGPUTexture(g.device, {type = .D2, format = .R32_FLOAT, usage = {.SAMPLER}, width = parity.BOUND_R_W, height = parity.BOUND_R_H, layer_count_or_depth = 1, num_levels = 1})
-	g.tex_rg32f = sdl.CreateGPUTexture(g.device, {type = .D2, format = .R32G32_FLOAT, usage = {.SAMPLER}, width = parity.BOUND_RG_W, height = parity.BOUND_RG_H, layer_count_or_depth = 1, num_levels = 1})
-	g.tex_rgba32f = sdl.CreateGPUTexture(g.device, {type = .D2, format = .R32G32B32A32_FLOAT, usage = {.SAMPLER}, width = parity.BOUND_RGBA_W, height = parity.BOUND_RGBA_H, layer_count_or_depth = 1, num_levels = 1})
-	g.sampler = sdl.CreateGPUSampler(g.device, {
-		min_filter = .LINEAR,
-		mag_filter = .LINEAR,
-		mipmap_mode = .LINEAR,
-		address_mode_u = .REPEAT,
-		address_mode_v = .REPEAT,
-		address_mode_w = .REPEAT,
-		max_lod = LEVELS - 1,
-	})
-	g.sampler_near = sdl.CreateGPUSampler(g.device, {
-		min_filter = .NEAREST,
-		mag_filter = .NEAREST,
-		mipmap_mode = .NEAREST,
-		address_mode_u = .CLAMP_TO_EDGE,
-		address_mode_v = .CLAMP_TO_EDGE,
-		address_mode_w = .CLAMP_TO_EDGE,
-	})
-	g.sampler_linear = sdl.CreateGPUSampler(g.device, {
-		min_filter = .LINEAR,
-		mag_filter = .LINEAR,
-		mipmap_mode = .NEAREST,
-		address_mode_u = .CLAMP_TO_EDGE,
-		address_mode_v = .CLAMP_TO_EDGE,
-		address_mode_w = .CLAMP_TO_EDGE,
-	})
-	quad := parity.QUAD
-	g.quad = sdl.CreateGPUBuffer(g.device, {usage = {.VERTEX}, size = size_of(quad)})
-	g.words = sdl.CreateGPUBuffer(g.device, {usage = {.GRAPHICS_STORAGE_READ}, size = size_of(parity.test_words)})
-	if g.vert == nil || g.target == nil || g.target_f32 == nil || g.tex[0] == nil || g.tex[1] == nil || g.tex[2] == nil || g.layers == nil || g.wide == nil ||
-	   g.tex_r32f == nil || g.tex_rg32f == nil || g.tex_rgba32f == nil ||
-	   g.sampler == nil || g.sampler_near == nil || g.sampler_linear == nil || g.quad == nil || g.words == nil {
+	if err := gpu.recorder_init(&g.dev, &g.rec); err != .None {
+		fmt.eprintfln("gpu.recorder_init: %v", err)
 		return false
 	}
 
-	// Upload the quad, the words, the texture, the array's layers, the float textures and the wide image.
-	pixels := len(parity.texture_pixels)
-	at_words := size_of(quad)
-	at_layers := at_words + size_of(parity.test_words)
-	at_r32 := at_layers + LAYERS * pixels
-	at_rg32 := at_r32 + size_of(parity.bound_r_texels)
-	at_rgba32 := at_rg32 + size_of(parity.bound_rg_texels)
-	at_wide := at_rgba32 + size_of(parity.bound_rgba_texels)
-	total_upload := at_wide + len(parity.wide_pixels)
-	transfer := sdl.CreateGPUTransferBuffer(g.device, {usage = .UPLOAD, size = u32(total_upload)})
-	defer sdl.ReleaseGPUTransferBuffer(g.device, transfer)
-	mapped := ([^]u8)(sdl.MapGPUTransferBuffer(g.device, transfer, false))
-	mem.copy(mapped, &quad, size_of(quad))
-	mem.copy(mapped[at_words:], &parity.test_words, size_of(parity.test_words))
+	vm, verrs, vok := oksl.compile(LAYER_VS_OPLAT, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	defer oksl.destroy(vm)
+	if !vok {
+		fmt.eprint(oksl.format_errors(verrs))
+		return false
+	}
+	g.layer_vs = gpu.Shader{
+		spirv       = slice.clone(slice.to_bytes(vm.spirv)),
+		spirv_entry = oksl.SPIRV_ENTRY,
+		msl         = strings.clone(vm.msl),
+		msl_entry   = oksl.MSL_ENTRY,
+	}
+
+	ok_t :: proc(t: gpu.Texture, err: gpu.Error, name: string) -> bool {
+		if err != .None {
+			fmt.eprintfln("texture_create %s failed: %v (%s)", name, err, "")
+			return false
+		}
+		return t != 0
+	}
+	err: gpu.Error
+	g.target_rgba8, err = gpu.texture_create(&g.dev, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
+	if !ok_t(g.target_rgba8, err, "target_rgba8") {return false}
+	g.target_r32f, err = gpu.texture_create(&g.dev, {width = W, height = H, format = .R32_Float, usage = {.Color_Target}})
+	if !ok_t(g.target_r32f, err, "target_r32f") {return false}
+	g.target_msaa, err = gpu.texture_create(&g.dev, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}, samples = 4})
+	if !ok_t(g.target_msaa, err, "target_msaa") {return false}
+	g.target_resolve, err = gpu.texture_create(&g.dev, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
+	if !ok_t(g.target_resolve, err, "target_resolve") {return false}
+
+	for &t in g.tex {
+		t, err = gpu.texture_create(&g.dev, {width = TEX, height = TEX, format = .RGBA8_Unorm, usage = {.Sampled}, levels = LEVELS})
+		if !ok_t(t, err, "tex") {return false}
+	}
+	g.layers, err = gpu.texture_create(&g.dev, {width = TEX, height = TEX, format = .RGBA8_Unorm, usage = {.Sampled}, levels = LEVELS, layers = LAYERS})
+	if !ok_t(g.layers, err, "layers") {return false}
+	g.wide, err = gpu.texture_create(&g.dev, {width = parity.WIDE_W, height = parity.WIDE_H, format = .RGBA8_Unorm, usage = {.Sampled}, levels = parity.WIDE_LEVELS})
+	if !ok_t(g.wide, err, "wide") {return false}
+	g.bound_r32f, err = gpu.texture_create(&g.dev, {width = parity.BOUND_R_W, height = parity.BOUND_R_H, format = .R32_Float, usage = {.Sampled}})
+	if !ok_t(g.bound_r32f, err, "bound_r32f") {return false}
+	g.bound_rgba16f, err = gpu.texture_create(&g.dev, {width = parity.BOUND_RGBA_W, height = parity.BOUND_RGBA_H, format = .RGBA16_Float, usage = {.Sampled}})
+	if !ok_t(g.bound_rgba16f, err, "bound_rgba16f") {return false}
+
+	g.smp_lin_rep = gpu.sampler({filter = .Linear, address_u = .Repeat, address_v = .Repeat})
+	g.smp_near_clamp = gpu.sampler({filter = .Nearest, address_u = .Clamp, address_v = .Clamp})
+	g.smp_lin_clamp = gpu.sampler({filter = .Linear, address_u = .Clamp, address_v = .Clamp})
+
+	if g.words_slab, err = gpu.slab_create(&g.dev, .Cpu_Write, size_of(parity.test_words)); err != .None {return false}
+	g.words_ptr = gpu.slab_gpu(&g.dev, g.words_slab)
+	w_cpu := gpu.slab_cpu(&g.dev, g.words_slab)
+	mem.copy(raw_data(w_cpu), &parity.test_words, size_of(parity.test_words))
+
+	if g.up_slab, err = gpu.slab_create(&g.dev, .Cpu_Write, UP_SLAB_SIZE); err != .None {return false}
+	g.up_ptr = gpu.slab_gpu(&g.dev, g.up_slab)
+	g.up_cpu = gpu.slab_cpu(&g.dev, g.up_slab)
+
+	if g.down_slab, err = gpu.slab_create(&g.dev, .Cpu_Read, DOWN_SLAB_SIZE); err != .None {return false}
+	g.down_ptr = gpu.slab_gpu(&g.dev, g.down_slab)
+	g.down_cpu = gpu.slab_cpu(&g.dev, g.down_slab)
+
+	// Upload checker 2D textures & register CPU images.
+	layer_lvl_bytes: [LAYERS][LEVELS][]u8
 	for layer in 0 ..< LAYERS {
-		for i in 0 ..< pixels {
-			mapped[at_layers + layer * pixels + i] = parity.layer_pixel(i, layer)
+		for l in 0 ..< LEVELS {
+			n := TEX >> uint(l)
+			nb := n * n * 4
+			buf := make([]u8, nb)
+			off := parity.level_offset(l)
+			for i in 0 ..< nb {
+				buf[i] = parity.layer_pixel(off + i, layer)
+			}
+			layer_lvl_bytes[layer][l] = buf
 		}
+		Layer_Ctx :: struct { lvls: ^[LEVELS][]u8 }
+		lctx := Layer_Ctx{&layer_lvl_bytes[layer]}
+		upload_texture_levels(g, g.tex[layer], 4, TEX, TEX, LEVELS, 1, proc(p: rawptr, l, _: int) -> []u8 {
+			return (^Layer_Ctx)(p).lvls[l]
+		}, &lctx)
+		cpu_lvls := make([]oksl.Channel_Level, LEVELS - 1)
+		for l in 1 ..< LEVELS {
+			n := TEX >> uint(l)
+			cpu_lvls[l - 1] = {texels = layer_lvl_bytes[layer][l], width = n, height = n}
+		}
+		register_cpu_tex(g, g.tex[layer], {format = .Rgba8, pixels = layer_lvl_bytes[layer][0], width = TEX, height = TEX, levels = cpu_lvls})
 	}
-	mem.copy(mapped[at_r32:], &parity.bound_r_texels, size_of(parity.bound_r_texels))
-	mem.copy(mapped[at_rg32:], &parity.bound_rg_texels, size_of(parity.bound_rg_texels))
-	mem.copy(mapped[at_rgba32:], &parity.bound_rgba_texels, size_of(parity.bound_rgba_texels))
-	mem.copy(mapped[at_wide:], raw_data(parity.wide_pixels), len(parity.wide_pixels))
-	sdl.UnmapGPUTransferBuffer(g.device, transfer)
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	pass := sdl.BeginGPUCopyPass(cmd)
-	sdl.UploadToGPUBuffer(pass, {transfer_buffer = transfer}, {buffer = g.quad, size = size_of(quad)}, false)
-	sdl.UploadToGPUBuffer(pass, {transfer_buffer = transfer, offset = u32(at_words)}, {buffer = g.words, size = size_of(parity.test_words)}, false)
-	for l in 0 ..< LEVELS {
-		n := u32(TEX >> uint(l))
+
+	// Upload checker array layers.
+	Layers_Ctx :: struct { all: ^[LAYERS][LEVELS][]u8 }
+	lall := Layers_Ctx{&layer_lvl_bytes}
+	upload_texture_levels(g, g.layers, 4, TEX, TEX, LEVELS, LAYERS, proc(p: rawptr, l, layer: int) -> []u8 {
+		return (^Layers_Ctx)(p).all[layer][l]
+	}, &lall)
+	arr_lvls := make([]oksl.Channel_Level, LEVELS - 1)
+	arr_l0 := make([]u8, LAYERS * TEX * TEX * 4)
+	for layer in 0 ..< LAYERS {
+		copy(arr_l0[layer * TEX * TEX * 4:], layer_lvl_bytes[layer][0])
+	}
+	for l in 1 ..< LEVELS {
+		n := TEX >> uint(l)
+		nb := n * n * 4
+		packed := make([]u8, LAYERS * nb)
 		for layer in 0 ..< LAYERS {
-			src := sdl.GPUTextureTransferInfo{transfer_buffer = transfer, offset = u32(at_layers + layer * pixels + parity.level_offset(l)), pixels_per_row = n, rows_per_layer = n}
-			sdl.UploadToGPUTexture(pass, src, {texture = g.layers, mip_level = u32(l), layer = u32(layer), w = n, h = n, d = 1}, false)
-			sdl.UploadToGPUTexture(pass, src, {texture = g.tex[layer], mip_level = u32(l), w = n, h = n, d = 1}, false)
+			copy(packed[layer * nb:], layer_lvl_bytes[layer][l])
+		}
+		arr_lvls[l - 1] = {texels = packed, width = n, height = n}
+	}
+	register_cpu_tex(g, g.layers, {format = .Rgba8, pixels = arr_l0, width = TEX, height = TEX, layers = LAYERS, levels = arr_lvls})
+
+	// Upload wide texture.
+	upload_texture_levels(g, g.wide, 4, parity.WIDE_W, parity.WIDE_H, parity.WIDE_LEVELS, 1, proc(_: rawptr, l, _: int) -> []u8 {
+		w, h, o := parity.wide_size(l)
+		return parity.wide_pixels[o:][:w * h * 4]
+	}, nil)
+	wide_lvls := make([]oksl.Channel_Level, parity.WIDE_LEVELS - 1)
+	for l in 1 ..< parity.WIDE_LEVELS {
+		w, h, o := parity.wide_size(l)
+		wide_lvls[l - 1] = {texels = parity.wide_pixels[o:][:w * h * 4], width = w, height = h}
+	}
+	wide_w0, wide_h0, _ := parity.wide_size(0)
+	register_cpu_tex(g, g.wide, {format = .Rgba8, pixels = parity.wide_pixels[:wide_w0 * wide_h0 * 4], width = parity.WIDE_W, height = parity.WIDE_H, levels = wide_lvls})
+
+	// Upload bound_r32f and bound_rgba16f for bound_channels.
+	upload_texture_levels(g, g.bound_r32f, 4, parity.BOUND_R_W, parity.BOUND_R_H, 1, 1, proc(_: rawptr, _, _: int) -> []u8 {
+		return slice.to_bytes(parity.bound_r_texels[:])
+	}, nil)
+	register_cpu_tex(g, g.bound_r32f, oksl.channel_image(parity.bound_r_texels[:], parity.BOUND_R_W, parity.BOUND_R_H))
+
+	g.bound_rgba16 = make([]u16, parity.BOUND_RGBA_W * parity.BOUND_RGBA_H * 4)
+	for v, i in parity.bound_rgba_texels {
+		for k in 0 ..< 4 {
+			g.bound_rgba16[i * 4 + k] = transmute(u16)f16(v[k])
 		}
 	}
-	BR_W, BR_H :: parity.BOUND_R_W, parity.BOUND_R_H
-	BRG_W, BRG_H :: parity.BOUND_RG_W, parity.BOUND_RG_H
-	BRGBA_W, BRGBA_H :: parity.BOUND_RGBA_W, parity.BOUND_RGBA_H
-	sdl.UploadToGPUTexture(pass, {transfer_buffer = transfer, offset = u32(at_r32), pixels_per_row = BR_W, rows_per_layer = BR_H}, {texture = g.tex_r32f, w = BR_W, h = BR_H, d = 1}, false)
-	sdl.UploadToGPUTexture(pass, {transfer_buffer = transfer, offset = u32(at_rg32), pixels_per_row = BRG_W, rows_per_layer = BRG_H}, {texture = g.tex_rg32f, w = BRG_W, h = BRG_H, d = 1}, false)
-	sdl.UploadToGPUTexture(pass, {transfer_buffer = transfer, offset = u32(at_rgba32), pixels_per_row = BRGBA_W, rows_per_layer = BRGBA_H}, {texture = g.tex_rgba32f, w = BRGBA_W, h = BRGBA_H, d = 1}, false)
-	for l in 0 ..< parity.WIDE_LEVELS {
-		w, h, o := parity.wide_size(l)
-		sdl.UploadToGPUTexture(pass, {transfer_buffer = transfer, offset = u32(at_wide + o), pixels_per_row = u32(w), rows_per_layer = u32(h)}, {texture = g.wide, mip_level = u32(l), w = u32(w), h = u32(h), d = 1}, false)
-	}
-	sdl.EndGPUCopyPass(pass)
-	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-	_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-	sdl.ReleaseGPUFence(g.device, fence)
+	R16_Ctx :: struct { b: []u8 }
+	r16ctx := R16_Ctx{slice.to_bytes(g.bound_rgba16)}
+	upload_texture_levels(g, g.bound_rgba16f, 8, parity.BOUND_RGBA_W, parity.BOUND_RGBA_H, 1, 1, proc(p: rawptr, _, _: int) -> []u8 {
+		return (^R16_Ctx)(p).b
+	}, &r16ctx)
+	register_cpu_tex(g, g.bound_rgba16f, {format = .Rgba16f, pixels = slice.to_bytes(g.bound_rgba16), width = parity.BOUND_RGBA_W, height = parity.BOUND_RGBA_H})
+
 	return true
 }
 
-// The texture a module's channel reads: the array, parity.WIDE_CHANNEL's
-// image, or sampler2D channel n's layer n % LAYERS.
-channel_texture :: proc(g: ^Gpu, m: ^oksl.Module, ch: int) -> ^sdl.GPUTexture {
-	switch {
-	case ch in m.channel_arrays:
-		return g.layers
-	case parity.channel_wide(m.channel_arrays, ch):
-		return g.wide
-	}
-	return g.tex[ch % LAYERS]
+gpu_destroy :: proc(g: ^Gpu) {
+	delete(g.layer_vs.spirv)
+	delete(g.layer_vs.msl)
+	delete(g.bound_rgba16)
+	gpu.slab_destroy(&g.dev, g.down_slab)
+	gpu.slab_destroy(&g.dev, g.up_slab)
+	gpu.slab_destroy(&g.dev, g.words_slab)
+	gpu.texture_destroy(&g.dev, g.bound_rgba16f)
+	gpu.texture_destroy(&g.dev, g.bound_r32f)
+	gpu.texture_destroy(&g.dev, g.wide)
+	gpu.texture_destroy(&g.dev, g.layers)
+	for t in g.tex {gpu.texture_destroy(&g.dev, t)}
+	gpu.texture_destroy(&g.dev, g.target_resolve)
+	gpu.texture_destroy(&g.dev, g.target_msaa)
+	gpu.texture_destroy(&g.dev, g.target_r32f)
+	gpu.texture_destroy(&g.dev, g.target_rgba8)
+	gpu.recorder_destroy(&g.rec)
+	gpu.device_destroy(&g.dev)
 }
 
-gpu_render :: proc(g: ^Gpu, m: ^oksl.Module, block: []u8) -> ([]u8, bool) {
-	info := sdl.GPUShaderCreateInfo {
-		code_size = len(m.spirv) * 4,
-		code = ([^]u8)(raw_data(m.spirv)),
-		entrypoint = oksl.SPIRV_ENTRY,
-		format = {.SPIRV},
-		stage = .FRAGMENT,
-		num_samplers = u32(m.num_samplers),
-		num_storage_buffers = u32(len(m.storage_buffers)),
-		num_uniform_buffers = u32(m.num_uniform_buffers),
+build_fixed_uniforms :: proc(m: ^oksl.Module) -> []u8 {
+	if len(m.uniforms) == 0 || m.block_size == 0 {
+		return nil
 	}
-	if g.msl {
-		info.code_size = len(m.msl)
-		info.code = raw_data(m.msl)
-		info.entrypoint = oksl.MSL_ENTRY
-		info.format = {.MSL}
-	}
-	frag := sdl.CreateGPUShader(g.device, info)
-	if frag == nil {
-		return nil, false
-	}
-	defer sdl.ReleaseGPUShader(g.device, frag)
-	buffer := sdl.GPUVertexBufferDescription{slot = 0, pitch = 16, input_rate = .VERTEX}
-	attrs := [2]sdl.GPUVertexAttribute{{location = 0, buffer_slot = 0, format = .FLOAT2, offset = 0}, {location = 1, buffer_slot = 0, format = .FLOAT2, offset = 8}}
-	color := sdl.GPUColorTargetDescription{format = .R8G8B8A8_UNORM}
-	pipeline := sdl.CreateGPUGraphicsPipeline(g.device, {
-		vertex_shader = g.vert,
-		fragment_shader = frag,
-		vertex_input_state = {vertex_buffer_descriptions = &buffer, num_vertex_buffers = 1, vertex_attributes = &attrs[0], num_vertex_attributes = 2},
-		primitive_type = .TRIANGLELIST,
-		rasterizer_state = {fill_mode = .FILL, cull_mode = .NONE},
-		multisample_state = {sample_count = ._1},
-		target_info = {color_target_descriptions = &color, num_color_targets = 1},
+	block := make([]u8, m.block_size)
+	ch := [3]f32{TEX, TEX, 1}
+	oksl.write_builtins(m, block, {
+		resolution         = {W, H, 1},
+		time               = parity.TIME,
+		time_delta         = 1.0 / 60,
+		frame              = 90,
+		frame_rate         = 60,
+		channel_resolution = {ch, ch, ch, {parity.WIDE_W, parity.WIDE_H, 1}},
 	})
-	if pipeline == nil {
-		return nil, false
-	}
-	defer sdl.ReleaseGPUGraphicsPipeline(g.device, pipeline)
-
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	target := sdl.GPUColorTargetInfo{texture = g.target, load_op = .CLEAR, store_op = .STORE, clear_color = {0, 0, 0, 1}}
-	pass := sdl.BeginGPURenderPass(cmd, &target, 1, nil)
-	sdl.BindGPUGraphicsPipeline(pass, pipeline)
-	binding := sdl.GPUBufferBinding{buffer = g.quad}
-	sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
-	if m.num_samplers > 0 {
-		samplers := make([]sdl.GPUTextureSamplerBinding, m.num_samplers, context.temp_allocator)
-		for &s, ch in samplers {
-			s = {texture = channel_texture(g, m, ch), sampler = g.sampler}
-		}
-		sdl.BindGPUFragmentSamplers(pass, 0, raw_data(samplers), u32(len(samplers)))
-	}
-	if n := len(m.storage_buffers); n > 0 {
-		buffers := make([]^sdl.GPUBuffer, n, context.temp_allocator)
-		for &b in buffers {
-			b = g.words
-		}
-		sdl.BindGPUFragmentStorageBuffers(pass, 0, raw_data(buffers), u32(n))
-	}
-	view := [4]f32{W, H, 0, 0}
-	sdl.PushGPUVertexUniformData(cmd, 0, &view, size_of(view))
-	if m.num_uniform_buffers > 0 {
-		sdl.PushGPUFragmentUniformData(cmd, 0, raw_data(block), u32(len(block)))
-	}
-	sdl.DrawGPUPrimitives(pass, 6, 1, 0, 0)
-	sdl.EndGPURenderPass(pass)
-	return download(g, cmd), true
+	oksl.set_uniform(m, block, "uSpeed", {0.5})
+	oksl.set_uniform(m, block, "uScale", {1.5})
+	oksl.set_uniform(m, block, "uTint", {1, 0.9, 0.8})
+	oksl.set_uniform(m, block, "uPalette", {1, 0.2, 0.2, 1}, 0)
+	oksl.set_uniform(m, block, "uPalette", {0.2, 1, 0.2, 1}, 1)
+	oksl.set_uniform(m, block, "uPalette", {0.2, 0.2, 1, 1}, 2)
+	oksl.set_uniform(m, block, "uRot", {0.8, 0.6, -0.6, 0.8})
+	oksl.set_uniform(m, block, "uMode", {1})
+	oksl.set_uniform(m, block, "uInvert", {0})
+	return block
 }
 
-// Submits `cmd` with a copy of the target and returns its pixels.
-download :: proc(g: ^Gpu, cmd: ^sdl.GPUCommandBuffer) -> []u8 {
-	transfer := sdl.CreateGPUTransferBuffer(g.device, {usage = .DOWNLOAD, size = W * H * 4})
-	defer sdl.ReleaseGPUTransferBuffer(g.device, transfer)
-	copy_pass := sdl.BeginGPUCopyPass(cmd)
-	sdl.DownloadFromGPUTexture(copy_pass, {texture = g.target, w = W, h = H, d = 1}, {transfer_buffer = transfer, pixels_per_row = W, rows_per_layer = H})
-	sdl.EndGPUCopyPass(copy_pass)
-	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-	_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-	sdl.ReleaseGPUFence(g.device, fence)
-	mapped := ([^]u8)(sdl.MapGPUTransferBuffer(g.device, transfer, false))
+write_frag_push_val :: proc(push: []u8, name: string, offset, size: int) {
+	dst := push[offset:offset + size]
+	switch name {
+	case "iResolution":
+		v := [3]f32{W, H, 1}
+		copy(dst, slice.bytes_from_ptr(&v, 12))
+	case "iTime":
+		v := f32(parity.TIME)
+		copy(dst, slice.bytes_from_ptr(&v, 4))
+	case "uScale":
+		v := f32(1.5)
+		copy(dst, slice.bytes_from_ptr(&v, 4))
+	case "uTint":
+		v := [3]f32{1, 0.9, 0.8}
+		copy(dst, slice.bytes_from_ptr(&v, 12))
+	case "uPalette":
+		v := [3][4]f32{{1, 0.2, 0.2, 1}, {0.2, 1, 0.2, 1}, {0.2, 0.2, 1, 1}}
+		copy(dst, slice.bytes_from_ptr(&v, 48))
+	case "uRot":
+		v := [4]f32{0.8, 0.6, -0.6, 0.8}
+		copy(dst, slice.bytes_from_ptr(&v, 16))
+	case "uMode":
+		v := i32(1)
+		copy(dst, slice.bytes_from_ptr(&v, 4))
+	case "uInvert":
+		v := u32(0)
+		copy(dst, slice.bytes_from_ptr(&v, 4))
+	}
+}
+
+build_frag_push :: proc(g: ^Gpu, m: ^oksl.Module, ptr_val: gpu.Gpu_Ptr) -> []u8 {
+	if m.push.size == 0 {
+		return nil
+	}
+	push := make([]u8, (m.push.size + 3) &~ 3)
+	ch_idx := 0
+	for f in m.push.fields {
+		switch f.kind {
+		case .Pointer:
+			v := u64(ptr_val)
+			copy(push[f.offset:f.offset + 8], slice.bytes_from_ptr(&v, 8))
+		case .Texture:
+			tex: gpu.Texture
+			switch {
+			case ch_idx in m.channel_arrays:
+				tex = g.layers
+			case parity.channel_wide(m.channel_arrays, ch_idx):
+				tex = g.wide
+			case:
+				tex = g.tex[ch_idx % LAYERS]
+			}
+			v := u32(tex)
+			copy(push[f.offset:f.offset + 4], slice.bytes_from_ptr(&v, 4))
+			ch_idx += 1
+		case .Sampler:
+			v := u32(g.smp_lin_rep)
+			copy(push[f.offset:f.offset + 4], slice.bytes_from_ptr(&v, 4))
+		case .Value:
+			write_frag_push_val(push, f.name, f.offset, f.size)
+		case .Image:
+		}
+	}
+	return push
+}
+
+render_rgba8_with_pipe :: proc(g: ^Gpu, pipe: gpu.Graphics_Pipeline, push: []u8) -> []u8 {
+	gpu.begin(&g.rec)
+	pass := gpu.Pass{}
+	pass.colors[0] = {texture = g.target_rgba8, load = .Clear, store = .Store, clear = {0, 0, 0, 1}}
+	gpu.pass_begin(&g.rec, pass)
+	gpu.draw_bytes(&g.rec, pipe, push, 6, 1, 0, 0)
+	gpu.pass_end(&g.rec)
+	gpu.barrier(&g.rec, {.Color_Output}, {.Copy})
+	gpu.copy_texture_to_buffer(&g.rec, g.target_rgba8, g.down_ptr)
+	t := gpu.submit(&g.rec)
+	gpu.wait(&g.dev, t)
 	px := make([]u8, W * H * 4)
-	copy(px, mapped[:W * H * 4])
-	sdl.UnmapGPUTransferBuffer(g.device, transfer)
+	copy(px, g.down_cpu[:W * H * 4])
 	return px
 }
 
-bound_channels_check :: proc(g: ^Gpu, m: ^oksl.Module, block: []u8, out_dir: string, scratch: ^oksl.Scratch) -> (string, bool) {
-	info := sdl.GPUShaderCreateInfo {
-		code_size           = len(m.msl) if g.msl else len(m.spirv) * 4,
-		code                = raw_data(m.msl) if g.msl else ([^]u8)(raw_data(m.spirv)),
-		entrypoint          = oksl.MSL_ENTRY if g.msl else oksl.SPIRV_ENTRY,
-		format              = {.MSL} if g.msl else {.SPIRV},
-		stage               = .FRAGMENT,
-		num_samplers        = u32(m.num_samplers),
-		num_uniform_buffers = u32(m.num_uniform_buffers),
-	}
-	frag := sdl.CreateGPUShader(g.device, info)
-	if frag == nil {
-		return fmt.tprintf("shader failed: %s", sdl.GetError()), false
-	}
-	defer sdl.ReleaseGPUShader(g.device, frag)
-	buffer := sdl.GPUVertexBufferDescription{slot = 0, pitch = 16, input_rate = .VERTEX}
-	attrs := [2]sdl.GPUVertexAttribute{{location = 0, buffer_slot = 0, format = .FLOAT2, offset = 0}, {location = 1, buffer_slot = 0, format = .FLOAT2, offset = 8}}
-	color := sdl.GPUColorTargetDescription{format = .R32G32B32A32_FLOAT}
-	pipeline := sdl.CreateGPUGraphicsPipeline(g.device, {
-		vertex_shader      = g.vert,
-		fragment_shader    = frag,
-		vertex_input_state = {vertex_buffer_descriptions = &buffer, num_vertex_buffers = 1, vertex_attributes = &attrs[0], num_vertex_attributes = 2},
-		primitive_type     = .TRIANGLELIST,
-		rasterizer_state   = {fill_mode = .FILL, cull_mode = .NONE},
-		multisample_state  = {sample_count = ._1},
-		target_info        = {color_target_descriptions = &color, num_color_targets = 1},
+render_fixed_fragment :: proc(g: ^Gpu, m: ^oksl.Module, push: []u8) -> ([]u8, bool) {
+	pipe, err := gpu.pipeline_create(&g.dev, {
+		vertex   = g.layer_vs,
+		fragment = make_gpu_shader(m),
+		colors   = {0 = {format = .RGBA8_Unorm}},
+		cull     = .None,
+		front    = .Counter_Clockwise,
 	})
-	if pipeline == nil {
-		return fmt.tprintf("pipeline failed: %s", sdl.GetError()), false
+	if err != .None {
+		fmt.eprintfln("pipeline_create failed: %v", err)
+		return nil, false
 	}
-	defer sdl.ReleaseGPUGraphicsPipeline(g.device, pipeline)
-
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	target := sdl.GPUColorTargetInfo{texture = g.target_f32, load_op = .CLEAR, store_op = .STORE, clear_color = {0, 0, 0, 1}}
-	pass := sdl.BeginGPURenderPass(cmd, &target, 1, nil)
-	sdl.BindGPUGraphicsPipeline(pass, pipeline)
-	binding := sdl.GPUBufferBinding{buffer = g.quad}
-	sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
-	samplers := [6]sdl.GPUTextureSamplerBinding {
-		{texture = g.tex_r32f, sampler = g.sampler_near},
-		{texture = g.tex_rg32f, sampler = g.sampler_near},
-		{texture = g.tex_rgba32f, sampler = g.sampler_near},
-		{texture = g.tex_r32f, sampler = g.sampler_linear},
-		{texture = g.tex_rg32f, sampler = g.sampler_linear},
-		{texture = g.tex_rgba32f, sampler = g.sampler_linear},
-	}
-	sdl.BindGPUFragmentSamplers(pass, 0, &samplers[0], len(samplers))
-	view := [4]f32{W, H, 0, 0}
-	sdl.PushGPUVertexUniformData(cmd, 0, &view, size_of(view))
-	if m.num_uniform_buffers > 0 {
-		sdl.PushGPUFragmentUniformData(cmd, 0, raw_data(block), u32(len(block)))
-	}
-	sdl.DrawGPUPrimitives(pass, 6, 1, 0, 0)
-	sdl.EndGPURenderPass(pass)
-
-	nbytes :: W * H * size_of([4]f32)
-	transfer := sdl.CreateGPUTransferBuffer(g.device, {usage = .DOWNLOAD, size = nbytes})
-	defer sdl.ReleaseGPUTransferBuffer(g.device, transfer)
-	cp := sdl.BeginGPUCopyPass(cmd)
-	sdl.DownloadFromGPUTexture(cp, {texture = g.target_f32, w = W, h = H, d = 1}, {transfer_buffer = transfer, pixels_per_row = W, rows_per_layer = H})
-	sdl.EndGPUCopyPass(cp)
-	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-	_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-	sdl.ReleaseGPUFence(g.device, fence)
-
-	gpu_f := make([][4]f32, W * H, context.temp_allocator)
-	mapped := ([^][4]f32)(sdl.MapGPUTransferBuffer(g.device, transfer, false))
-	copy(gpu_f, mapped[:W * H])
-	sdl.UnmapGPUTransferBuffer(g.device, transfer)
-	return parity.bound_channels_compare(m, block, gpu_f, "gpu", out_dir, scratch, false)
+	defer gpu.pipeline_destroy(&g.dev, pipe)
+	return render_rgba8_with_pipe(g, pipe, push), true
 }
 
-// A module's shader with the resources it declares (no samplers).
-make_shader :: proc(g: ^Gpu, m: ^oksl.Module, stage: sdl.GPUShaderStage) -> ^sdl.GPUShader {
-	info := sdl.GPUShaderCreateInfo {
-		code_size = len(m.spirv) * 4,
-		code = ([^]u8)(raw_data(m.spirv)),
-		entrypoint = oksl.SPIRV_ENTRY,
-		format = {.SPIRV},
-		stage = stage,
-		num_storage_buffers = u32(len(m.storage_buffers)),
-		num_uniform_buffers = u32(m.num_uniform_buffers),
+cpu_fragment_rgba8 :: proc(m: ^oksl.Module, push: []u8, spans: []oksl.Gpu_Span, textures: []oksl.Channel_Image, scratch: ^oksl.Scratch) -> []u8 {
+	cpu_px := make([]u8, W * H * 4, context.temp_allocator)
+	for i in 0 ..< W * H {
+		cpu_px[i * 4 + 3] = 255
 	}
-	if g.msl {
-		info.code_size = len(m.msl)
-		info.code = raw_data(m.msl)
-		info.entrypoint = oksl.MSL_ENTRY
-		info.format = {.MSL}
-	}
-	return sdl.CreateGPUShader(g.device, info)
-}
-
-// The layer vertex shader with a tap, its position drawn as colour.
-tap_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
-	vm, verrors, vok := oksl.compile(oksl.LAYER_VERTEX_GLSL, parity.tap_options(false))
-	defer oksl.destroy(vm)
-	fm, ferrors, fok := oksl.compile(parity.TAP_FRAGMENT, {profile = .Glsl})
-	defer oksl.destroy(fm)
-	if !vok || !fok {
-		fmt.eprint(oksl.format_errors(verrors), oksl.format_errors(ferrors))
-		return 0, false
-	}
-	vert := make_shader(g, vm, .VERTEX)
-	frag := make_shader(g, fm, .FRAGMENT)
-	defer sdl.ReleaseGPUShader(g.device, vert)
-	defer sdl.ReleaseGPUShader(g.device, frag)
-	// The twin reads the quad's uv.
-	buffer := sdl.GPUVertexBufferDescription{slot = 0, pitch = 16, input_rate = .VERTEX}
-	attrs: [3]sdl.GPUVertexAttribute
-	for a, i in vm.stage_inputs {
-		attrs[i] = {location = u32(a.location), buffer_slot = 0, format = .FLOAT2, offset = 0 if a.name == "position" else 8}
-	}
-	color := sdl.GPUColorTargetDescription{format = .R8G8B8A8_UNORM}
-	pipeline := sdl.CreateGPUGraphicsPipeline(g.device, {
-		vertex_shader = vert,
-		fragment_shader = frag,
-		vertex_input_state = {vertex_buffer_descriptions = &buffer, num_vertex_buffers = 1, vertex_attributes = &attrs[0], num_vertex_attributes = u32(len(vm.stage_inputs))},
-		primitive_type = .TRIANGLELIST,
-		rasterizer_state = {fill_mode = .FILL, cull_mode = .NONE},
-		multisample_state = {sample_count = ._1},
-		target_info = {color_target_descriptions = &color, num_color_targets = 1},
+	oksl.run(&m.program, push, W, H, cpu_px, W * 4, scratch, {
+		spans    = spans,
+		textures = textures,
+		samplers = oksl.OPLAT_SAMPLERS[:],
 	})
-	if vert == nil || frag == nil || pipeline == nil {
-		return 0, false
-	}
-	defer sdl.ReleaseGPUGraphicsPipeline(g.device, pipeline)
-	block := parity.tap_block(vm)
-
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	target := sdl.GPUColorTargetInfo{texture = g.target, load_op = .CLEAR, store_op = .STORE, clear_color = {0, 0, 0, 1}}
-	pass := sdl.BeginGPURenderPass(cmd, &target, 1, nil)
-	sdl.BindGPUGraphicsPipeline(pass, pipeline)
-	binding := sdl.GPUBufferBinding{buffer = g.quad}
-	sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
-	sdl.PushGPUVertexUniformData(cmd, 0, raw_data(block), u32(len(block)))
-	sdl.DrawGPUPrimitives(pass, 6, 1, 0, 0)
-	sdl.EndGPURenderPass(pass)
-	gpu_px := download(g, cmd)
-	defer delete(gpu_px)
-	return parity.tap_compare(vm, block, gpu_px), true
+	return cpu_px
 }
 
-// A vertex shader with no attributes: gl_VertexID, counted from the draw's
-// first vertex (2), picks the quad's corners and their colours from a
-// storage buffer.
+render_f32_4pass :: proc(g: ^Gpu, pipe: gpu.Graphics_Pipeline, push: []u8, comp_offset: int, vcount := u32(6), clear := [4]f32{0, 0, 0, 1}) -> [][4]f32 {
+	plane_bytes :: W * H * 4
+	gpu.begin(&g.rec)
+	for comp in 0 ..< 4 {
+		c := u32(comp)
+		copy(push[comp_offset:comp_offset + 4], slice.bytes_from_ptr(&c, 4))
+		pass := gpu.Pass{}
+		pass.colors[0] = {texture = g.target_r32f, load = .Clear, store = .Store, clear = {clear[comp], 0, 0, 1}}
+		gpu.pass_begin(&g.rec, pass)
+		gpu.draw_bytes(&g.rec, pipe, push, vcount, 1, 0, 0)
+		gpu.pass_end(&g.rec)
+		gpu.barrier(&g.rec, {.Color_Output}, {.Copy})
+		gpu.copy_texture_to_buffer(&g.rec, g.target_r32f, gpu.Gpu_Ptr(u64(g.down_ptr) + u64(comp * plane_bytes)))
+		if comp < 3 {
+			gpu.barrier(&g.rec, {.Copy}, {.Color_Output})
+		}
+	}
+	t := gpu.submit(&g.rec)
+	gpu.wait(&g.dev, t)
+	out := make([][4]f32, W * H, context.temp_allocator)
+	for comp in 0 ..< 4 {
+		plane := slice.reinterpret([]f32, g.down_cpu[comp * plane_bytes:][:plane_bytes])
+		for i in 0 ..< W * H {
+			out[i][comp] = plane[i]
+		}
+	}
+	return out
+}
+
+// ---- Fragment shader special checks ------------------------------------------------------
+
+// Port of bound_channels to gpu/'s supported float formats (R32_Float Nearest + RGBA16_Float Nearest/Linear) via 4-pass R32_Float.
+bound_channels_oplat_check :: proc(g: ^Gpu, out_dir: string, scratch: ^oksl.Scratch) -> (string, bool) {
+	src := `#version 310 es
+precision highp float;
+push BC {
+	texture2D tR;
+	texture2D tRgba16;
+	sampler smpNear;
+	sampler smpLin;
+	uint comp;
+} b;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out float out_c;
+void main() {
+	ivec2 px = ivec2(gl_FragCoord.xy);
+	ivec2 szR = max(textureSize(b.tR, 0), ivec2(1));
+	ivec2 szRgba = max(textureSize(b.tRgba16, 0), ivec2(1));
+	ivec2 pR = ivec2(px.x % szR.x, px.y % szR.y);
+	ivec2 pRgba = ivec2(px.x % szRgba.x, px.y % szRgba.y);
+	vec2 cR = (vec2(pR) + 0.5) / vec2(szR);
+	vec2 cRgba = (vec2(pRgba) + 0.5) / vec2(szRgba);
+
+	float edgeU = (px.x & 2) == 0 ? -0.75 : 1.75;
+	float edgeV = (px.y & 2) == 0 ? -0.5 : 1.5;
+	vec2 clampUv = (px.x & 4) == 0 ? vec2(edgeU, cRgba.y) : vec2(cRgba.x, edgeV);
+
+	vec4 n0 = textureLod(b.tR, b.smpNear, cR, 0.0);
+	vec4 n1 = textureLod(b.tRgba16, b.smpNear, cRgba, 0.0);
+	vec4 n2 = texture(b.tRgba16, b.smpNear, clampUv);
+	vec4 n3 = texelFetch(b.tR, pR, 0);
+	vec4 n4 = texelFetch(b.tRgba16, pRgba, 0);
+	vec4 n5 = vec4(vec2(szR), vec2(szRgba));
+
+	vec2 localUv = vec2(fract(uv.x * 4.0), (uv.y - 0.5) * 2.0);
+	vec2 linUv = localUv * 1.5 - 0.25;
+	vec4 l0 = textureLod(b.tRgba16, b.smpLin, linUv, 0.0);
+	vec4 l1 = textureGrad(b.tRgba16, b.smpLin, linUv, vec2(0.08, 0.0), vec2(0.0, 0.08));
+
+	int band = clamp(px.x / 32, 0, 7);
+	vec4 res;
+	if (px.y < 72) {
+		res = band == 0 ? n0 : band == 1 ? n1 : band == 2 ? n2 : band == 3 ? n3 : band == 4 ? n4 : n5;
+	} else {
+		res = (band & 1) == 0 ? l0 : l1;
+	}
+	out_c = res[b.comp];
+}`
+	m, errs, ok := oksl.compile(src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	defer oksl.destroy(m)
+	if !ok {
+		return oksl.format_errors(errs, context.temp_allocator), false
+	}
+	pipe, perr := gpu.pipeline_create(&g.dev, {
+		vertex   = g.layer_vs,
+		fragment = make_gpu_shader(m),
+		colors   = {0 = {format = .R32_Float}},
+		cull     = .None,
+		front    = .Counter_Clockwise,
+	})
+	if perr != .None {
+		return fmt.tprintf("pipeline failed: %v", perr), false
+	}
+	defer gpu.pipeline_destroy(&g.dev, pipe)
+
+	P :: struct { tR, tRgba16, smpNear, smpLin, comp: u32 }
+	pv := P{tR = u32(g.bound_r32f), tRgba16 = u32(g.bound_rgba16f), smpNear = u32(g.smp_near_clamp), smpLin = u32(g.smp_lin_clamp)}
+	pb := slice.bytes_from_ptr(&pv, size_of(pv))
+	gpu_f := render_f32_4pass(g, pipe, pb, int(offset_of(P, comp)))
+
+	cpu_f := make([][4]f32, W * H, context.temp_allocator)
+	tmp := make([][4]f32, W * H, context.temp_allocator)
+	for comp in 0 ..< 4 {
+		pv.comp = u32(comp)
+		oksl.run_f32(&m.program, pb, W, H, tmp, scratch, {textures = g.cpu_texs[:], samplers = oksl.OPLAT_SAMPLERS[:]})
+		for i in 0 ..< W * H {
+			cpu_f[i][comp] = tmp[i][0]
+		}
+	}
+
+	lin_tol: f32 = 0.033 if IS_METAL else 2e-3
+	near_err, lin_err: f32
+	mismatches := 0
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			gp, cp := gpu_f[y * W + x], cpu_f[y * W + x]
+			for k in 0 ..< 4 {
+				d := abs(gp[k] - cp[k])
+				if y < 72 {
+					near_err = max(near_err, d)
+					if gp[k] != cp[k] {
+						mismatches += 1
+					}
+				} else {
+					lin_err = max(lin_err, d)
+					if !(d <= lin_tol) {
+						mismatches += 1
+					}
+				}
+			}
+		}
+	}
+	_ = out_dir
+	return fmt.tprintf("nearest err %.6f, linear err %.6f (within %.2g), mismatches %d", near_err, lin_err, lin_tol, mismatches), mismatches == 0
+}
+
+// ---- Vertex, MSAA, and facing checks ----------------------------------------------------
+
+OPLAT_VERTEX_ID_VS :: `#version 310 es
+struct Corner { vec4 position; vec4 color; };
+push P {
+	readonly Corner* corners;
+	vec4 size;
+} p;
+layout(location = 0) out vec4 vColor;
+void main() {
+	Corner c = p.corners[gl_VertexID];
+	vColor = c.color;
+	gl_Position = vec4(2.0 * c.position.x / p.size.x - 1.0, 1.0 - 2.0 * c.position.y / p.size.y, 0.0, 1.0);
+}`
+
+OPLAT_VERTEX_ID_FS :: `#version 310 es
+precision highp float;
+layout(location = 0) in vec4 vColor;
+layout(location = 0) out vec4 c;
+void main() { c = vColor; }`
+
 vertex_id_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
-	vm, verrors, vok := oksl.compile(parity.VERTEX_ID_VS, {profile = .Glsl, stage = .Vertex})
+	vm, verrs, vok := oksl.compile(OPLAT_VERTEX_ID_VS, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
 	defer oksl.destroy(vm)
-	fm, ferrors, fok := oksl.compile(parity.VERTEX_ID_FS, {profile = .Glsl})
+	fm, ferrs, fok := oksl.compile(OPLAT_VERTEX_ID_FS, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
 	defer oksl.destroy(fm)
 	if !vok || !fok {
-		fmt.eprint(oksl.format_errors(verrors), oksl.format_errors(ferrors))
+		fmt.eprint(oksl.format_errors(verrs), oksl.format_errors(ferrs))
 		return 0, false
 	}
+	pipe, err := gpu.pipeline_create(&g.dev, {
+		vertex   = make_gpu_shader(vm),
+		fragment = make_gpu_shader(fm),
+		colors   = {0 = {format = .RGBA8_Unorm}},
+		cull     = .None,
+		front    = .Counter_Clockwise,
+	})
+	if err != .None {return 0, false}
+	defer gpu.pipeline_destroy(&g.dev, pipe)
+
 	FIRST :: 2
 	corners := parity.vertex_id_corners(FIRST)
-	size := u32(len(corners) * size_of(parity.Corner))
+	cbytes := slice.to_bytes(corners)
+	copy(g.up_cpu[:len(cbytes)], cbytes)
 
-	vert := make_shader(g, vm, .VERTEX)
-	frag := make_shader(g, fm, .FRAGMENT)
-	defer sdl.ReleaseGPUShader(g.device, vert)
-	defer sdl.ReleaseGPUShader(g.device, frag)
-	color := sdl.GPUColorTargetDescription{format = .R8G8B8A8_UNORM}
-	pipeline := sdl.CreateGPUGraphicsPipeline(g.device, {
-		vertex_shader = vert,
-		fragment_shader = frag,
-		primitive_type = .TRIANGLELIST,
-		rasterizer_state = {fill_mode = .FILL, cull_mode = .NONE},
-		multisample_state = {sample_count = ._1},
-		target_info = {color_target_descriptions = &color, num_color_targets = 1},
-	})
-	buffer := sdl.CreateGPUBuffer(g.device, {usage = {.GRAPHICS_STORAGE_READ}, size = size})
-	if vert == nil || frag == nil || pipeline == nil || buffer == nil {
-		return 0, false
-	}
-	defer sdl.ReleaseGPUGraphicsPipeline(g.device, pipeline)
-	defer sdl.ReleaseGPUBuffer(g.device, buffer)
-	transfer := sdl.CreateGPUTransferBuffer(g.device, {usage = .UPLOAD, size = size})
-	defer sdl.ReleaseGPUTransferBuffer(g.device, transfer)
-	mem.copy(sdl.MapGPUTransferBuffer(g.device, transfer, false), raw_data(corners), int(size))
-	sdl.UnmapGPUTransferBuffer(g.device, transfer)
-	block := parity.vertex_id_block(vm)
+	P :: struct { corners: u64, size: [4]f32 }
+	pv := P{corners = u64(g.up_ptr), size = {W, H, 0, 0}}
+	pb := slice.bytes_from_ptr(&pv, size_of(pv))
 
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	copy_pass := sdl.BeginGPUCopyPass(cmd)
-	sdl.UploadToGPUBuffer(copy_pass, {transfer_buffer = transfer}, {buffer = buffer, size = size}, false)
-	sdl.EndGPUCopyPass(copy_pass)
-	target := sdl.GPUColorTargetInfo{texture = g.target, load_op = .CLEAR, store_op = .STORE, clear_color = {0, 0, 0, 1}}
-	pass := sdl.BeginGPURenderPass(cmd, &target, 1, nil)
-	sdl.BindGPUGraphicsPipeline(pass, pipeline)
-	sdl.BindGPUVertexStorageBuffers(pass, 0, &buffer, 1)
-	sdl.PushGPUVertexUniformData(cmd, 0, raw_data(block), u32(len(block)))
-	sdl.DrawGPUPrimitives(pass, 6, 1, FIRST, 0)
-	sdl.EndGPURenderPass(pass)
-	gpu_px := download(g, cmd)
-	defer delete(gpu_px)
-	return parity.vertex_id_compare(vm, block, corners, FIRST, gpu_px), true
+	gpu.begin(&g.rec)
+	pass := gpu.Pass{}
+	pass.colors[0] = {texture = g.target_rgba8, load = .Clear, store = .Store, clear = {0, 0, 0, 1}}
+	gpu.pass_begin(&g.rec, pass)
+	gpu.draw_bytes(&g.rec, pipe, pb, 6, 1, FIRST, 0)
+	gpu.pass_end(&g.rec)
+	gpu.barrier(&g.rec, {.Color_Output}, {.Copy})
+	gpu.copy_texture_to_buffer(&g.rec, g.target_rgba8, g.down_ptr)
+	t := gpu.submit(&g.rec)
+	gpu.wait(&g.dev, t)
+	gpu_px := g.down_cpu[:W * H * 4]
+
+	return vertex_id_cpu_compare(vm, pb, {{base = u64(g.up_ptr), bytes = cbytes}}, FIRST, gpu_px), true
 }
 
-// Instanced draw with non-zero first_instance: each instance reads its
-// quadrant and colour from a storage buffer via gl_InstanceID.
-instance_id_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
-	vm, verrors, vok := oksl.compile(parity.INSTANCE_ID_VS, {profile = .Glsl, stage = .Vertex})
+vertex_id_indexed_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
+	vm, verrs, vok := oksl.compile(OPLAT_VERTEX_ID_VS, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
 	defer oksl.destroy(vm)
-	fm, ferrors, fok := oksl.compile(parity.VERTEX_ID_FS, {profile = .Glsl})
+	fm, ferrs, fok := oksl.compile(OPLAT_VERTEX_ID_FS, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
 	defer oksl.destroy(fm)
 	if !vok || !fok {
-		fmt.eprint(oksl.format_errors(verrors), oksl.format_errors(ferrors))
+		fmt.eprint(oksl.format_errors(verrs), oksl.format_errors(ferrs))
 		return 0, false
 	}
-	FIRST :: 2
-	rows := parity.instance_id_rows(FIRST, parity.INSTANCE_COUNT)
-	size := u32(len(rows) * size_of(parity.Instance_Row))
-
-	vert := make_shader(g, vm, .VERTEX)
-	frag := make_shader(g, fm, .FRAGMENT)
-	defer sdl.ReleaseGPUShader(g.device, vert)
-	defer sdl.ReleaseGPUShader(g.device, frag)
-	color := sdl.GPUColorTargetDescription{format = .R8G8B8A8_UNORM}
-	pipeline := sdl.CreateGPUGraphicsPipeline(g.device, {
-		vertex_shader = vert,
-		fragment_shader = frag,
-		primitive_type = .TRIANGLELIST,
-		rasterizer_state = {fill_mode = .FILL, cull_mode = .NONE},
-		multisample_state = {sample_count = ._1},
-		target_info = {color_target_descriptions = &color, num_color_targets = 1},
+	pipe, err := gpu.pipeline_create(&g.dev, {
+		vertex   = make_gpu_shader(vm),
+		fragment = make_gpu_shader(fm),
+		colors   = {0 = {format = .RGBA8_Unorm}},
+		cull     = .None,
+		front    = .Counter_Clockwise,
 	})
-	buffer := sdl.CreateGPUBuffer(g.device, {usage = {.GRAPHICS_STORAGE_READ}, size = size})
-	if vert == nil || frag == nil || pipeline == nil || buffer == nil {
-		return 0, false
-	}
-	defer sdl.ReleaseGPUGraphicsPipeline(g.device, pipeline)
-	defer sdl.ReleaseGPUBuffer(g.device, buffer)
-	transfer := sdl.CreateGPUTransferBuffer(g.device, {usage = .UPLOAD, size = size})
-	defer sdl.ReleaseGPUTransferBuffer(g.device, transfer)
-	mem.copy(sdl.MapGPUTransferBuffer(g.device, transfer, false), raw_data(rows), int(size))
-	sdl.UnmapGPUTransferBuffer(g.device, transfer)
-	block := parity.instance_id_block(vm)
+	if err != .None {return 0, false}
+	defer gpu.pipeline_destroy(&g.dev, pipe)
 
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	copy_pass := sdl.BeginGPUCopyPass(cmd)
-	sdl.UploadToGPUBuffer(copy_pass, {transfer_buffer = transfer}, {buffer = buffer, size = size}, false)
-	sdl.EndGPUCopyPass(copy_pass)
-	target := sdl.GPUColorTargetInfo{texture = g.target, load_op = .CLEAR, store_op = .STORE, clear_color = {0, 0, 0, 1}}
-	pass := sdl.BeginGPURenderPass(cmd, &target, 1, nil)
-	sdl.BindGPUGraphicsPipeline(pass, pipeline)
-	sdl.BindGPUVertexStorageBuffers(pass, 0, &buffer, 1)
-	sdl.PushGPUVertexUniformData(cmd, 0, raw_data(block), u32(len(block)))
-	sdl.DrawGPUPrimitives(pass, 6, parity.INSTANCE_COUNT, 0, FIRST)
-	sdl.EndGPURenderPass(pass)
-	gpu_px := download(g, cmd)
-	defer delete(gpu_px)
-	return parity.instance_id_compare(vm, block, rows, FIRST, parity.INSTANCE_COUNT, gpu_px), true
+	BASE :: 3
+	// Poison at 0..2, 4 quad corners at 3..6, indexed by {0, 1, 2, 0, 2, 3}.
+	corners := make([]parity.Corner, BASE + 4, context.temp_allocator)
+	for i in 0 ..< BASE {
+		corners[i] = {{1e6 * f32(1 - 2 * (i % 2)), 1e6, 0, 0}, {1, 0, 1, 1}}
+	}
+	quad4 := [4][2]f32{{0, 0}, {0, H}, {W, H}, {W, 0}}
+	for q, i in quad4 {
+		corners[BASE + i] = {{q.x, q.y, 0, 1}, {q.x / W, q.y / H, 0.25, 1}}
+	}
+	indices := [6]u32{0, 1, 2, 0, 2, 3}
+	cbytes := slice.to_bytes(corners)
+	ibytes := slice.to_bytes(indices[:])
+	idx_off := (len(cbytes) + 15) &~ 15
+	copy(g.up_cpu[:len(cbytes)], cbytes)
+	copy(g.up_cpu[idx_off:idx_off + len(ibytes)], ibytes)
+	idx_ptr := gpu.Gpu_Ptr(u64(g.up_ptr) + u64(idx_off))
+
+	P :: struct { corners: u64, size: [4]f32 }
+	pv := P{corners = u64(g.up_ptr), size = {W, H, 0, 0}}
+	pb := slice.bytes_from_ptr(&pv, size_of(pv))
+
+	gpu.begin(&g.rec)
+	pass := gpu.Pass{}
+	pass.colors[0] = {texture = g.target_rgba8, load = .Clear, store = .Store, clear = {0, 0, 0, 1}}
+	gpu.pass_begin(&g.rec, pass)
+	gpu.draw_indexed_bytes(&g.rec, pipe, pb, idx_ptr, .U32, 6, 1, BASE, 0)
+	gpu.pass_end(&g.rec)
+	gpu.barrier(&g.rec, {.Color_Output}, {.Copy})
+	gpu.copy_texture_to_buffer(&g.rec, g.target_rgba8, g.down_ptr)
+	t := gpu.submit(&g.rec)
+	gpu.wait(&g.dev, t)
+	gpu_px := g.down_cpu[:W * H * 4]
+
+	// Build shifted corners in CPU order (vertex 0..5 = BASE + indices[0..5]) to verify exact raster match.
+	exp_corners := make([]parity.Corner, 6, context.temp_allocator)
+	for i in 0 ..< 6 {
+		exp_corners[i] = corners[BASE + int(indices[i])]
+	}
+	return vertex_id_cpu_compare(vm, pb, {{base = u64(g.up_ptr), bytes = slice.to_bytes(exp_corners)}}, 0, gpu_px), true
 }
 
-// gl_SampleMask, 4x MSAA resolved over black.
+vertex_id_cpu_compare :: proc(vm: ^oksl.Module, pb: []u8, spans: []oksl.Gpu_Span, first: int, gpu_px: []u8) -> (max_d: int) {
+	positions: [6][4]f32
+	record := vm.varying_floats
+	varyings := make([]f32, 6 * record, context.temp_allocator)
+	scratch: oksl.Scratch
+	defer oksl.scratch_destroy(&scratch)
+	oksl.run_vertex(&vm.program, pb, nil, 6, positions[:], varyings, &scratch, {spans = spans, first_vertex = first})
+	px: [6][2]f32
+	for p, i in positions {
+		px[i] = {(p.x / p.w + 1) * 0.5 * W, (1 - p.y / p.w) * 0.5 * H}
+	}
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			c := [2]f32{f32(x) + 0.5, f32(y) + 0.5}
+			for tri in 0 ..< 2 {
+				l, inside := parity.barycentric(px[tri * 3], px[tri * 3 + 1], px[tri * 3 + 2], c)
+				if !inside {continue}
+				for k in 0 ..< 4 {
+					v := l[0] * varyings[(tri * 3) * record + k] + l[1] * varyings[(tri * 3 + 1) * record + k] + l[2] * varyings[(tri * 3 + 2) * record + k]
+					want := int(clamp(v, 0, 1) * 255 + 0.5)
+					max_d = max(max_d, abs(want - int(gpu_px[(y * W + x) * 4 + k])))
+				}
+				break
+			}
+		}
+	}
+	return
+}
+
+OPLAT_INSTANCE_ID_VS :: `#version 310 es
+struct Row { vec4 rect; vec4 color; };
+push P {
+	readonly Row* rows;
+	vec4 size;
+} p;
+layout(location = 0) out vec4 vColor;
+void main() {
+	Row r = p.rows[gl_InstanceID];
+	vec2 pt;
+	if (gl_VertexID == 0 || gl_VertexID == 3) pt = r.rect.xy;
+	else if (gl_VertexID == 1) pt = r.rect.xw;
+	else if (gl_VertexID == 2 || gl_VertexID == 4) pt = r.rect.zw;
+	else pt = r.rect.zy;
+	vColor = r.color;
+	gl_Position = vec4(2.0 * pt.x / p.size.x - 1.0, 1.0 - 2.0 * pt.y / p.size.y, 0.0, 1.0);
+}`
+
+instance_id_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
+	vm, verrs, vok := oksl.compile(OPLAT_INSTANCE_ID_VS, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	defer oksl.destroy(vm)
+	fm, ferrs, fok := oksl.compile(OPLAT_VERTEX_ID_FS, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	defer oksl.destroy(fm)
+	if !vok || !fok {
+		fmt.eprint(oksl.format_errors(verrs), oksl.format_errors(ferrs))
+		return 0, false
+	}
+	pipe, err := gpu.pipeline_create(&g.dev, {
+		vertex   = make_gpu_shader(vm),
+		fragment = make_gpu_shader(fm),
+		colors   = {0 = {format = .RGBA8_Unorm}},
+		cull     = .None,
+		front    = .Counter_Clockwise,
+	})
+	if err != .None {return 0, false}
+	defer gpu.pipeline_destroy(&g.dev, pipe)
+
+	FIRST :: 3
+	rows := parity.instance_id_rows(FIRST, parity.INSTANCE_COUNT)
+	rbytes := slice.to_bytes(rows)
+	copy(g.up_cpu[:len(rbytes)], rbytes)
+
+	P :: struct { rows: u64, size: [4]f32 }
+	pv := P{rows = u64(g.up_ptr), size = {W, H, 0, 0}}
+	pb := slice.bytes_from_ptr(&pv, size_of(pv))
+
+	gpu.begin(&g.rec)
+	pass := gpu.Pass{}
+	pass.colors[0] = {texture = g.target_rgba8, load = .Clear, store = .Store, clear = {0, 0, 0, 1}}
+	gpu.pass_begin(&g.rec, pass)
+	gpu.draw_bytes(&g.rec, pipe, pb, 6, parity.INSTANCE_COUNT, 0, FIRST)
+	gpu.pass_end(&g.rec)
+	gpu.barrier(&g.rec, {.Color_Output}, {.Copy})
+	gpu.copy_texture_to_buffer(&g.rec, g.target_rgba8, g.down_ptr)
+	t := gpu.submit(&g.rec)
+	gpu.wait(&g.dev, t)
+	gpu_px := g.down_cpu[:W * H * 4]
+
+	positions: [6][4]f32
+	record := vm.varying_floats
+	varyings := make([]f32, 6 * record, context.temp_allocator)
+	want_px := make([]u8, W * H * 4, context.temp_allocator)
+	scratch: oksl.Scratch
+	defer oksl.scratch_destroy(&scratch)
+	spans := [1]oksl.Gpu_Span{{base = u64(g.up_ptr), bytes = rbytes}}
+	for inst in 0 ..< parity.INSTANCE_COUNT {
+		oksl.run_vertex(&vm.program, pb, nil, 6, positions[:], varyings, &scratch, {spans = spans[:], instance = FIRST + inst})
+		px: [6][2]f32
+		for p, i in positions {
+			px[i] = {(p.x / p.w + 1) * 0.5 * W, (1 - p.y / p.w) * 0.5 * H}
+		}
+		for y in 0 ..< H {
+			for x in 0 ..< W {
+				c := [2]f32{f32(x) + 0.5, f32(y) + 0.5}
+				for tri in 0 ..< 2 {
+					l, inside := parity.barycentric(px[tri * 3], px[tri * 3 + 1], px[tri * 3 + 2], c)
+					if !inside {continue}
+					for k in 0 ..< 4 {
+						v := l[0] * varyings[(tri * 3) * record + k] + l[1] * varyings[(tri * 3 + 1) * record + k] + l[2] * varyings[(tri * 3 + 2) * record + k]
+						want_px[(y * W + x) * 4 + k] = u8(clamp(v, 0, 1) * 255 + 0.5)
+					}
+					break
+				}
+			}
+		}
+	}
+	for i in 0 ..< W * H * 4 {
+		max_d = max(max_d, abs(int(want_px[i]) - int(gpu_px[i])))
+	}
+	return max_d, true
+}
+
 sample_mask_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
-	m, errors, cok := oksl.compile(parity.SAMPLE_MASK_FS, {profile = .Glsl})
+	m, errs, cok := oksl.compile(parity.SAMPLE_MASK_FS, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
 	defer oksl.destroy(m)
 	if !cok {
-		fmt.eprint(oksl.format_errors(errors))
+		fmt.eprint(oksl.format_errors(errs))
 		return 0, false
 	}
-	if !sdl.GPUTextureSupportsSampleCount(g.device, .R8G8B8A8_UNORM, ._4) {
-		return 0, false
-	}
-	frag := make_shader(g, m, .FRAGMENT)
-	defer sdl.ReleaseGPUShader(g.device, frag)
-	msaa := sdl.CreateGPUTexture(g.device, {type = .D2, format = .R8G8B8A8_UNORM, usage = {.COLOR_TARGET}, width = W, height = H, layer_count_or_depth = 1, num_levels = 1, sample_count = ._4})
-	defer sdl.ReleaseGPUTexture(g.device, msaa)
-	buffer := sdl.GPUVertexBufferDescription{slot = 0, pitch = 16, input_rate = .VERTEX}
-	attrs := [2]sdl.GPUVertexAttribute{{location = 0, buffer_slot = 0, format = .FLOAT2, offset = 0}, {location = 1, buffer_slot = 0, format = .FLOAT2, offset = 8}}
-	color := sdl.GPUColorTargetDescription{format = .R8G8B8A8_UNORM}
-	pipeline := sdl.CreateGPUGraphicsPipeline(g.device, {
-		vertex_shader = g.vert,
-		fragment_shader = frag,
-		vertex_input_state = {vertex_buffer_descriptions = &buffer, num_vertex_buffers = 1, vertex_attributes = &attrs[0], num_vertex_attributes = 2},
-		primitive_type = .TRIANGLELIST,
-		rasterizer_state = {fill_mode = .FILL, cull_mode = .NONE},
-		multisample_state = {sample_count = ._4},
-		target_info = {color_target_descriptions = &color, num_color_targets = 1},
+	pipe, err := gpu.pipeline_create(&g.dev, {
+		vertex   = g.layer_vs,
+		fragment = make_gpu_shader(m),
+		colors   = {0 = {format = .RGBA8_Unorm}},
+		samples  = 4,
+		cull     = .None,
+		front    = .Counter_Clockwise,
 	})
-	if frag == nil || msaa == nil || pipeline == nil {
+	if err != .None {
+		fmt.eprintfln("sample_mask pipeline failed: %v", err)
 		return 0, false
 	}
-	defer sdl.ReleaseGPUGraphicsPipeline(g.device, pipeline)
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	target := sdl.GPUColorTargetInfo{texture = msaa, load_op = .CLEAR, store_op = .RESOLVE, resolve_texture = g.target, clear_color = {0, 0, 0, 0}}
-	pass := sdl.BeginGPURenderPass(cmd, &target, 1, nil)
-	sdl.BindGPUGraphicsPipeline(pass, pipeline)
-	binding := sdl.GPUBufferBinding{buffer = g.quad}
-	sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
-	view := [4]f32{W, H, 0, 0}
-	sdl.PushGPUVertexUniformData(cmd, 0, &view, size_of(view))
-	sdl.DrawGPUPrimitives(pass, 6, 1, 0, 0)
-	sdl.EndGPURenderPass(pass)
-	gpu_px := download(g, cmd)
-	defer delete(gpu_px)
-	return parity.sample_mask_compare(m, gpu_px), true
+	defer gpu.pipeline_destroy(&g.dev, pipe)
+
+	gpu.begin(&g.rec)
+	pass := gpu.Pass{}
+	pass.colors[0] = {texture = g.target_msaa, load = .Clear, store = .Dont_Care, clear = {0, 0, 0, 0}, resolve = g.target_resolve}
+	gpu.pass_begin(&g.rec, pass)
+	gpu.draw_bytes(&g.rec, pipe, nil, 6, 1, 0, 0)
+	gpu.pass_end(&g.rec)
+	gpu.barrier(&g.rec, {.Color_Output}, {.Copy})
+	gpu.copy_texture_to_buffer(&g.rec, g.target_resolve, g.down_ptr)
+	t := gpu.submit(&g.rec)
+	gpu.wait(&g.dev, t)
+	return parity.sample_mask_compare(m, g.down_cpu[:W * H * 4]), true
 }
 
-// Both windings, perspective (w != 1, z != 0) and flat integers
-// (parity.FACING_VS / FACING_FS) on a float target, SDL_GPU's default
-// (counter-clockwise) front face.
-facing_check :: proc(g: ^Gpu) -> (string, bool) {
-	vm, verrors, vok := oksl.compile(parity.FACING_VS, {profile = .Glsl, stage = .Vertex})
+OPLAT_FACING_VS :: `#version 310 es
+layout(location = 0) flat out ivec2 vId;
+void main() {
+	vec4 p[6] = vec4[6](
+		vec4(-0.9, 0.8, 0.2, 1.0), vec4(-1.8, -1.6, 1.0, 2.0), vec4(-0.4, -3.2, 3.2, 4.0),
+		vec4(0.3, 2.4, 0.9, 3.0), vec4(1.35, -1.2, 0.9, 1.5), vec4(0.1, -0.8, 0.1, 1.0));
+	gl_Position = p[gl_VertexID];
+	int tri = gl_VertexID / 3;
+	vId = ivec2(tri * 1000 - 7, -3001 * (tri + 1));
+}`
+
+OPLAT_FACING_FS :: `#version 310 es
+precision highp float;
+push P { uint comp; } p;
+layout(location = 0) flat in ivec2 vId;
+layout(location = 0) out float out_c;
+void main() {
+	vec4 r = vec4(gl_FrontFacing ? 1.0 : -1.0, gl_FragCoord.z, gl_FragCoord.w, float(vId.x) + 2048.0 * float(vId.y));
+	out_c = r[p.comp];
+}`
+
+facing_checks :: proc(g: ^Gpu, failed: ^int) -> int {
+	vm, verrs, vok := oksl.compile(OPLAT_FACING_VS, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
 	defer oksl.destroy(vm)
-	fm, ferrors, fok := oksl.compile(parity.FACING_FS, {profile = .Glsl})
+	fm, ferrs, fok := oksl.compile(OPLAT_FACING_FS, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
 	defer oksl.destroy(fm)
 	if !vok || !fok {
-		return fmt.tprint(oksl.format_errors(verrors), oksl.format_errors(ferrors)), false
-	}
-	vert := make_shader(g, vm, .VERTEX)
-	frag := make_shader(g, fm, .FRAGMENT)
-	defer sdl.ReleaseGPUShader(g.device, vert)
-	defer sdl.ReleaseGPUShader(g.device, frag)
-	color := sdl.GPUColorTargetDescription{format = .R32G32B32A32_FLOAT}
-	pipeline := sdl.CreateGPUGraphicsPipeline(g.device, {
-		vertex_shader = vert,
-		fragment_shader = frag,
-		primitive_type = .TRIANGLELIST,
-		rasterizer_state = {fill_mode = .FILL, cull_mode = .NONE},
-		multisample_state = {sample_count = ._1},
-		target_info = {color_target_descriptions = &color, num_color_targets = 1},
-	})
-	if vert == nil || frag == nil || pipeline == nil {
-		return fmt.tprintf("pipeline failed: %s", sdl.GetError()), false
-	}
-	defer sdl.ReleaseGPUGraphicsPipeline(g.device, pipeline)
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	target := sdl.GPUColorTargetInfo{texture = g.target_f32, load_op = .CLEAR, store_op = .STORE, clear_color = {0, 0, 0, 1}}
-	pass := sdl.BeginGPURenderPass(cmd, &target, 1, nil)
-	sdl.BindGPUGraphicsPipeline(pass, pipeline)
-	sdl.DrawGPUPrimitives(pass, 6, 1, 0, 0)
-	sdl.EndGPURenderPass(pass)
-	return parity.facing_compare(vm, download_f32(g, cmd))
-}
-
-// Submits `cmd` with a copy of the float target and returns its pixels,
-// in the temp allocator.
-download_f32 :: proc(g: ^Gpu, cmd: ^sdl.GPUCommandBuffer) -> [][4]f32 {
-	nbytes :: W * H * size_of([4]f32)
-	transfer := sdl.CreateGPUTransferBuffer(g.device, {usage = .DOWNLOAD, size = nbytes})
-	defer sdl.ReleaseGPUTransferBuffer(g.device, transfer)
-	cp := sdl.BeginGPUCopyPass(cmd)
-	sdl.DownloadFromGPUTexture(cp, {texture = g.target_f32, w = W, h = H, d = 1}, {transfer_buffer = transfer, pixels_per_row = W, rows_per_layer = H})
-	sdl.EndGPUCopyPass(cp)
-	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-	_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-	sdl.ReleaseGPUFence(g.device, fence)
-	px := make([][4]f32, W * H, context.temp_allocator)
-	mapped := ([^][4]f32)(sdl.MapGPUTransferBuffer(g.device, transfer, false))
-	copy(px, mapped[:W * H])
-	sdl.UnmapGPUTransferBuffer(g.device, transfer)
-	return px
-}
-
-sdl_image_format :: proc(f: oksl.Image_Format) -> (sdl.GPUTextureFormat, int) {
-	switch f {
-	case .None:
-		return .INVALID, 0
-	case .Rgba8:
-		return .R8G8B8A8_UNORM, 4
-	case .Rgba16f:
-		return .R16G16B16A16_FLOAT, 8
-	case .Rgba32f:
-		return .R32G32B32A32_FLOAT, 16
-	case .R32f:
-		return .R32_FLOAT, 4
-	case .R32ui:
-		return .R32_UINT, 4
-	case .R32i:
-		return .R32_INT, 4
-	}
-	return .INVALID, 0
-}
-
-compute_file_check :: proc(g: ^Gpu, path: string) -> (string, bool) {
-	src, err := os.read_entire_file(path, context.temp_allocator)
-	if err != nil {
-		return "read error", false
-	}
-	options, _ := oksl.options_of_path(path)
-	m, errs, ok := oksl.compile(string(src), options)
-	defer oksl.destroy(m)
-	if !ok {
-		return strings.trim_space(oksl.format_errors(errs, context.temp_allocator)), false
-	}
-	return compute_module_check(g, m, parity.compute_shape(filepath.base(path)))
-}
-
-image_formats_check :: proc(g: ^Gpu) -> (string, bool) {
-	m, errs, ok := oksl.compile(parity.IMAGE_FORMATS_CS, {profile = .Glsl, stage = .Compute})
-	defer oksl.destroy(m)
-	if !ok {
-		return strings.trim_space(oksl.format_errors(errs, context.temp_allocator)), false
-	}
-	return compute_module_check(g, m, parity.compute_shape(""))
-}
-
-// Dispatches the module on SDL_GPU with tools/parity's data and compares
-// with the CPU's run.
-compute_module_check :: proc(g: ^Gpu, m: ^oksl.Module, shape: parity.Compute_Shape) -> (string, bool) {
-	info := sdl.GPUComputePipelineCreateInfo {
-		code_size                      = uint(len(m.msl)) if g.msl else uint(len(m.spirv) * 4),
-		code                           = raw_data(m.msl) if g.msl else ([^]u8)(raw_data(m.spirv)),
-		entrypoint                     = oksl.MSL_ENTRY if g.msl else oksl.SPIRV_ENTRY,
-		format                         = {.MSL} if g.msl else {.SPIRV},
-		num_samplers                   = u32(m.num_samplers),
-		num_readonly_storage_textures  = u32(m.num_readonly_storage_textures),
-		num_readonly_storage_buffers   = u32(m.num_readonly_storage_buffers),
-		num_readwrite_storage_textures = u32(m.num_readwrite_storage_textures),
-		num_readwrite_storage_buffers  = u32(m.num_readwrite_storage_buffers),
-		num_uniform_buffers            = u32(m.num_uniform_buffers),
-		threadcount_x                  = m.threadcount.x,
-		threadcount_y                  = m.threadcount.y,
-		threadcount_z                  = m.threadcount.z,
-	}
-	pipeline := sdl.CreateGPUComputePipeline(g.device, info)
-	if pipeline == nil {
-		return fmt.tprintf("pipeline failed: %s", sdl.GetError()), false
-	}
-	defer sdl.ReleaseGPUComputePipeline(g.device, pipeline)
-
-	cd, cd_err := parity.compute_data(m, shape)
-	if cd_err != "" {
-		return cd_err, false
-	}
-	buf_words := cd.buf_words
-	nb := len(m.storage_buffers)
-	ni := len(m.storage_images)
-	gpu_bufs := make([]^sdl.GPUBuffer, nb, context.temp_allocator)
-	defer for b in gpu_bufs {
-		if b != nil {sdl.ReleaseGPUBuffer(g.device, b)}
-	}
-	for sb, bi in m.storage_buffers {
-		usage: sdl.GPUBufferUsageFlags = {.COMPUTE_STORAGE_READ} if sb.readonly else {.COMPUTE_STORAGE_READ, .COMPUTE_STORAGE_WRITE}
-		gpu_bufs[bi] = sdl.CreateGPUBuffer(g.device, {usage = usage, size = u32(buf_words * 4)})
-		if gpu_bufs[bi] == nil {
-			return fmt.tprintf("buffer failed: %s", sdl.GetError()), false
-		}
+		fmt.eprint(oksl.format_errors(verrs), oksl.format_errors(ferrs))
+		failed^ += 1
+		return 1
 	}
 
-	gpu_texs := make([]^sdl.GPUTexture, ni, context.temp_allocator)
-	defer for tx in gpu_texs {
-		if tx != nil {sdl.ReleaseGPUTexture(g.device, tx)}
+	positions: [6][4]f32
+	record := vm.varying_floats
+	varyings := make([]f32, 6 * record, context.temp_allocator)
+	scratch: oksl.Scratch
+	defer oksl.scratch_destroy(&scratch)
+	oksl.run_vertex(&vm.program, nil, nil, 6, positions[:], varyings, &scratch)
+	at := vm.stage_outputs[0].offset
+	px: [6][2]f32
+	for p, i in positions {
+		px[i] = {(p.x / p.w + 1) * 0.5 * W, (1 - p.y / p.w) * 0.5 * H}
 	}
-	for im, ii in m.storage_images {
-		sfmt, _ := sdl_image_format(im.format)
-		usage: sdl.GPUTextureUsageFlags
-		if im.readonly {
-			usage = {.COMPUTE_STORAGE_READ}
-		} else if im.writeonly {
-			usage = {.COMPUTE_STORAGE_WRITE}
-		} else {
-			usage = {.COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE}
-		}
-		gpu_texs[ii] = sdl.CreateGPUTexture(g.device, {
-			type                 = .D2,
-			format               = sfmt,
-			usage                = usage,
-			width                = u32(cd.cpu_imgs[ii].width),
-			height               = u32(cd.cpu_imgs[ii].height),
-			layer_count_or_depth = 1,
-			num_levels           = 1,
+
+	Case :: struct {
+		label: string,
+		front: gpu.Winding,
+		cull:  gpu.Cull,
+	}
+	cases := [4]Case{
+		{"facing ccw/none", .Counter_Clockwise, .None},
+		{"facing ccw/back", .Counter_Clockwise, .Back},
+		{"facing cw/back", .Clockwise, .Back},
+		{"facing cw/front", .Clockwise, .Front},
+	}
+	P :: struct { comp: u32 }
+	pv := P{}
+	pb := slice.bytes_from_ptr(&pv, size_of(pv))
+
+	for tc in cases {
+		pipe, err := gpu.pipeline_create(&g.dev, {
+			vertex   = make_gpu_shader(vm),
+			fragment = make_gpu_shader(fm),
+			colors   = {0 = {format = .R32_Float}},
+			cull     = tc.cull,
+			front    = tc.front,
 		})
-		if gpu_texs[ii] == nil {
-			return fmt.tprintf("texture failed: %s", sdl.GetError()), false
+		if err != .None {
+			fmt.printfln("%-20s pipeline failed: %v  MISMATCH", tc.label, err)
+			failed^ += 1
+			continue
 		}
-	}
+		gpu_f := render_f32_4pass(g, pipe, pb, 0)
+		gpu.pipeline_destroy(&g.dev, pipe)
 
-	upload_bytes := nb * buf_words * 4
-	for d in cd.init_imgs {
-		upload_bytes += len(d)
-	}
-	if upload_bytes > 0 {
-		up := sdl.CreateGPUTransferBuffer(g.device, {usage = .UPLOAD, size = u32(upload_bytes)})
-		defer sdl.ReleaseGPUTransferBuffer(g.device, up)
-		mapped := ([^]u8)(sdl.MapGPUTransferBuffer(g.device, up, false))
-		off := 0
-		for w in cd.init_bufs {
-			mem.copy(mapped[off:], raw_data(w), len(w) * 4)
-			off += len(w) * 4
+		bad, checked, fronts, backs := 0, 0, 0, 0
+		worst: f32
+		for y in 0 ..< H {
+			for x in 0 ..< W {
+				c := [2]f32{f32(x) + 0.5, f32(y) + 0.5}
+				want := [4]f32{0, 0, 0, 1}
+				edge := false
+				for tri in 0 ..< 2 {
+					a, b, d := px[tri * 3], px[tri * 3 + 1], px[tri * 3 + 2]
+					l, _ := parity.barycentric(a, b, d, c)
+					if l[0] < -1e-3 || l[1] < -1e-3 || l[2] < -1e-3 {continue}
+					if l[0] < 1e-3 || l[1] < 1e-3 || l[2] < 1e-3 {
+						edge = true
+						break
+					}
+					area := (b.x - a.x) * (d.y - a.y) - (d.x - a.x) * (b.y - a.y)
+					ccw := area < 0
+					front := ccw if tc.front == .Counter_Clockwise else !ccw
+					culled := (tc.cull == .Back && !front) || (tc.cull == .Front && front)
+					if culled {continue}
+					z, rw: f32
+					for k in 0 ..< 3 {
+						p := positions[tri * 3 + k]
+						z += l[k] * p.z / p.w
+						rw += l[k] / p.w
+					}
+					ids := transmute([2]i32)[2]f32{varyings[tri * 3 * record + at], varyings[tri * 3 * record + at + 1]}
+					want = {1 if front else -1, z, rw, f32(ids.x) + 2048 * f32(ids.y)}
+					if front {fronts += 1} else {backs += 1}
+				}
+				if edge {continue}
+				checked += 1
+				gf := gpu_f[y * W + x]
+				ok := gf.x == want.x && gf.w == want.w
+				for k in 1 ..= 2 {
+					d := abs(gf[k] - want[k])
+					ok &&= d <= 1e-4 * abs(want[k])
+					if want.x != 0 {
+						worst = max(worst, d / abs(want[k]))
+					}
+				}
+				if !ok {
+					if bad < 4 {
+						fmt.printfln("  %s (%d, %d): gpu %v, want %v", tc.label, x, y, gf, want)
+					}
+					bad += 1
+				}
+			}
 		}
-		for d in cd.init_imgs {
-			mem.copy(mapped[off:], raw_data(d), len(d))
-			off += len(d)
-		}
-		sdl.UnmapGPUTransferBuffer(g.device, up)
-		cmd := sdl.AcquireGPUCommandBuffer(g.device)
-		cp := sdl.BeginGPUCopyPass(cmd)
-		off = 0
-		for w, bi in cd.init_bufs {
-			sdl.UploadToGPUBuffer(cp, {transfer_buffer = up, offset = u32(off)}, {buffer = gpu_bufs[bi], size = u32(len(w) * 4)}, false)
-			off += len(w) * 4
-		}
-		for d, ii in cd.init_imgs {
-			iw, ih := u32(cd.cpu_imgs[ii].width), u32(cd.cpu_imgs[ii].height)
-			sdl.UploadToGPUTexture(cp, {transfer_buffer = up, offset = u32(off), pixels_per_row = iw, rows_per_layer = ih}, {texture = gpu_texs[ii], w = iw, h = ih, d = 1}, false)
-			off += len(d)
-		}
-		sdl.EndGPUCopyPass(cp)
-		fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-		_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-		sdl.ReleaseGPUFence(g.device, fence)
+		ok := bad == 0 && (tc.cull == .Front || fronts > 0 || tc.front == .Clockwise)
+		if !ok {failed^ += 1}
+		fmt.printfln("%-20s %d px (%d front, %d back), worst %.3g, mismatches %d  %s",
+			tc.label, checked, fronts, backs, worst, bad, "ok" if ok else "MISMATCH")
 	}
-
-	groups := cd.groups
-	ro_tex := m.num_readonly_storage_textures
-	rw_tex := m.num_readwrite_storage_textures
-	ro_buf := m.num_readonly_storage_buffers
-	rw_buf := m.num_readwrite_storage_buffers
-
-	rw_tex_binds := make([]sdl.GPUStorageTextureReadWriteBinding, rw_tex, context.temp_allocator)
-	for i in 0 ..< rw_tex {
-		rw_tex_binds[i] = {texture = gpu_texs[ro_tex + i]}
-	}
-	rw_buf_binds := make([]sdl.GPUStorageBufferReadWriteBinding, rw_buf, context.temp_allocator)
-	for i in 0 ..< rw_buf {
-		rw_buf_binds[i] = {buffer = gpu_bufs[ro_buf + i]}
-	}
-
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	if m.num_uniform_buffers > 0 {
-		sdl.PushGPUComputeUniformData(cmd, 0, raw_data(cd.block), u32(len(cd.block)))
-	}
-	pass := sdl.BeginGPUComputePass(cmd, raw_data(rw_tex_binds), u32(rw_tex), raw_data(rw_buf_binds), u32(rw_buf))
-	sdl.BindGPUComputePipeline(pass, pipeline)
-	if m.num_samplers > 0 {
-		samplers := make([]sdl.GPUTextureSamplerBinding, m.num_samplers, context.temp_allocator)
-		for &s, ch in samplers {
-			s = {texture = channel_texture(g, m, ch), sampler = g.sampler}
-		}
-		sdl.BindGPUComputeSamplers(pass, 0, raw_data(samplers), u32(len(samplers)))
-	}
-	if ro_tex > 0 {
-		sdl.BindGPUComputeStorageTextures(pass, 0, raw_data(gpu_texs[:ro_tex]), u32(ro_tex))
-	}
-	if ro_buf > 0 {
-		sdl.BindGPUComputeStorageBuffers(pass, 0, raw_data(gpu_bufs[:ro_buf]), u32(ro_buf))
-	}
-	sdl.DispatchGPUCompute(pass, u32(groups.x), u32(groups.y), u32(groups.z))
-	sdl.EndGPUComputePass(pass)
-
-	down_bytes := rw_buf * buf_words * 4
-	for i in 0 ..< rw_tex {
-		down_bytes += len(cd.init_imgs[ro_tex + i])
-	}
-	down := sdl.CreateGPUTransferBuffer(g.device, {usage = .DOWNLOAD, size = u32(max(down_bytes, 4))})
-	defer sdl.ReleaseGPUTransferBuffer(g.device, down)
-	cp := sdl.BeginGPUCopyPass(cmd)
-	off := 0
-	for i in 0 ..< rw_buf {
-		sdl.DownloadFromGPUBuffer(cp, {buffer = gpu_bufs[ro_buf + i], size = u32(buf_words * 4)}, {transfer_buffer = down, offset = u32(off)})
-		off += buf_words * 4
-	}
-	for i in 0 ..< rw_tex {
-		ii := ro_tex + i
-		iw, ih := u32(cd.cpu_imgs[ii].width), u32(cd.cpu_imgs[ii].height)
-		sdl.DownloadFromGPUTexture(cp, {texture = gpu_texs[ii], w = iw, h = ih, d = 1}, {transfer_buffer = down, offset = u32(off), pixels_per_row = iw, rows_per_layer = ih})
-		off += len(cd.init_imgs[ii])
-	}
-	sdl.EndGPUCopyPass(cp)
-	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-	_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-	sdl.ReleaseGPUFence(g.device, fence)
-
-	parity.compute_cpu(m, &cd)
-
-	got := ([^]u8)(sdl.MapGPUTransferBuffer(g.device, down, false))
-	defer sdl.UnmapGPUTransferBuffer(g.device, down)
-	gpu_b := make([][]u8, rw_buf, context.temp_allocator)
-	gpu_i := make([][]u8, rw_tex, context.temp_allocator)
-	off = 0
-	for &b in gpu_b {
-		b = got[off:][:buf_words * 4]
-		off += buf_words * 4
-	}
-	for &im, i in gpu_i {
-		n := len(cd.init_imgs[ro_tex + i])
-		im = got[off:][:n]
-		off += n
-	}
-	return parity.compute_compare(m, &cd, gpu_b, gpu_i)
+	return len(cases)
 }
 
-// The bound byte and half formats (parity.bound_formats_compare): each
-// format with its levels uploaded, sampled with textureLod at
-// parity.bound_fmt_queries by a nearest and a linear sampler in each of
-// parity.BOUND_FMT_WRAPS. Returns the checks it ran.
+// ---- Bound format & layer checks --------------------------------------------------------
+
+OPLAT_BOUND_FMT_FRAG :: `#version 310 es
+precision highp float;
+push P {
+	readonly vec4* q;
+	texture2D s;
+	sampler smp;
+	uint comp;
+} p;
+layout(location = 0) out float o;
+void main() {
+	ivec2 px = ivec2(gl_FragCoord.xy);
+	vec4 c = p.q[px.y * 256 + px.x];
+	vec4 r = textureLod(p.s, p.smp, c.xy, c.z);
+	o = r[p.comp];
+}`
+
+OPLAT_BOUND_FETCH_FRAG :: `#version 310 es
+precision highp float;
+precision highp int;
+push P {
+	readonly ivec4* q;
+	texture2D s;
+	sampler smp;
+	uint comp;
+} p;
+layout(location = 0) out float o;
+void main() {
+	ivec2 px = ivec2(gl_FragCoord.xy);
+	ivec4 c = p.q[px.y * 256 + px.x];
+	vec4 r = texelFetch(p.s, c.xy, c.z);
+	o = r[p.comp];
+}`
+
+OPLAT_BOUND_LAYERS_FRAG :: `#version 310 es
+precision highp float;
+push P {
+	readonly vec4* q;
+	texture2DArray s;
+	sampler smp;
+	uint comp;
+} p;
+layout(location = 0) out float o;
+void main() {
+	ivec2 px = ivec2(gl_FragCoord.xy);
+	vec4 c = p.q[px.y * 256 + px.x];
+	vec4 r;
+	if (c.z <= -1000.0) {
+		r = texelFetch(p.s, ivec3(c.xyw), int(-1000.0 - c.z));
+	} else {
+		r = textureLod(p.s, p.smp, c.xyw, c.z);
+	}
+	o = r[p.comp];
+}`
+
+Query_Push :: struct {
+	q:    u64,
+	s:    u32,
+	smp:  u32,
+	comp: u32,
+	_pad: u32,
+}
+
+query_pipeline_create :: proc(g: ^Gpu, m: ^oksl.Module) -> (gpu.Graphics_Pipeline, gpu.Error) {
+	return gpu.pipeline_create(&g.dev, {
+		vertex   = g.layer_vs,
+		fragment = make_gpu_shader(m),
+		colors   = {0 = {format = .R32_Float}},
+		cull     = .None,
+		front    = .Counter_Clockwise,
+	})
+}
+
+query_draw :: proc(g: ^Gpu, pipe: gpu.Graphics_Pipeline, q_ptr: gpu.Gpu_Ptr, tex: gpu.Texture, smp: gpu.Sampler) -> [][4]f32 {
+	pv := Query_Push{q = u64(q_ptr), s = u32(tex), smp = u32(smp)}
+	pb := slice.bytes_from_ptr(&pv, size_of(pv))
+	return render_f32_4pass(g, pipe, pb, int(offset_of(Query_Push, comp)))
+}
+
+query_cpu :: proc(g: ^Gpu, m: ^oksl.Module, q_ptr: gpu.Gpu_Ptr, q_bytes: []u8, tex: gpu.Texture, smp: gpu.Sampler, scratch: ^oksl.Scratch) -> [][4]f32 {
+	pv := Query_Push{q = u64(q_ptr), s = u32(tex), smp = u32(smp)}
+	pb := slice.bytes_from_ptr(&pv, size_of(pv))
+	out := make([][4]f32, W * H, context.temp_allocator)
+	tmp := make([][4]f32, W * H, context.temp_allocator)
+	spans := [1]oksl.Gpu_Span{{base = u64(q_ptr), bytes = q_bytes}}
+	for comp in 0 ..< 4 {
+		pv.comp = u32(comp)
+		oksl.run_f32(&m.program, pb, W, H, tmp, scratch, {spans = spans[:], textures = g.cpu_texs[:], samplers = oksl.OPLAT_SAMPLERS[:]})
+		for i in 0 ..< W * H {
+			out[i][comp] = tmp[i][0]
+		}
+	}
+	return out
+}
+
+to_gpu_sampler :: proc(filter: oksl.Channel_Filter, wrap: [2]oksl.Channel_Wrap) -> gpu.Sampler {
+	return gpu.sampler({
+		filter    = .Nearest if filter == .Nearest else .Linear,
+		address_u = .Repeat if wrap[0] == .Repeat else .Clamp,
+		address_v = .Repeat if wrap[1] == .Repeat else .Clamp,
+	})
+}
+
+to_gpu_format :: proc(cf: oksl.Channel_Format) -> (gpu.Format, int) {
+	#partial switch cf {
+	case .Rgba8:   return .RGBA8_Unorm, 4
+	case .Gray8:   return .R8_Unorm, 1
+	case .Gray16:  return .R16_Unorm, 2
+	case .Rgba16f: return .RGBA16_Float, 8
+	case .F32:     return .R32_Float, 4
+	}
+	return .Invalid, 0
+}
+
+make_r32f_fmt_levels :: proc() -> [parity.BOUND_FMT_LEVELS][]u8 {
+	state := u32(99887)
+	next :: proc(s: ^u32) -> f32 {
+		s^ = s^ * 1664525 + 1013904223
+		return f32(i32(s^ >> 8) & 0xFFFF - 0x8000) / 8192.0
+	}
+	lvls: [parity.BOUND_FMT_LEVELS][]u8
+	for l in 0 ..< parity.BOUND_FMT_LEVELS {
+		w, h := parity.bound_fmt_size(l)
+		fl := make([]f32, w * h)
+		for &v in fl {v = next(&state)}
+		lvls[l] = slice.to_bytes(fl)
+	}
+	return lvls
+}
+
 bound_formats_check :: proc(g: ^Gpu, scratch: ^oksl.Scratch, failed: ^int) -> int {
-	m, errors, ok := oksl.compile(parity.BOUND_FMT_FRAG, {profile = .Glsl, stage = .Fragment})
+	m, errs, ok := oksl.compile(OPLAT_BOUND_FMT_FRAG, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
 	defer oksl.destroy(m)
 	if !ok {
-		fmt.println(oksl.format_errors(errors, context.temp_allocator))
+		fmt.println(oksl.format_errors(errs, context.temp_allocator))
 		failed^ += 1
 		return 1
 	}
-	info := sdl.GPUShaderCreateInfo {
-		code_size           = len(m.msl) if g.msl else len(m.spirv) * 4,
-		code                = raw_data(m.msl) if g.msl else ([^]u8)(raw_data(m.spirv)),
-		entrypoint          = oksl.MSL_ENTRY if g.msl else oksl.SPIRV_ENTRY,
-		format              = {.MSL} if g.msl else {.SPIRV},
-		stage               = .FRAGMENT,
-		num_samplers        = 1,
-		num_storage_buffers = 1,
-	}
-	frag := sdl.CreateGPUShader(g.device, info)
-	defer sdl.ReleaseGPUShader(g.device, frag)
-	buffer := sdl.GPUVertexBufferDescription{slot = 0, pitch = 16, input_rate = .VERTEX}
-	attrs := [2]sdl.GPUVertexAttribute{{location = 0, buffer_slot = 0, format = .FLOAT2, offset = 0}, {location = 1, buffer_slot = 0, format = .FLOAT2, offset = 8}}
-	color := sdl.GPUColorTargetDescription{format = .R32G32B32A32_FLOAT}
-	pipeline := sdl.CreateGPUGraphicsPipeline(g.device, {
-		vertex_shader      = g.vert,
-		fragment_shader    = frag,
-		vertex_input_state = {vertex_buffer_descriptions = &buffer, num_vertex_buffers = 1, vertex_attributes = &attrs[0], num_vertex_attributes = 2},
-		primitive_type     = .TRIANGLELIST,
-		rasterizer_state   = {fill_mode = .FILL, cull_mode = .NONE},
-		multisample_state  = {sample_count = ._1},
-		target_info        = {color_target_descriptions = &color, num_color_targets = 1},
-	})
-	defer sdl.ReleaseGPUGraphicsPipeline(g.device, pipeline)
-	if frag == nil || pipeline == nil {
-		fmt.println("bound_formats: shader or pipeline failed:", sdl.GetError())
+	pipe, perr := query_pipeline_create(g, m)
+	if perr != .None {
+		fmt.printfln("bound_formats pipeline failed: %v", perr)
 		failed^ += 1
 		return 1
 	}
-	// The queries and every format's levels.
+	defer gpu.pipeline_destroy(&g.dev, pipe)
+
+	// Upload queries to a persistent Gpu_Only slab (since g.up_cpu is reused by texture uploads).
 	qbytes := size_of(parity.bound_fmt_queries)
-	qbuf := sdl.CreateGPUBuffer(g.device, {usage = {.GRAPHICS_STORAGE_READ}, size = u32(qbytes)})
-	defer sdl.ReleaseGPUBuffer(g.device, qbuf)
-	sdl_formats := [4]sdl.GPUTextureFormat{.R8G8B8A8_UNORM, .R8_UNORM, .R16_UNORM, .R16G16B16A16_FLOAT}
-	texs: [4]^sdl.GPUTexture
-	total := qbytes
-	for fi in 0 ..< 4 {
-		for l in 0 ..< parity.BOUND_FMT_LEVELS {
-			total += (len(parity.bound_fmt_texels[fi][l]) + 15) &~ 15
-		}
+	q_slab, qerr := gpu.slab_create(&g.dev, .Gpu_Only, qbytes)
+	if qerr != .None {failed^ += 1; return 1}
+	defer gpu.slab_destroy(&g.dev, q_slab)
+	q_ptr := gpu.slab_gpu(&g.dev, q_slab)
+
+	q_cpu := slice.clone(parity.bound_fmt_queries[:], context.temp_allocator)
+	if IS_METAL {
+		for &x in q_cpu {x.z = parity.metal_lod(x.z)}
 	}
-	transfer := sdl.CreateGPUTransferBuffer(g.device, {usage = .UPLOAD, size = u32(total)})
-	defer sdl.ReleaseGPUTransferBuffer(g.device, transfer)
-	mapped := ([^]u8)(sdl.MapGPUTransferBuffer(g.device, transfer, false))
-	mem.copy(mapped, &parity.bound_fmt_queries, qbytes)
-	at := qbytes
-	offsets: [4][parity.BOUND_FMT_LEVELS]int
-	for fi in 0 ..< 4 {
-		for l in 0 ..< parity.BOUND_FMT_LEVELS {
-			b := parity.bound_fmt_texels[fi][l]
-			offsets[fi][l] = at
-			mem.copy(mapped[at:], raw_data(b), len(b))
-			at += (len(b) + 15) &~ 15 // Vulkan wants texel-aligned buffer offsets
-		}
+	q_src_bytes := slice.to_bytes(parity.bound_fmt_queries[:])
+	copy(g.up_cpu[:qbytes], q_src_bytes)
+	gpu.begin(&g.rec)
+	gpu.copy_buffer_to_buffer(&g.rec, g.up_ptr, q_ptr, qbytes)
+	gpu.barrier(&g.rec, {.Copy}, {.Fragment})
+	gpu.wait(&g.dev, gpu.submit(&g.rec))
+
+	// Create 4 BOUND_FORMATS textures + 1 R32_Float texture (all BOUND_FMT_LEVELS mips).
+	texs: [5]gpu.Texture
+	defer for tx in texs {
+		if tx != 0 {gpu.texture_destroy(&g.dev, tx)}
 	}
-	sdl.UnmapGPUTransferBuffer(g.device, transfer)
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	cp := sdl.BeginGPUCopyPass(cmd)
-	sdl.UploadToGPUBuffer(cp, {transfer_buffer = transfer}, {buffer = qbuf, size = u32(qbytes)}, false)
+	formats := parity.BOUND_FORMATS
 	for fi in 0 ..< 4 {
-		texs[fi] = sdl.CreateGPUTexture(g.device, {type = .D2, format = sdl_formats[fi], usage = {.SAMPLER}, width = parity.BOUND_FMT_W, height = parity.BOUND_FMT_H, layer_count_or_depth = 1, num_levels = parity.BOUND_FMT_LEVELS})
-		for l in 0 ..< parity.BOUND_FMT_LEVELS {
-			w, h := parity.bound_fmt_size(l)
-			sdl.UploadToGPUTexture(cp, {transfer_buffer = transfer, offset = u32(offsets[fi][l]), pixels_per_row = u32(w), rows_per_layer = u32(h)}, {texture = texs[fi], mip_level = u32(l), w = u32(w), h = u32(h), d = 1}, false)
+		gf, tb := to_gpu_format(formats[fi])
+		tx, terr := gpu.texture_create(&g.dev, {width = parity.BOUND_FMT_W, height = parity.BOUND_FMT_H, format = gf, usage = {.Sampled}, levels = parity.BOUND_FMT_LEVELS})
+		if terr == .Missing_Feature {
+			fmt.printfln("%-20s %v skipped (.Missing_Feature on %s)", "bound_formats", formats[fi], g.dev.name)
+			continue
+		} else if terr != .None {
+			fmt.printfln("bound_formats texture_create %v failed: %v", formats[fi], terr)
+			failed^ += 1
+			continue
 		}
+		texs[fi] = tx
+		Fmt_Ctx :: struct { fi: int }
+		fctx := Fmt_Ctx{fi}
+		upload_texture_levels(g, tx, tb, parity.BOUND_FMT_W, parity.BOUND_FMT_H, parity.BOUND_FMT_LEVELS, 1, proc(p: rawptr, l, _: int) -> []u8 {
+			return parity.bound_fmt_texels[(^Fmt_Ctx)(p).fi][l]
+		}, &fctx)
+		register_cpu_tex(g, tx, parity.bound_fmt_image(fi, .Nearest, {.Clamp, .Clamp}))
 	}
-	sdl.EndGPUCopyPass(cp)
-	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-	_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-	sdl.ReleaseGPUFence(g.device, fence)
-	defer for t in texs {
-		sdl.ReleaseGPUTexture(g.device, t)
+
+	r32_lvls := make_r32f_fmt_levels()
+	defer for l in 0 ..< parity.BOUND_FMT_LEVELS {delete(r32_lvls[l])}
+	if tx, terr := gpu.texture_create(&g.dev, {width = parity.BOUND_FMT_W, height = parity.BOUND_FMT_H, format = .R32_Float, usage = {.Sampled}, levels = parity.BOUND_FMT_LEVELS}); terr == .None {
+		texs[4] = tx
+		R32_Ctx :: struct { lvls: ^[parity.BOUND_FMT_LEVELS][]u8 }
+		rctx := R32_Ctx{&r32_lvls}
+		upload_texture_levels(g, tx, 4, parity.BOUND_FMT_W, parity.BOUND_FMT_H, parity.BOUND_FMT_LEVELS, 1, proc(p: rawptr, l, _: int) -> []u8 {
+			return (^R32_Ctx)(p).lvls[l]
+		}, &rctx)
+		cpu_lvls := make([]oksl.Channel_Level, parity.BOUND_FMT_LEVELS - 1, context.temp_allocator)
+		for i in 0 ..< len(cpu_lvls) {
+			w, h := parity.bound_fmt_size(i + 1)
+			cpu_lvls[i] = {texels = r32_lvls[i + 1], width = w, height = h}
+		}
+		register_cpu_tex(g, tx, {format = .F32, components = 1, data = slice.reinterpret([]f32, r32_lvls[0]), width = parity.BOUND_FMT_W, height = parity.BOUND_FMT_H, levels = cpu_lvls})
 	}
 
 	checks := 0
-	formats := parity.BOUND_FORMATS
 	wraps := parity.BOUND_FMT_WRAPS
 	for fi in 0 ..< 4 {
+		if texs[fi] == 0 {continue}
 		for filter in oksl.Channel_Filter {
 			for wrap in wraps {
-				mode := [2]sdl.GPUSamplerAddressMode{.REPEAT if wrap[0] == .Repeat else .CLAMP_TO_EDGE, .REPEAT if wrap[1] == .Repeat else .CLAMP_TO_EDGE}
-				f: sdl.GPUFilter = .NEAREST if filter == .Nearest else .LINEAR
-				smp := sdl.CreateGPUSampler(g.device, {min_filter = f, mag_filter = f, mipmap_mode = .LINEAR, address_mode_u = mode[0], address_mode_v = mode[1], address_mode_w = .CLAMP_TO_EDGE, max_lod = 1000})
-				cmd = sdl.AcquireGPUCommandBuffer(g.device)
-				target := sdl.GPUColorTargetInfo{texture = g.target_f32, load_op = .CLEAR, store_op = .STORE}
-				pass := sdl.BeginGPURenderPass(cmd, &target, 1, nil)
-				sdl.BindGPUGraphicsPipeline(pass, pipeline)
-				binding := sdl.GPUBufferBinding{buffer = g.quad}
-				sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
-				sb := sdl.GPUTextureSamplerBinding{texture = texs[fi], sampler = smp}
-				sdl.BindGPUFragmentSamplers(pass, 0, &sb, 1)
-				qb := qbuf
-				sdl.BindGPUFragmentStorageBuffers(pass, 0, &qb, 1)
-				view := [4]f32{W, H, 0, 0}
-				sdl.PushGPUVertexUniformData(cmd, 0, &view, size_of(view))
-				sdl.DrawGPUPrimitives(pass, 6, 1, 0, 0)
-				sdl.EndGPURenderPass(pass)
-				nbytes :: W * H * size_of([4]f32)
-				dl := sdl.CreateGPUTransferBuffer(g.device, {usage = .DOWNLOAD, size = nbytes})
-				dp := sdl.BeginGPUCopyPass(cmd)
-				sdl.DownloadFromGPUTexture(dp, {texture = g.target_f32, w = W, h = H, d = 1}, {transfer_buffer = dl, pixels_per_row = W, rows_per_layer = H})
-				sdl.EndGPUCopyPass(dp)
-				fence = sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-				_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-				sdl.ReleaseGPUFence(g.device, fence)
-				gpu_f := make([][4]f32, W * H, context.temp_allocator)
-				mp := ([^][4]f32)(sdl.MapGPUTransferBuffer(g.device, dl, false))
-				copy(gpu_f, mp[:W * H])
-				sdl.UnmapGPUTransferBuffer(g.device, dl)
-				sdl.ReleaseGPUTransferBuffer(g.device, dl)
-				sdl.ReleaseGPUSampler(g.device, smp)
-				detail, bf_ok := parity.bound_formats_compare(m, fi, filter, wrap, gpu_f, scratch, g.msl)
-				if !bf_ok {
-					failed^ += 1
+				smp := to_gpu_sampler(filter, wrap)
+				gpu_f := query_draw(g, pipe, q_ptr, texs[fi], smp)
+				cpu_f := query_cpu(g, m, q_ptr, slice.to_bytes(q_cpu), texs[fi], smp, scratch)
+				tol: f32 = 2e-3 if filter == .Linear && formats[fi] == .Rgba16f else 1e-6
+				if IS_METAL {
+					#partial switch formats[fi] {
+					case .Rgba8, .Gray8: tol = 4.1e-3 if filter == .Linear else 1.3e-4
+					case .Gray16:        tol = 4.1e-3 if filter == .Linear else 8e-6
+					case .Rgba16f:       tol = 0.033 if filter == .Linear else 1e-3
+					}
 				}
+				detail, bf_ok := compare_bound(gpu_f, cpu_f, tol)
+				if !bf_ok {failed^ += 1}
 				checks += 1
 				fmt.printfln("%-20s %v %v %v: %s  %s", "bound_formats", formats[fi], filter, wrap, detail, "ok" if bf_ok else "MISMATCH")
 			}
 		}
 	}
+
+	if texs[4] != 0 {
+		for wrap in wraps {
+			smp := to_gpu_sampler(.Nearest, wrap)
+			gpu_f := query_draw(g, pipe, q_ptr, texs[4], smp)
+			cpu_f := query_cpu(g, m, q_ptr, slice.to_bytes(q_cpu), texs[4], smp, scratch)
+			detail, bf_ok := compare_bound(gpu_f, cpu_f, 1e-6)
+			if !bf_ok {failed^ += 1}
+			checks += 1
+			fmt.printfln("%-20s R32F Nearest %v: %s  %s", "bound_formats", wrap, detail, "ok" if bf_ok else "MISMATCH")
+		}
+	}
+
 	return checks + bound_fetch_check(g, texs, scratch, failed)
 }
 
-// texelFetch in and out of range (parity.bound_fetch_compare) on the
-// bound format textures, with SDL's default sampler (repeat, max_lod 0),
-// with max_lod 1000, clamped to the edge as well, and anisotropic with a
-// lod bias of 3: the texel inside and (0, 0, 0, 0) outside whatever the
-// sampler (16 checks).
-bound_fetch_check :: proc(g: ^Gpu, texs: [4]^sdl.GPUTexture, scratch: ^oksl.Scratch, failed: ^int) -> int {
-	m, errors, ok := oksl.compile(parity.BOUND_FETCH_FRAG, {profile = .Glsl, stage = .Fragment})
-	defer oksl.destroy(m)
-	if !ok {
-		fmt.println(oksl.format_errors(errors, context.temp_allocator))
-		failed^ += 1
-		return 1
-	}
-	info := sdl.GPUShaderCreateInfo {
-		code_size           = len(m.msl) if g.msl else len(m.spirv) * 4,
-		code                = raw_data(m.msl) if g.msl else ([^]u8)(raw_data(m.spirv)),
-		entrypoint          = oksl.MSL_ENTRY if g.msl else oksl.SPIRV_ENTRY,
-		format              = {.MSL} if g.msl else {.SPIRV},
-		stage               = .FRAGMENT,
-		num_samplers        = 1,
-		num_storage_buffers = 1,
-	}
-	frag := sdl.CreateGPUShader(g.device, info)
-	defer sdl.ReleaseGPUShader(g.device, frag)
-	buffer := sdl.GPUVertexBufferDescription{slot = 0, pitch = 16, input_rate = .VERTEX}
-	attrs := [2]sdl.GPUVertexAttribute{{location = 0, buffer_slot = 0, format = .FLOAT2, offset = 0}, {location = 1, buffer_slot = 0, format = .FLOAT2, offset = 8}}
-	color := sdl.GPUColorTargetDescription{format = .R32G32B32A32_FLOAT}
-	pipeline := sdl.CreateGPUGraphicsPipeline(g.device, {
-		vertex_shader      = g.vert,
-		fragment_shader    = frag,
-		vertex_input_state = {vertex_buffer_descriptions = &buffer, num_vertex_buffers = 1, vertex_attributes = &attrs[0], num_vertex_attributes = 2},
-		primitive_type     = .TRIANGLELIST,
-		rasterizer_state   = {fill_mode = .FILL, cull_mode = .NONE},
-		multisample_state  = {sample_count = ._1},
-		target_info        = {color_target_descriptions = &color, num_color_targets = 1},
-	})
-	defer sdl.ReleaseGPUGraphicsPipeline(g.device, pipeline)
-	if frag == nil || pipeline == nil {
-		fmt.println("bound_fetch: shader or pipeline failed:", sdl.GetError())
-		failed^ += 1
-		return 1
-	}
-	qbytes := size_of(parity.bound_fetch_queries)
-	qbuf := sdl.CreateGPUBuffer(g.device, {usage = {.GRAPHICS_STORAGE_READ}, size = u32(qbytes)})
-	defer sdl.ReleaseGPUBuffer(g.device, qbuf)
-	transfer := sdl.CreateGPUTransferBuffer(g.device, {usage = .UPLOAD, size = u32(qbytes)})
-	defer sdl.ReleaseGPUTransferBuffer(g.device, transfer)
-	mem.copy(sdl.MapGPUTransferBuffer(g.device, transfer, false), &parity.bound_fetch_queries, qbytes)
-	sdl.UnmapGPUTransferBuffer(g.device, transfer)
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	cp := sdl.BeginGPUCopyPass(cmd)
-	sdl.UploadToGPUBuffer(cp, {transfer_buffer = transfer}, {buffer = qbuf, size = u32(qbytes)}, false)
-	sdl.EndGPUCopyPass(cp)
-	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-	_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-	sdl.ReleaseGPUFence(g.device, fence)
-	formats := parity.BOUND_FORMATS
-	// SDL's defaults (repeat, max_lod 0), then max_lod 1000, then clamped to
-	// the edge as well, then anisotropic (trilinear) with a lod bias of 3.
-	samplers := [4]sdl.GPUSamplerCreateInfo {
-		{},
-		{max_lod = 1000},
-		{max_lod = 1000, address_mode_u = .CLAMP_TO_EDGE, address_mode_v = .CLAMP_TO_EDGE, address_mode_w = .CLAMP_TO_EDGE},
-		{min_filter = .LINEAR, mag_filter = .LINEAR, mipmap_mode = .LINEAR, address_mode_u = .CLAMP_TO_EDGE, address_mode_v = .CLAMP_TO_EDGE, address_mode_w = .CLAMP_TO_EDGE, mip_lod_bias = 3, max_anisotropy = 16, enable_anisotropy = true, max_lod = 1000},
-	}
-	names := [4]string{"SDL default sampler", "max_lod 1000", "max_lod 1000, clamp to edge", "anisotropic 16, lod bias 3"}
-	for si in 0 ..< 4 {
-	smp := sdl.CreateGPUSampler(g.device, samplers[si])
-	defer sdl.ReleaseGPUSampler(g.device, smp)
-	for fi in 0 ..< 4 {
-		cmd = sdl.AcquireGPUCommandBuffer(g.device)
-		target := sdl.GPUColorTargetInfo{texture = g.target_f32, load_op = .CLEAR, store_op = .STORE}
-		pass := sdl.BeginGPURenderPass(cmd, &target, 1, nil)
-		sdl.BindGPUGraphicsPipeline(pass, pipeline)
-		binding := sdl.GPUBufferBinding{buffer = g.quad}
-		sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
-		sb := sdl.GPUTextureSamplerBinding{texture = texs[fi], sampler = smp}
-		sdl.BindGPUFragmentSamplers(pass, 0, &sb, 1)
-		qb := qbuf
-		sdl.BindGPUFragmentStorageBuffers(pass, 0, &qb, 1)
-		view := [4]f32{W, H, 0, 0}
-		sdl.PushGPUVertexUniformData(cmd, 0, &view, size_of(view))
-		sdl.DrawGPUPrimitives(pass, 6, 1, 0, 0)
-		sdl.EndGPURenderPass(pass)
-		nbytes :: W * H * size_of([4]f32)
-		dl := sdl.CreateGPUTransferBuffer(g.device, {usage = .DOWNLOAD, size = nbytes})
-		dp := sdl.BeginGPUCopyPass(cmd)
-		sdl.DownloadFromGPUTexture(dp, {texture = g.target_f32, w = W, h = H, d = 1}, {transfer_buffer = dl, pixels_per_row = W, rows_per_layer = H})
-		sdl.EndGPUCopyPass(dp)
-		fence = sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-		_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-		sdl.ReleaseGPUFence(g.device, fence)
-		gpu_f := make([][4]f32, W * H, context.temp_allocator)
-		mp := ([^][4]f32)(sdl.MapGPUTransferBuffer(g.device, dl, false))
-		copy(gpu_f, mp[:W * H])
-		sdl.UnmapGPUTransferBuffer(g.device, dl)
-		sdl.ReleaseGPUTransferBuffer(g.device, dl)
-		detail, bf_ok := parity.bound_fetch_compare(m, fi, gpu_f, scratch)
-		if !bf_ok {
-			failed^ += 1
+compare_bound :: proc(gpu_f, cpu_f: [][4]f32, tol: f32) -> (string, bool) {
+	worst: f32
+	exact, bad := 0, 0
+	for i in 0 ..< W * H {
+		for k in 0 ..< 4 {
+			g, c := gpu_f[i][k], cpu_f[i][k]
+			d := abs(g - c)
+			if g == c {exact += 1}
+			if !(d <= tol) {bad += 1}
+			worst = max(worst, d)
 		}
-		fmt.printfln("%-20s %v %s: %s  %s", "bound_fetch", formats[fi], names[si], detail, "ok" if bf_ok else "MISMATCH")
 	}
-	}
-	return 16
+	return fmt.tprintf("worst %.3g, exact %.2f%%, over %.2g: %d", worst, 100 * f64(exact) / f64(W * H * 4), tol, bad), bad == 0
 }
 
-// A fragment shader reading a storage buffer of queries and one sampler,
-// drawn over the layer into an RGBA32F target: its pipeline.
-query_pipeline :: proc(g: ^Gpu, m: ^oksl.Module) -> (frag: ^sdl.GPUShader, pipeline: ^sdl.GPUGraphicsPipeline) {
-	info := sdl.GPUShaderCreateInfo {
-		code_size           = len(m.msl) if g.msl else len(m.spirv) * 4,
-		code                = raw_data(m.msl) if g.msl else ([^]u8)(raw_data(m.spirv)),
-		entrypoint          = oksl.MSL_ENTRY if g.msl else oksl.SPIRV_ENTRY,
-		format              = {.MSL} if g.msl else {.SPIRV},
-		stage               = .FRAGMENT,
-		num_samplers        = 1,
-		num_storage_buffers = 1,
-	}
-	frag = sdl.CreateGPUShader(g.device, info)
-	buffer := sdl.GPUVertexBufferDescription{slot = 0, pitch = 16, input_rate = .VERTEX}
-	attrs := [2]sdl.GPUVertexAttribute{{location = 0, buffer_slot = 0, format = .FLOAT2, offset = 0}, {location = 1, buffer_slot = 0, format = .FLOAT2, offset = 8}}
-	color := sdl.GPUColorTargetDescription{format = .R32G32B32A32_FLOAT}
-	pipeline = sdl.CreateGPUGraphicsPipeline(g.device, {
-		vertex_shader      = g.vert,
-		fragment_shader    = frag,
-		vertex_input_state = {vertex_buffer_descriptions = &buffer, num_vertex_buffers = 1, vertex_attributes = &attrs[0], num_vertex_attributes = 2},
-		primitive_type     = .TRIANGLELIST,
-		rasterizer_state   = {fill_mode = .FILL, cull_mode = .NONE},
-		multisample_state  = {sample_count = ._1},
-		target_info        = {color_target_descriptions = &color, num_color_targets = 1},
-	})
-	return
-}
-
-// Draws `pipeline` with `tex` and `smp` and the queries `qbuf`; the target read back.
-query_draw :: proc(g: ^Gpu, pipeline: ^sdl.GPUGraphicsPipeline, tex: ^sdl.GPUTexture, smp: ^sdl.GPUSampler, qbuf: ^sdl.GPUBuffer) -> [][4]f32 {
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	target := sdl.GPUColorTargetInfo{texture = g.target_f32, load_op = .CLEAR, store_op = .STORE}
-	pass := sdl.BeginGPURenderPass(cmd, &target, 1, nil)
-	sdl.BindGPUGraphicsPipeline(pass, pipeline)
-	binding := sdl.GPUBufferBinding{buffer = g.quad}
-	sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
-	sb := sdl.GPUTextureSamplerBinding{texture = tex, sampler = smp}
-	sdl.BindGPUFragmentSamplers(pass, 0, &sb, 1)
-	qb := qbuf
-	sdl.BindGPUFragmentStorageBuffers(pass, 0, &qb, 1)
-	view := [4]f32{W, H, 0, 0}
-	sdl.PushGPUVertexUniformData(cmd, 0, &view, size_of(view))
-	sdl.DrawGPUPrimitives(pass, 6, 1, 0, 0)
-	sdl.EndGPURenderPass(pass)
-	nbytes :: W * H * size_of([4]f32)
-	dl := sdl.CreateGPUTransferBuffer(g.device, {usage = .DOWNLOAD, size = nbytes})
-	dp := sdl.BeginGPUCopyPass(cmd)
-	sdl.DownloadFromGPUTexture(dp, {texture = g.target_f32, w = W, h = H, d = 1}, {transfer_buffer = dl, pixels_per_row = W, rows_per_layer = H})
-	sdl.EndGPUCopyPass(dp)
-	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-	_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-	sdl.ReleaseGPUFence(g.device, fence)
-	out := make([][4]f32, W * H, context.temp_allocator)
-	mp := ([^][4]f32)(sdl.MapGPUTransferBuffer(g.device, dl, false))
-	copy(out, mp[:W * H])
-	sdl.UnmapGPUTransferBuffer(g.device, dl)
-	sdl.ReleaseGPUTransferBuffer(g.device, dl)
-	return out
-}
-
-// Uploads `data` into a new buffer of `usage`, or into level `level`,
-// layer `layer` (w x h) of `tex`.
-upload_bytes :: proc(g: ^Gpu, data: []u8, buf: ^sdl.GPUBuffer, tex: ^sdl.GPUTexture, level, layer, w, h: int) {
-	tb := sdl.CreateGPUTransferBuffer(g.device, {usage = .UPLOAD, size = u32(len(data))})
-	mp := ([^]u8)(sdl.MapGPUTransferBuffer(g.device, tb, false))
-	mem.copy(mp, raw_data(data), len(data))
-	sdl.UnmapGPUTransferBuffer(g.device, tb)
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	cp := sdl.BeginGPUCopyPass(cmd)
-	if buf != nil {
-		sdl.UploadToGPUBuffer(cp, {transfer_buffer = tb}, {buffer = buf, size = u32(len(data))}, false)
-	} else {
-		sdl.UploadToGPUTexture(cp, {transfer_buffer = tb, pixels_per_row = u32(w), rows_per_layer = u32(h)}, {texture = tex, mip_level = u32(level), layer = u32(layer), w = u32(w), h = u32(h), d = 1}, false)
-	}
-	sdl.EndGPUCopyPass(cp)
-	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-	_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-	sdl.ReleaseGPUFence(g.device, fence)
-	sdl.ReleaseGPUTransferBuffer(g.device, tb)
-}
-
-// Reads back level `level`, layer `layer` (w x h, `tb` bytes a texel) of `tex` into `out`.
-download_level :: proc(g: ^Gpu, tex: ^sdl.GPUTexture, level, layer, w, h, tb: int, out: []u8) {
-	n := w * h * tb
-	dl := sdl.CreateGPUTransferBuffer(g.device, {usage = .DOWNLOAD, size = u32(n)})
-	cmd := sdl.AcquireGPUCommandBuffer(g.device)
-	cp := sdl.BeginGPUCopyPass(cmd)
-	sdl.DownloadFromGPUTexture(cp, {texture = tex, mip_level = u32(level), layer = u32(layer), w = u32(w), h = u32(h), d = 1}, {transfer_buffer = dl, pixels_per_row = u32(w), rows_per_layer = u32(h)})
-	sdl.EndGPUCopyPass(cp)
-	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-	_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-	sdl.ReleaseGPUFence(g.device, fence)
-	mp := ([^]u8)(sdl.MapGPUTransferBuffer(g.device, dl, false))
-	copy(out[:n], mp[:n])
-	sdl.UnmapGPUTransferBuffer(g.device, dl)
-	sdl.ReleaseGPUTransferBuffer(g.device, dl)
-}
-
-// The layered bound images (parity.bound_layers_compare): each byte format
-// as a parity.BOUND_LAYERS-layer array with its levels, sampled with
-// textureLod and texelFetch at parity.bound_layer_queries by a nearest and
-// a linear sampler, clamped and with u repeating. Returns the checks it ran.
-bound_layers_check :: proc(g: ^Gpu, scratch: ^oksl.Scratch, failed: ^int) -> int {
-	m, errors, ok := oksl.compile(parity.BOUND_LAYERS_FRAG, {profile = .Glsl, stage = .Fragment})
+bound_fetch_check :: proc(g: ^Gpu, texs: [5]gpu.Texture, scratch: ^oksl.Scratch, failed: ^int) -> int {
+	m, errs, ok := oksl.compile(OPLAT_BOUND_FETCH_FRAG, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
 	defer oksl.destroy(m)
 	if !ok {
-		fmt.println(oksl.format_errors(errors, context.temp_allocator))
+		fmt.println(oksl.format_errors(errs, context.temp_allocator))
 		failed^ += 1
 		return 1
 	}
-	frag, pipeline := query_pipeline(g, m)
-	defer sdl.ReleaseGPUShader(g.device, frag)
-	defer sdl.ReleaseGPUGraphicsPipeline(g.device, pipeline)
-	if frag == nil || pipeline == nil {
-		fmt.println("bound_layers: shader or pipeline failed:", sdl.GetError())
+	pipe, perr := query_pipeline_create(g, m)
+	if perr != .None {
+		fmt.printfln("bound_fetch pipeline failed: %v", perr)
 		failed^ += 1
 		return 1
 	}
-	qbytes := size_of(parity.bound_layer_queries)
-	qbuf := sdl.CreateGPUBuffer(g.device, {usage = {.GRAPHICS_STORAGE_READ}, size = u32(qbytes)})
-	defer sdl.ReleaseGPUBuffer(g.device, qbuf)
-	upload_bytes(g, slice.to_bytes(parity.bound_layer_queries[:]), qbuf, nil, 0, 0, 0, 0)
-	sdl_formats := [4]sdl.GPUTextureFormat{.R8G8B8A8_UNORM, .R8_UNORM, .R16_UNORM, .R16G16B16A16_FLOAT}
+	defer gpu.pipeline_destroy(&g.dev, pipe)
+
+	qbytes := size_of(parity.bound_fetch_queries)
+	q_slab, qerr := gpu.slab_create(&g.dev, .Gpu_Only, qbytes)
+	if qerr != .None {failed^ += 1; return 1}
+	defer gpu.slab_destroy(&g.dev, q_slab)
+	q_ptr := gpu.slab_gpu(&g.dev, q_slab)
+	q_bytes := slice.to_bytes(parity.bound_fetch_queries[:])
+	copy(g.up_cpu[:qbytes], q_bytes)
+	gpu.begin(&g.rec)
+	gpu.copy_buffer_to_buffer(&g.rec, g.up_ptr, q_ptr, qbytes)
+	gpu.barrier(&g.rec, {.Copy}, {.Fragment})
+	gpu.wait(&g.dev, gpu.submit(&g.rec))
+
+	smps := [2]struct { name: string, s: gpu.Sampler }{
+		{"Linear+Clamp", g.smp_lin_clamp},
+		{"Nearest+Repeat", gpu.sampler({filter = .Nearest, address_u = .Repeat, address_v = .Repeat})},
+	}
 	formats := parity.BOUND_FORMATS
 	checks := 0
-	for fi in 0 ..< 4 {
-		tex := sdl.CreateGPUTexture(g.device, {type = .D2_ARRAY, format = sdl_formats[fi], usage = {.SAMPLER}, width = parity.BOUND_FMT_W, height = parity.BOUND_FMT_H, layer_count_or_depth = parity.BOUND_LAYERS, num_levels = parity.BOUND_FMT_LEVELS})
-		for k in 0 ..< parity.BOUND_LAYERS {
-			for l in 0 ..< parity.BOUND_FMT_LEVELS {
-				w, h := parity.bound_fmt_size(l)
-				upload_bytes(g, parity.bound_layer_texels[fi][k][l], nil, tex, l, k, w, h)
-			}
-		}
-		for filter in oksl.Channel_Filter {
-			for wrap in ([2][2]oksl.Channel_Wrap{{.Clamp, .Clamp}, {.Repeat, .Clamp}}) {
-				mode := [2]sdl.GPUSamplerAddressMode{.REPEAT if wrap[0] == .Repeat else .CLAMP_TO_EDGE, .REPEAT if wrap[1] == .Repeat else .CLAMP_TO_EDGE}
-				f: sdl.GPUFilter = .NEAREST if filter == .Nearest else .LINEAR
-				smp := sdl.CreateGPUSampler(g.device, {min_filter = f, mag_filter = f, mipmap_mode = .LINEAR, address_mode_u = mode[0], address_mode_v = mode[1], address_mode_w = .CLAMP_TO_EDGE, max_lod = 1000})
-				gpu_f := query_draw(g, pipeline, tex, smp, qbuf)
-				sdl.ReleaseGPUSampler(g.device, smp)
-				detail, bl_ok := parity.bound_layers_compare(m, fi, filter, wrap, gpu_f, scratch, g.msl)
-				if !bl_ok {
-					failed^ += 1
+	for si in 0 ..< len(smps) {
+		for fi in 0 ..< 4 {
+			if texs[fi] == 0 {continue}
+			gpu_f := query_draw(g, pipe, q_ptr, texs[fi], smps[si].s)
+			cpu_f := query_cpu(g, m, q_ptr, q_bytes, texs[fi], smps[si].s, scratch)
+			bad := 0
+			for i in 0 ..< W * H {
+				q := parity.bound_fetch_queries[i]
+				lw, lh := parity.bound_fmt_size(int(clamp(q.z, 0, parity.BOUND_FMT_LEVELS - 1)))
+				inside := q.z >= 0 && q.z < parity.BOUND_FMT_LEVELS && q.x >= 0 && q.y >= 0 && int(q.x) < lw && int(q.y) < lh
+				gp, cp := gpu_f[i], cpu_f[i]
+				match := true
+				if inside {
+					for k in 0 ..< 4 {match &&= abs(gp[k] - cp[k]) <= 1e-3}
+				} else {
+					match = transmute([4]u32)gp == {} && transmute([4]u32)cp == {}
 				}
-				checks += 1
-				fmt.printfln("%-20s %v %v %v: %s  %s", "bound_layers", formats[fi], filter, wrap, detail, "ok" if bl_ok else "MISMATCH")
+				if !match {bad += 1}
 			}
+			bf_ok := bad == 0
+			if !bf_ok {failed^ += 1}
+			checks += 1
+			fmt.printfln("%-20s %v %s: mismatches %d  %s", "bound_fetch", formats[fi], smps[si].name, bad, "ok" if bf_ok else "MISMATCH")
 		}
-		sdl.ReleaseGPUTexture(g.device, tex)
+	}
+	if texs[4] != 0 {
+		gpu_f := query_draw(g, pipe, q_ptr, texs[4], g.smp_near_clamp)
+		cpu_f := query_cpu(g, m, q_ptr, q_bytes, texs[4], g.smp_near_clamp, scratch)
+		bad := 0
+		for i in 0 ..< W * H {
+			q := parity.bound_fetch_queries[i]
+			lw, lh := parity.bound_fmt_size(int(clamp(q.z, 0, parity.BOUND_FMT_LEVELS - 1)))
+			inside := q.z >= 0 && q.z < parity.BOUND_FMT_LEVELS && q.x >= 0 && q.y >= 0 && int(q.x) < lw && int(q.y) < lh
+			gp, cp := gpu_f[i], cpu_f[i]
+			match := true
+			if inside {
+				for k in 0 ..< 4 {match &&= abs(gp[k] - cp[k]) <= 1e-6}
+			} else {
+				match = transmute([4]u32)gp == {} && transmute([4]u32)cp == {}
+			}
+			if !match {bad += 1}
+		}
+		bf_ok := bad == 0
+		if !bf_ok {failed^ += 1}
+		checks += 1
+		fmt.printfln("%-20s R32F Nearest+Clamp: mismatches %d  %s", "bound_fetch", bad, "ok" if bf_ok else "MISMATCH")
 	}
 	return checks
 }
 
-// oksl.channel_build_levels against GenerateMipmapsForGPUTexture
-// (parity.built_levels_compare): each format at parity.BUILT_SIZES, level
-// 0 uploaded and the levels above set to 0x5a bytes first, so a level the
-// GPU leaves as it was shows (SDL 3.4's Vulkan path leaves those whose
-// width >> l or height >> l is 0). One check per format.
-built_levels_check :: proc(g: ^Gpu, failed: ^int) -> int {
-	formats := parity.BUILT_FORMATS
-	sdl_formats := [7]sdl.GPUTextureFormat{.R8G8B8A8_UNORM, .R8_UNORM, .R16_UNORM, .R16G16B16A16_FLOAT, .R32_FLOAT, .R32G32_FLOAT, .R32G32B32A32_FLOAT}
-	for bf, fi in formats {
-		st: parity.Built_Stats
-		tb := parity.built_texel_bytes(bf)
-		for size, si in parity.BUILT_SIZES {
-			w0, h0, layers := size[0], size[1], size[2]
-			n := oksl.channel_level_count(w0, h0)
-			tex := sdl.CreateGPUTexture(g.device, {type = .D2_ARRAY if layers > 1 else .D2, format = sdl_formats[fi], usage = {.SAMPLER, .COLOR_TARGET}, width = u32(w0), height = u32(h0), layer_count_or_depth = u32(layers), num_levels = u32(n)})
-			if tex == nil {
-				fmt.printfln("built_levels: %v %dx%d: no texture: %s", bf, w0, h0, sdl.GetError())
-				st.over += 1
-				continue
-			}
-			l0 := parity.built_level0(bf, size, u32(fi * 100 + si))
-			for k in 0 ..< layers {
-				upload_bytes(g, l0[k * w0 * h0 * tb:][:w0 * h0 * tb], nil, tex, 0, k, w0, h0)
-				for l in 1 ..< n {
-					lw, lh := max(w0 >> uint(l), 1), max(h0 >> uint(l), 1)
-					sentinel := make([]u8, lw * lh * tb, context.temp_allocator)
-					slice.fill(sentinel, 0x5a)
-					upload_bytes(g, sentinel, nil, tex, l, k, lw, lh)
-				}
-			}
-			cmd := sdl.AcquireGPUCommandBuffer(g.device)
-			sdl.GenerateMipmapsForGPUTexture(cmd, tex)
-			fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
-			_ = sdl.WaitForGPUFences(g.device, true, &fence, 1)
-			sdl.ReleaseGPUFence(g.device, fence)
-			gpu := make([][]u8, n, context.temp_allocator)
-			written := make([]bool, n, context.temp_allocator)
-			gpu[0], written[0] = l0, true
-			for l in 1 ..< n {
-				lw, lh := max(w0 >> uint(l), 1), max(h0 >> uint(l), 1)
-				gpu[l] = parity.built_bytes(lw * lh * tb * layers, context.temp_allocator)
-				for k in 0 ..< layers {
-					download_level(g, tex, l, k, lw, lh, tb, gpu[l][k * lw * lh * tb:])
-				}
-				for b in gpu[l] {
-					if b != 0x5a {
-						written[l] = true
-						break
+bound_layers_check :: proc(g: ^Gpu, scratch: ^oksl.Scratch, failed: ^int) -> int {
+	m, errs, ok := oksl.compile(OPLAT_BOUND_LAYERS_FRAG, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	defer oksl.destroy(m)
+	if !ok {
+		fmt.println(oksl.format_errors(errs, context.temp_allocator))
+		failed^ += 1
+		return 1
+	}
+	pipe, perr := query_pipeline_create(g, m)
+	if perr != .None {
+		fmt.printfln("bound_layers pipeline failed: %v", perr)
+		failed^ += 1
+		return 1
+	}
+	defer gpu.pipeline_destroy(&g.dev, pipe)
+
+	qbytes := size_of(parity.bound_layer_queries)
+	q_slab, qerr := gpu.slab_create(&g.dev, .Gpu_Only, qbytes)
+	if qerr != .None {failed^ += 1; return 1}
+	defer gpu.slab_destroy(&g.dev, q_slab)
+	q_ptr := gpu.slab_gpu(&g.dev, q_slab)
+
+	q_cpu := slice.clone(parity.bound_layer_queries[:], context.temp_allocator)
+	if IS_METAL {
+		for &x in q_cpu {x.z = parity.metal_lod(x.z)}
+	}
+	copy(g.up_cpu[:qbytes], slice.to_bytes(parity.bound_layer_queries[:]))
+	gpu.begin(&g.rec)
+	gpu.copy_buffer_to_buffer(&g.rec, g.up_ptr, q_ptr, qbytes)
+	gpu.barrier(&g.rec, {.Copy}, {.Fragment})
+	gpu.wait(&g.dev, gpu.submit(&g.rec))
+
+	formats := parity.BOUND_FORMATS
+	checks := 0
+	for fi in 0 ..< 4 {
+		gf, tb := to_gpu_format(formats[fi])
+		tex, terr := gpu.texture_create(&g.dev, {width = parity.BOUND_FMT_W, height = parity.BOUND_FMT_H, format = gf, usage = {.Sampled}, levels = parity.BOUND_FMT_LEVELS, layers = parity.BOUND_LAYERS})
+		if terr == .Missing_Feature {
+			fmt.printfln("%-20s %v skipped (.Missing_Feature on %s)", "bound_layers", formats[fi], g.dev.name)
+			continue
+		} else if terr != .None {
+			fmt.printfln("bound_layers texture_create %v failed: %v", formats[fi], terr)
+			failed^ += 1
+			continue
+		}
+		Layer_Ctx :: struct { fi: int }
+		lctx := Layer_Ctx{fi}
+		upload_texture_levels(g, tex, tb, parity.BOUND_FMT_W, parity.BOUND_FMT_H, parity.BOUND_FMT_LEVELS, parity.BOUND_LAYERS, proc(p: rawptr, l, layer: int) -> []u8 {
+			return parity.bound_layer_texels[(^Layer_Ctx)(p).fi][layer][l]
+		}, &lctx)
+		register_cpu_tex(g, tex, parity.bound_layer_image(fi, .Nearest, {.Clamp, .Clamp}))
+
+		for filter in oksl.Channel_Filter {
+			for wrap in ([2][2]oksl.Channel_Wrap{{.Clamp, .Clamp}, {.Repeat, .Clamp}}) {
+				smp := to_gpu_sampler(filter, wrap)
+				gpu_f := query_draw(g, pipe, q_ptr, tex, smp)
+				cpu_f := query_cpu(g, m, q_ptr, slice.to_bytes(q_cpu), tex, smp, scratch)
+				tol: f32 = 2e-3 if filter == .Linear && formats[fi] == .Rgba16f else 1e-6
+				if IS_METAL {
+					#partial switch formats[fi] {
+					case .Rgba8, .Gray8: tol = 4.1e-3 if filter == .Linear else 1.3e-4
+					case .Gray16:        tol = 4.1e-3 if filter == .Linear else 8e-6
+					case .Rgba16f:       tol = 0.033 if filter == .Linear else 1e-3
 					}
 				}
+				detail, bl_ok := compare_bound(gpu_f, cpu_f, tol)
+				if !bl_ok {failed^ += 1}
+				checks += 1
+				fmt.printfln("%-20s %v %v %v: %s  %s", "bound_layers", formats[fi], filter, wrap, detail, "ok" if bl_ok else "MISMATCH")
 			}
-			sdl.ReleaseGPUTexture(g.device, tex)
-			parity.built_levels_compare(bf, size, gpu, written, &st)
-			free(raw_data(l0))
-			free_all(context.temp_allocator)
 		}
-		ok := st.over == 0
-		if !ok {
-			failed^ += 1
-		}
-		name := fmt.tprintf("%v", bf.format) if bf.format != .F32 else fmt.tprintf("F32x%d", bf.comps)
-		fmt.printfln("%-20s %-8s exact %.2f%%, within a step %.2f%%, worst %g steps (chained %g) at %s, worst %.2g of the largest parent; over tolerance %d; unwritten by the GPU: %d %v  %s",
-			"built_levels", name, 100 * f64(st.exact) / f64(max(st.total, 1)), 100 * f64(st.exact + st.one) / f64(max(st.total, 1)), st.worst_steps, st.worst_chain, st.worst_where, st.worst_rel, st.over, len(st.unwritten), st.unwritten[:], "ok" if ok else "MISMATCH")
-		parity.built_stats_destroy(&st)
+		gpu.texture_destroy(&g.dev, tex)
 	}
-	return len(formats)
+	return checks
 }

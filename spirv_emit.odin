@@ -1110,7 +1110,7 @@ emit_oplat_storage_image :: proc(s: ^Spv, arg: Expr_Id) -> u32 {
 	raw := emit_oplat_handle_u32(s, s.u.exprs[arg].sym)
 	t_uint := type_id(s, T_UINT)
 	idx := binop_raw(s, .Bitwise_And, t_uint, raw, const_u32(s, 0xFFFF))
-	tbl, img_t := oplat_img_table(s, t)
+	tbl, img_t := oplat_img_table(s, image_writeonly(t))
 	ptr := new_id(s)
 	inst(&s.body, .Access_Chain, ptr_type(s, SC_UNIFORM_CONSTANT, img_t), ptr, tbl, idx)
 	img := new_id(s)

@@ -1757,10 +1757,10 @@ half4 main(float2 coord) {
 }
 
 Compute_R4_Push :: struct {
-	out_rgba8:  u32,
-	accum_r32f: u32,
-	hist:       u64,
-	size:       [2]u32,
+	out_rgba8:   u32,
+	accum_rgba8: u32,
+	hist:        u64,
+	size:        [2]u32,
 }
 
 Compute_R4_Push_GROUP_SIZE :: [3]u32{8, 8, 1}
@@ -1768,7 +1768,7 @@ Compute_R4_Push_GROUP_SIZE :: [3]u32{8, 8, 1}
 #assert(size_of(Compute_R4_Push) == 24)
 #assert(align_of(Compute_R4_Push) == 8)
 #assert(offset_of(Compute_R4_Push, out_rgba8) == 0)
-#assert(offset_of(Compute_R4_Push, accum_r32f) == 4)
+#assert(offset_of(Compute_R4_Push, accum_rgba8) == 4)
 #assert(offset_of(Compute_R4_Push, hist) == 8)
 #assert(offset_of(Compute_R4_Push, size) == 16)
 #assert(Compute_R4_Push_GROUP_SIZE == [3]u32{8, 8, 1})
@@ -1778,7 +1778,7 @@ render_and_check_compute_storage_and_hist :: proc(device: ^MTL.Device, queue: ^M
 layout(local_size_x = 8, local_size_y = 8) in;
 push Compute_R4_Push {
 	layout(rgba8) writeonly image2D out_rgba8;
-	layout(r32f) image2D accum_r32f;
+	layout(rgba8) image2D accum_rgba8;
 	uint* hist;
 	uvec2 size;
 } c;
@@ -1788,10 +1788,11 @@ void main() {
 		return;
 	}
 	ivec2 p = ivec2(q);
-	float prev = imageLoad(c.accum_r32f, p).r;
-	float next = prev + float(q.x + q.y * 2u) * 0.25;
-	imageStore(c.accum_r32f, p, vec4(next, 0.0, 0.0, 1.0));
-	vec4 rgba = vec4(float(q.x) / float(c.size.x), float(q.y) / float(c.size.y), clamp(next * 0.125, 0.0, 1.0), 1.0);
+	vec4 prev = imageLoad(c.accum_rgba8, p);
+	float delta = float((q.x + q.y * 2u) & 7u) / 32.0;
+	vec4 next = clamp(prev + vec4(delta, 0.125, 0.25, 0.0), vec4(0.0), vec4(1.0));
+	imageStore(c.accum_rgba8, p, next);
+	vec4 rgba = vec4(float(q.x) / float(c.size.x), float(q.y) / float(c.size.y), next.x, 1.0);
 	imageStore(c.out_rgba8, p, rgba);
 	uint bin = (q.x * 3u + q.y * 5u) & 7u;
 	atomicAdd(c.hist[bin], 1u);
@@ -1833,7 +1834,7 @@ void main() {
 	}
 	defer tex_out->release()
 
-	d_rw := MTL.TextureDescriptor.texture2DDescriptorWithPixelFormat(.R32Float, W, H, false)
+	d_rw := MTL.TextureDescriptor.texture2DDescriptorWithPixelFormat(.RGBA8Unorm, W, H, false)
 	d_rw->setUsage({.ShaderRead, .ShaderWrite})
 	d_rw->setStorageMode(.Shared)
 	tex_rw := device->newTextureWithDescriptor(d_rw)
@@ -1842,11 +1843,15 @@ void main() {
 	}
 	defer tex_rw->release()
 
-	rw_init := make([]f32, W * H)
+	rw_init := make([]u8, W * H * 4)
 	defer delete(rw_init)
 	for y in 0 ..< H {
 		for x in 0 ..< W {
-			rw_init[y * W + x] = 0.5 + f32(x + y) * 0.125
+			i := (y * W + x) * 4
+			rw_init[i + 0] = u8((x * 7 + y * 13 + 17) & 0x7F)
+			rw_init[i + 1] = u8((x * 11 + y * 5 + 3) & 0x7F)
+			rw_init[i + 2] = 30
+			rw_init[i + 3] = 255
 		}
 	}
 	tex_rw->replaceRegion(MTL.Region{origin = {0, 0, 0}, size = {W, H, 1}}, 0, 0, raw_data(rw_init), W * 4, 0)
@@ -1866,10 +1871,10 @@ void main() {
 
 	hist_addr := u64(hist_buf->gpuAddress())
 	push := Compute_R4_Push{
-		out_rgba8  = 0x0001_0000,
-		accum_r32f = 0x0002_0001,
-		hist       = hist_addr,
-		size       = {W, H},
+		out_rgba8   = 0x0001_0000,
+		accum_rgba8 = 0x0002_0001,
+		hist        = hist_addr,
+		size        = {W, H},
 	}
 	push_bytes := slice.bytes_from_ptr(&push, size_of(push))
 
@@ -1890,14 +1895,14 @@ void main() {
 	gpu_out := make([]u8, W * H * 4)
 	defer delete(gpu_out)
 	tex_out->getBytes(raw_data(gpu_out), W * 4, MTL.Region{origin = {0, 0, 0}, size = {W, H, 1}}, 0)
-	gpu_rw := make([]f32, W * H)
+	gpu_rw := make([]u8, W * H * 4)
 	defer delete(gpu_rw)
 	tex_rw->getBytes(raw_data(gpu_rw), W * 4, MTL.Region{origin = {0, 0, 0}, size = {W, H, 1}}, 0)
 	gpu_hist := ([^]u32)(hist_buf->contents())[:8]
 
 	cpu_out := make([]u8, W * H * 4)
 	defer delete(cpu_out)
-	cpu_rw := make([]f32, W * H)
+	cpu_rw := make([]u8, W * H * 4)
 	defer delete(cpu_rw)
 	copy(cpu_rw, rw_init)
 	cpu_hist: [8]u32
@@ -1907,7 +1912,7 @@ void main() {
 		spans  = {{base = hist_addr, bytes = slice.to_bytes(cpu_hist[:])}},
 		images = {
 			0 = {data = cpu_out, width = W, height = H, format = .Rgba8},
-			1 = {data = slice.to_bytes(cpu_rw), width = W, height = H, format = .R32f},
+			1 = {data = cpu_rw, width = W, height = H, format = .Rgba8},
 		},
 	})
 
@@ -1915,9 +1920,9 @@ void main() {
 	for i in 0 ..< len(cpu_out) {
 		max_u8_diff = max(max_u8_diff, abs(int(gpu_out[i]) - int(cpu_out[i])))
 	}
-	max_f32_diff := f32(0)
+	max_rw_u8_diff := 0
 	for i in 0 ..< len(cpu_rw) {
-		max_f32_diff = max(max_f32_diff, abs(gpu_rw[i] - cpu_rw[i]))
+		max_rw_u8_diff = max(max_rw_u8_diff, abs(int(gpu_rw[i]) - int(cpu_rw[i])))
 	}
 	hist_ok := true
 	for i in 0 ..< 8 {
@@ -1926,8 +1931,8 @@ void main() {
 			hist_ok = false
 		}
 	}
-	fmt.printfln("r4 compute storage+hist parity: rgba8 max_diff=%d (<=1), r32f max_diff=%e (<=1e-5), hist_exact=%v", max_u8_diff, max_f32_diff, hist_ok)
-	return max_u8_diff <= 1 && max_f32_diff <= 1e-5 && hist_ok
+	fmt.printfln("r4 compute storage+hist parity: wo_rgba8 max_diff=%d (<=1), rw_rgba8 max_diff=%d (<=1), hist_exact=%v", max_u8_diff, max_rw_u8_diff, hist_ok)
+	return max_u8_diff <= 1 && max_rw_u8_diff <= 1 && hist_ok
 }
 
 Nv12Push :: struct {
