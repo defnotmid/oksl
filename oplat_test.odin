@@ -7405,3 +7405,95 @@ void main() {
 		testing.expect(t, strings.contains(main_body, "long(int("), "MSL multi-term pointer indices must compute in signed 64-bit long(int(...))")
 	}
 }
+
+@(test)
+test_oplat_inlined_pointee_handles :: proc(t: ^testing.T) {
+	// Checks that cloning pointer-handle expressions when inlining pure
+	// helpers produces valid SPIR-V (OpPtrAccessChain / PhysicalStorageBuffer)
+	// and complete MSL (`u.ok_block[...]`, never `u.ok_`), across repro,
+	// bare texture2D*, texture2DArray, sampler/array, sampling builtins, and
+	// mixed pointer-arithmetic helpers.
+	repro_src := `#version 300 es
+precision highp float;
+precision highp int;
+struct Blk { vec4 frame; texture2D maps[3]; };
+push P { readonly Blk* block; };
+layout(location = 0) out vec4 o;
+vec4 at(ivec2 p) { return texelFetch(block[0].maps[2], p, 0); }
+void main() { o = at(ivec2(gl_FragCoord.xy)); }`
+
+	mr, rerrs, rok := compile(repro_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, rok, "repro compile failed: %s", format_errors(rerrs, context.temp_allocator))
+	defer destroy(mr)
+	if !rok {
+		return
+	}
+	expect_spirv_v13(t, "inlined_pointee_handle_repro", mr.spirv)
+	testing.expect(t, !spirv_has_cap(mr.spirv, 11), "repro SPIR-V must not declare Int64")
+	testing.expect(t, !strings.contains(mr.msl, "u.ok_)"), "repro MSL must not emit unnamed u.ok_ handle")
+	testing.expect(t, strings.contains(mr.msl, "u.ok_block[0u].ok_maps[2u]"), "repro MSL must read u.ok_block[0u].ok_maps[2u]")
+	if mpos := strings.index(mr.msl, "void ok_main("); mpos >= 0 {
+		mb := mr.msl[mpos:]
+		testing.expect(t, !strings.contains(mb, "ok_at("), "ok_at must be inlined in ok_main")
+		testing.expect(t, strings.contains(mb, "u.ok_block[0u].ok_maps[2u]"), "ok_main must contain inlined handle load")
+	}
+
+	full_src := `#version 300 es
+precision highp float;
+precision highp int;
+struct TexBox { texture2D tex; };
+struct Blk {
+	vec4 frame;
+	texture2D maps[3];
+	texture2DArray arr_maps[2];
+	sampler smp;
+	sampler smps[2];
+};
+push P {
+	readonly Blk* block;
+	readonly TexBox* texs;
+	readonly vec4* weights;
+	uint base;
+	int idx;
+} u;
+layout(location = 0) out vec4 o;
+
+vec4 fetch_m(ivec2 p) { return texelFetch(u.block[0].maps[2], p, 0); }
+vec4 fetch_box(ivec2 p) { return texelFetch(u.texs[0].tex, p, 0); }
+vec4 fetch_arr(ivec3 p) { return texelFetch(u.block[0].arr_maps[1], p, 0); }
+vec4 sample_lod_m(vec2 uv) { return textureLod(u.block[0].maps[1], u.block[0].smp, uv, 0.0); }
+vec4 sample_grad_m(vec2 uv) { return textureGrad(u.block[0].maps[0], u.block[0].smps[1], uv, vec2(0.01, 0.0), vec2(0.0, 0.01)); }
+vec4 sample_imp_m(vec2 uv) { return texture(u.block[0].maps[0], u.block[0].smps[0], uv); }
+ivec2 sz_m() { return textureSize(u.block[0].maps[2], 0); }
+vec4 forward_to_helper(texture2D tx, sampler sm, vec2 uv) {
+	vec2 sz = vec2(textureSize(tx, 0));
+	return texture(tx, sm, uv / max(sz, vec2(1.0)));
+}
+vec4 call_with_ptr_handle(vec2 uv) { return forward_to_helper(u.block[0].maps[1], u.block[0].smp, uv); }
+vec4 weighted_fetch(ivec2 p, int off) {
+	return texelFetch(u.block[0].maps[2], p, 0) * u.weights[u.base + uint(off)];
+}
+
+void main() {
+	ivec2 p = ivec2(gl_FragCoord.xy);
+	vec2 uv = gl_FragCoord.xy * 0.01;
+	o = fetch_m(p) + fetch_box(p) + fetch_arr(ivec3(p, 0)) +
+		sample_lod_m(uv) + sample_grad_m(uv) + sample_imp_m(uv) +
+		call_with_ptr_handle(uv) + weighted_fetch(p, u.idx) +
+		vec4(vec2(sz_m()), 0.0, 1.0);
+}`
+
+	mf, ferrs, fok := compile(full_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, fok, "full compile failed: %s", format_errors(ferrs, context.temp_allocator))
+	defer destroy(mf)
+	if !fok {
+		return
+	}
+	expect_spirv_v13(t, "inlined_pointee_handle_full", mf.spirv)
+	testing.expect(t, !spirv_has_cap(mf.spirv, 11), "full SPIR-V must not declare Int64")
+	testing.expect(t, !strings.contains(mf.msl, "u.ok_)"), "full MSL must not emit unnamed u.ok_ handle")
+	testing.expect(t, strings.contains(mf.msl, "u.ok_texs[0u].ok_tex"), "full MSL must read TexBox* u.ok_texs[0u].ok_tex")
+	testing.expect(t, strings.contains(mf.msl, "u.ok_block[0u].ok_arr_maps[1u]"), "full MSL must read texture2DArray handle")
+	testing.expect(t, strings.contains(mf.msl, "u.ok_block[0u].ok_smps[1u]"), "full MSL must read sampler array handle")
+	testing.expect(t, strings.contains(mf.msl, "long(int("), "full MSL must preserve long(int(...)) in weighted_fetch")
+}

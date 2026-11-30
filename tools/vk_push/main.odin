@@ -2847,6 +2847,171 @@ void main() {
 	return max_diff <= 1
 }
 
+check_inlined_pointee_handle :: proc(ctx: ^Vk_Ctx) -> bool {
+	vs_src :: `#version 300 es
+struct Blk {
+	vec4 tint;
+	texture2D maps[3];
+	sampler smp;
+};
+push Iph_Push {
+	readonly Blk* block;
+	readonly vec4* weights;
+	uint base;
+	int neg_i;
+} u;
+void main() {
+	vec2 pos[6] = vec2[6](
+		vec2(-1.0,  1.0), vec2(-1.0, -1.0), vec2( 1.0, -1.0),
+		vec2(-1.0,  1.0), vec2( 1.0, -1.0), vec2( 1.0,  1.0)
+	);
+	gl_Position = vec4(pos[gl_VertexID], 0.0, 1.0);
+}
+`
+	fs_src :: `#version 300 es
+precision highp float;
+precision highp int;
+struct Blk {
+	vec4 tint;
+	texture2D maps[3];
+	sampler smp;
+};
+push Iph_Push {
+	readonly Blk* block;
+	readonly vec4* weights;
+	uint base;
+	int neg_i;
+} u;
+layout(location = 0) out vec4 fragColor;
+vec4 at(ivec2 p) { return texelFetch(u.block[0].maps[2], p, 0); }
+vec4 sample_at(vec2 uv) { return textureLod(u.block[0].maps[1], u.block[0].smp, uv, 0.0); }
+vec4 weighted(ivec2 p, int i) { return texelFetch(u.block[0].maps[0], p, 0) * u.weights[u.base + uint(i)]; }
+void main() {
+	ivec2 p = ivec2(gl_FragCoord.xy) & ivec2(7);
+	vec2 uv = gl_FragCoord.xy / 16.0;
+	fragColor = (0.4 * at(p) + 0.35 * sample_at(uv) + 0.25 * weighted(p, u.neg_i)) * u.block[0].tint;
+}
+`
+	pm, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src}, {layout = .Oplat})
+	defer oksl.destroy_pipeline(pm)
+	if !ok {
+		fmt.eprint(oksl.format_errors(errs))
+		return false
+	}
+
+	TW, TH :: 8, 8
+	n_levels := oksl.channel_level_count(TW, TH)
+	lvl_bytes := oksl.channel_levels_bytes(.Rgba8, 4, TW, TH, n_levels, 1)
+	src_px: [3][]u8
+	backing: [3][]u8
+	levels: [3][oksl.CHANNEL_MAX_LEVELS]oksl.Channel_Level
+	imgs: [3]oksl.Channel_Image
+	vtex: [3]Vk_Img
+	vtex_ok: [3]bool
+	defer {
+		for k in 0 ..< 3 {
+			delete(src_px[k])
+			delete(backing[k])
+			if vtex_ok[k] {
+				clear_sampled_slot(ctx, k + 1)
+				img_destroy(ctx, &vtex[k])
+			}
+		}
+	}
+	for k in 0 ..< 3 {
+		src_px[k] = make([]u8, TW * TH * 4)
+		for y in 0 ..< TH {
+			for x in 0 ..< TW {
+				i := (y * TW + x) * 4
+				switch k {
+				case 0:
+					src_px[k][i + 0] = u8(210 - y * 20)
+					src_px[k][i + 1] = u8(40 + x * 24)
+					src_px[k][i + 2] = u8(80)
+				case 1:
+					src_px[k][i + 0] = u8(30 + x * 28)
+					src_px[k][i + 1] = u8(220 - y * 24)
+					src_px[k][i + 2] = u8(40 + ((x + y) & 7) * 24)
+				case 2:
+					src_px[k][i + 0] = u8(240 - x * 24)
+					src_px[k][i + 1] = u8(50 + y * 24)
+					src_px[k][i + 2] = u8(190)
+				}
+				src_px[k][i + 3] = 255
+			}
+		}
+		backing[k] = make([]u8, lvl_bytes)
+		oksl.channel_levels_layout(levels[k][:n_levels - 1], backing[k], .Rgba8, 4, TW, TH, 1)
+		imgs[k] = oksl.Channel_Image{format = .Rgba8, pixels = src_px[k], width = TW, height = TH, stride = TW * 4, levels = levels[k][:n_levels - 1]}
+		oksl.channel_build_levels(imgs[k])
+		vtex[k] = upload_channel_img(ctx, imgs[k]) or_return
+		vtex_ok[k] = true
+		set_sampled_slot(ctx, k + 1, &vtex[k])
+	}
+
+	Iph_Blk :: struct { tint: [4]f32, maps: [3]u32, smp: u32 }
+	Iph_Push :: struct { block: u64, weights: u64, base: u32, neg_i: i32 }
+	#assert(size_of(Iph_Blk) == 32)
+	#assert(offset_of(Iph_Blk, maps) == 16)
+	#assert(offset_of(Iph_Blk, smp) == 28)
+
+	blk := Iph_Blk{
+		tint = {0.9, 0.85, 0.95, 1.0},
+		maps = {0x0011_0000 | 1, 0x0022_0000 | 2, 0x0033_0000 | 3},
+		smp  = 0x0055_0000 | 0,
+	}
+	weights := [6][4]f32{}
+	weights[3] = {0.7, 0.9, 0.5, 1.0} // base=4, neg_i=-1 -> index 3
+
+	bb := buf_create_bytes(ctx, slice.bytes_from_ptr(&blk, size_of(blk))) or_return
+	defer buf_destroy(ctx, &bb)
+	wb := buf_create_bytes(ctx, slice.bytes_from_ptr(&weights[0], size_of(weights))) or_return
+	defer buf_destroy(ctx, &wb)
+
+	push_val := Iph_Push{block = bb.addr, weights = wb.addr, base = 4, neg_i = -1}
+	push_bytes := slice.bytes_from_ptr(&push_val, size_of(push_val))
+
+	W, H :: 16, 16
+	rt := img_create(ctx, W, H, .R8G8B8A8_UNORM, {.COLOR}, {.COLOR_ATTACHMENT, .TRANSFER_SRC}) or_return
+	defer img_destroy(ctx, &rt)
+	pipe := create_gfx_pipe(ctx, pm.vertex.spirv, pm.fragment.spirv) or_return
+	defer vk.DestroyPipeline(ctx.device, pipe, nil)
+
+	record_begin(ctx) or_return
+	barrier_img_init(ctx.cmd, &rt)
+	pass_begin(ctx, &rt, {0, 0, 0, 0})
+	vk.CmdBindPipeline(ctx.cmd, .GRAPHICS, pipe)
+	push_bytes_cmd(ctx, push_bytes)
+	vk.CmdDraw(ctx.cmd, 6, 1, 0, 0)
+	vk.CmdEndRendering(ctx.cmd)
+	submit_wait(ctx) or_return
+
+	gpu_px := make([]u8, W * H * 4)
+	defer delete(gpu_px)
+	readback_img(ctx, &rt, gpu_px) or_return
+
+	textures := [4]oksl.Channel_Image{}
+	for k in 0 ..< 3 {
+		textures[k + 1] = imgs[k]
+	}
+	spans := [2]oksl.Gpu_Span{
+		{base = bb.addr, bytes = slice.bytes_from_ptr(&blk, size_of(blk))},
+		{base = wb.addr, bytes = slice.bytes_from_ptr(&weights[0], size_of(weights))},
+	}
+	scratch: oksl.Scratch
+	defer oksl.scratch_destroy(&scratch)
+	cpu_px := make([]u8, W * H * 4)
+	defer delete(cpu_px)
+	oksl.run(&pm.fragment.program, push_bytes, W, H, cpu_px, W * 4, &scratch, {spans = spans[:], textures = textures[:], samplers = oksl.OPLAT_SAMPLERS[:]})
+
+	max_diff := 0
+	for i in 0 ..< len(cpu_px) {
+		max_diff = max(max_diff, abs(int(gpu_px[i]) - int(cpu_px[i])))
+	}
+	fmt.printfln("[%s] inlined_pointee_handle parity: max_diff=%d (<=2)", ctx.device_name, max_diff)
+	return max_diff <= 2
+}
+
 main :: proc() {
 	icd := ""
 	device_filter := ""
@@ -2891,6 +3056,7 @@ main :: proc() {
 	ok = check_pointee_handles(&ctx) && ok
 	ok = check_pointee_handle_arrays(&ctx) && ok
 	ok = check_ptr_neg_index(&ctx) && ok
+	ok = check_inlined_pointee_handle(&ctx) && ok
 	if !ok {
 		os.exit(1)
 	}

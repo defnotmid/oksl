@@ -120,7 +120,7 @@ mark_params_in_push_idx :: proc(u: ^Unit, id: Expr_Id, in_idx: bool, syms: []Sym
 }
 
 @(private)
-clone_expr_subst :: proc(u: ^Unit, id: Expr_Id, syms: []Sym_Id, args: []Expr_Id) -> Expr_Id {
+clone_expr_subst :: proc(u: ^Unit, c: ^Checked, id: Expr_Id, syms: []Sym_Id, args: []Expr_Id) -> Expr_Id {
 	if id == 0 {
 		return 0
 	}
@@ -128,7 +128,7 @@ clone_expr_subst :: proc(u: ^Unit, id: Expr_Id, syms: []Sym_Id, args: []Expr_Id)
 	if e.kind == .Ident && len(syms) > 0 {
 		for s, i in syms {
 			if e.sym == s {
-				cloned := clone_expr_subst(u, args[i], nil, nil)
+				cloned := clone_expr_subst(u, c, args[i], nil, nil)
 				if u.exprs[cloned].type != e.type {
 					nid := Expr_Id(len(u.exprs))
 					append(&u.exprs, Expr{kind = .Convert, pos = e.pos, type = e.type, a = cloned})
@@ -139,14 +139,14 @@ clone_expr_subst :: proc(u: ^Unit, id: Expr_Id, syms: []Sym_Id, args: []Expr_Id)
 		}
 	}
 	ne := e
-	ne.a = clone_expr_subst(u, e.a, syms, args)
-	ne.b = clone_expr_subst(u, e.b, syms, args)
-	ne.c = clone_expr_subst(u, e.c, syms, args)
+	ne.a = clone_expr_subst(u, c, e.a, syms, args)
+	ne.b = clone_expr_subst(u, c, e.b, syms, args)
+	ne.c = clone_expr_subst(u, c, e.c, syms, args)
 	if e.args.count > 0 {
 		orig := slice.clone(u.ids[e.args.start:][:e.args.count], context.temp_allocator)
 		new_args := make([]u32, len(orig), context.temp_allocator)
 		for aid, i in orig {
-			new_args[i] = u32(clone_expr_subst(u, Expr_Id(aid), syms, args))
+			new_args[i] = u32(clone_expr_subst(u, c, Expr_Id(aid), syms, args))
 		}
 		start := u32(len(u.ids))
 		append(&u.ids, ..new_args)
@@ -154,19 +154,22 @@ clone_expr_subst :: proc(u: ^Unit, id: Expr_Id, syms: []Sym_Id, args: []Expr_Id)
 	}
 	nid := Expr_Id(len(u.exprs))
 	append(&u.exprs, ne)
+	if ref, ok := c.oplat_handle_exprs[id]; ok {
+		c.oplat_handle_exprs[nid] = ref
+	}
 	return nid
 }
 
 @(private)
-rewrite_inline_expr :: proc(u: ^Unit, may_discard: []bool, helpers: []Oplat_Inline_Fn, id: Expr_Id, in_psb_idx: bool) -> Expr_Id {
+rewrite_inline_expr :: proc(u: ^Unit, c: ^Checked, may_discard: []bool, helpers: []Oplat_Inline_Fn, id: Expr_Id, in_psb_idx: bool) -> Expr_Id {
 	if id == 0 {
 		return 0
 	}
 	e := u.exprs[id]
 	#partial switch e.kind {
 	case .Buffer_Load:
-		e.a = rewrite_inline_expr(u, may_discard, helpers, e.a, false)
-		e.b = rewrite_inline_expr(u, may_discard, helpers, e.b, u.syms[e.sym].storage == .Push_Ptr)
+		e.a = rewrite_inline_expr(u, c, may_discard, helpers, e.a, false)
+		e.b = rewrite_inline_expr(u, c, may_discard, helpers, e.b, u.syms[e.sym].storage == .Push_Ptr)
 		u.exprs[id] = e
 		return id
 	case .Call:
@@ -181,7 +184,7 @@ rewrite_inline_expr :: proc(u: ^Unit, may_discard: []bool, helpers: []Oplat_Inli
 				} else if h.kind == .Int && in_psb_idx {
 					arg_in_idx = true
 				}
-				u.ids[int(e.args.start) + i] = u32(rewrite_inline_expr(u, may_discard, helpers, aid, arg_in_idx))
+				u.ids[int(e.args.start) + i] = u32(rewrite_inline_expr(u, c, may_discard, helpers, aid, arg_in_idx))
 			}
 			eligible := h.kind == .Push || (h.kind == .Int && in_psb_idx)
 			if eligible && n == len(h.param_syms) {
@@ -212,7 +215,7 @@ rewrite_inline_expr :: proc(u: ^Unit, may_discard: []bool, helpers: []Oplat_Inli
 							typed_args[i] = aid
 						}
 					}
-					res := clone_expr_subst(u, h.ret_expr, h.param_syms, typed_args)
+					res := clone_expr_subst(u, c, h.ret_expr, h.param_syms, typed_args)
 					if u.exprs[res].type != h.ret_type {
 						cid := Expr_Id(len(u.exprs))
 						append(&u.exprs, Expr{kind = .Convert, pos = e.pos, type = h.ret_type, a = res})
@@ -227,37 +230,37 @@ rewrite_inline_expr :: proc(u: ^Unit, may_discard: []bool, helpers: []Oplat_Inli
 			arg_in_idx := in_psb_idx && e.call == .Constructor
 			for i in 0 ..< int(e.args.count) {
 				aid := Expr_Id(u.ids[int(e.args.start) + i])
-				u.ids[int(e.args.start) + i] = u32(rewrite_inline_expr(u, may_discard, helpers, aid, arg_in_idx))
+				u.ids[int(e.args.start) + i] = u32(rewrite_inline_expr(u, c, may_discard, helpers, aid, arg_in_idx))
 			}
 		}
 		return id
 	}
 	sub_idx := in_psb_idx && (e.kind == .Binary || e.kind == .Unary || e.kind == .Convert)
-	e.a = rewrite_inline_expr(u, may_discard, helpers, e.a, sub_idx)
-	e.b = rewrite_inline_expr(u, may_discard, helpers, e.b, sub_idx)
-	e.c = rewrite_inline_expr(u, may_discard, helpers, e.c, false)
+	e.a = rewrite_inline_expr(u, c, may_discard, helpers, e.a, sub_idx)
+	e.b = rewrite_inline_expr(u, c, may_discard, helpers, e.b, sub_idx)
+	e.c = rewrite_inline_expr(u, c, may_discard, helpers, e.c, false)
 	u.exprs[id] = e
 	return id
 }
 
 @(private)
-rewrite_inline_stmt :: proc(u: ^Unit, may_discard: []bool, helpers: []Oplat_Inline_Fn, sid: Stmt_Id) {
+rewrite_inline_stmt :: proc(u: ^Unit, c: ^Checked, may_discard: []bool, helpers: []Oplat_Inline_Fn, sid: Stmt_Id) {
 	if sid == 0 {
 		return
 	}
 	st := u.stmts[sid]
 	for i in 0 ..< int(st.body.count) {
-		rewrite_inline_stmt(u, may_discard, helpers, Stmt_Id(u.ids[int(st.body.start) + i]))
+		rewrite_inline_stmt(u, c, may_discard, helpers, Stmt_Id(u.ids[int(st.body.start) + i]))
 	}
 	for i in 0 ..< int(st.decls.count) {
 		d := u.ids[int(st.decls.start) + i]
-		u.vars[d].init = rewrite_inline_expr(u, may_discard, helpers, u.vars[d].init, false)
+		u.vars[d].init = rewrite_inline_expr(u, c, may_discard, helpers, u.vars[d].init, false)
 	}
-	st.expr = rewrite_inline_expr(u, may_discard, helpers, st.expr, false)
-	rewrite_inline_stmt(u, may_discard, helpers, st.init)
-	st.step = rewrite_inline_expr(u, may_discard, helpers, st.step, false)
-	rewrite_inline_stmt(u, may_discard, helpers, st.then_)
-	rewrite_inline_stmt(u, may_discard, helpers, st.else_)
+	st.expr = rewrite_inline_expr(u, c, may_discard, helpers, st.expr, false)
+	rewrite_inline_stmt(u, c, may_discard, helpers, st.init)
+	st.step = rewrite_inline_expr(u, c, may_discard, helpers, st.step, false)
+	rewrite_inline_stmt(u, c, may_discard, helpers, st.then_)
+	rewrite_inline_stmt(u, c, may_discard, helpers, st.else_)
 	u.stmts[sid] = st
 }
 
@@ -287,7 +290,7 @@ inline_oplat_ptr_helpers :: proc(u: ^Unit, c: ^Checked) {
 		if body_id == 0 {
 			continue
 		}
-		rewrite_inline_stmt(u, may_discard, helpers, body_id)
+		rewrite_inline_stmt(u, c, may_discard, helpers, body_id)
 		if f == c.entry || fn.writes_state || may_discard[f] {
 			continue
 		}

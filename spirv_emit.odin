@@ -1163,8 +1163,7 @@ emit_oplat_sampled_image :: proc(s: ^Spv, tex_u32, smp_u32: u32, arrayed: bool) 
 
 @(private)
 emit_oplat_handle_u32_expr :: proc(s: ^Spv, id: Expr_Id) -> u32 {
-	if ref, ok := s.checked.oplat_handle_exprs[id]; ok && ref.ptr_sym != 0 {
-		plv, _ := emit_psb_lvalue(s, id)
+	if plv, is_psb := emit_psb_lvalue(s, id); is_psb {
 		return load_psb_lvalue(s, plv)
 	}
 	return emit_oplat_handle_u32(s, s.u.exprs[id].sym)

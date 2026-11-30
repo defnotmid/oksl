@@ -1569,9 +1569,8 @@ msl_sampler :: proc(m: ^Msl, id: Expr_Id) -> (tex, smp: string) {
 
 @(private)
 msl_handle_u32 :: proc(m: ^Msl, id: Expr_Id) -> string {
-	if ref, ok := m.c.oplat_handle_exprs[id]; ok && ref.ptr_sym != 0 {
-		pre := make([dynamic]string, context.temp_allocator)
-		plv, _ := msl_ptr_prepare(m, id, &pre)
+	pre := make([dynamic]string, context.temp_allocator)
+	if plv, is_ptr := msl_ptr_prepare(m, id, &pre); is_ptr {
 		return wrap_pre(pre[:], msl_ptr_read(m, plv))
 	}
 	e := m.u.exprs[id]
