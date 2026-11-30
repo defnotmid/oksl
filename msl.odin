@@ -583,7 +583,7 @@ msl_push_field_decl :: proc(out: ^strings.Builder, u: ^Unit, name: string, t: Ty
 		}
 		return
 	}
-	sb := msl_scalar(et.base)
+	sb := msl_scalar(et.base) if et.base != .Bool else "uint"
 	if is_vector(et) {
 		fmt.sbprintf(out, "\tpacked_%s%d ok_%s%s;\n", sb, et.rows, name, arr)
 	} else {
@@ -610,6 +610,12 @@ msl_push_unpack :: proc(m: ^Msl, ref: string, t: Type) -> string {
 			return fmt.aprintf("oksl_unpack_mat3(%s)", ref)
 		}
 		return ref
+	}
+	if t.base == .Bool {
+		if is_vector(t) {
+			return fmt.aprintf("(uint%d(%s) != uint%d(0u))", t.rows, ref, t.rows)
+		}
+		return fmt.aprintf("(%s != 0u)", ref)
 	}
 	if is_vector(t) {
 		return fmt.aprintf("%s(%s)", msl_type(m, t), ref)
@@ -910,7 +916,7 @@ uniform_helpers :: proc(m: ^Msl) {
 			continue
 		}
 		done[name] = true
-		if e.cols > 0 {
+		if e.cols > 0 && !m.c.push.fixed_rule {
 			cols := make([dynamic]string, context.temp_allocator)
 			for c in 0 ..< int(e.cols) {
 				append(&cols, component_view(fmt.aprintf("u.%s[i * %d + %d]", name, e.cols, c), column_type(e), true))

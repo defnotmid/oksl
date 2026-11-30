@@ -64,8 +64,15 @@ Run_Options :: struct {
 	// dropped; on the GPU out-of-bounds access is undefined (Metal reads past
 	// the buffer).
 	buffers: [][]u32,
-	// Memory spans for resolving 64-bit GPU pointers under Layout.Oplat
-	// (in Run_Options.spans, not buffers). `bytes` must be 4-byte aligned.
+	// Memory spans for resolving 64-bit GPU pointers in the push block:
+	// - each non-empty span must have a non-zero `base` (a pointer of 0 is null);
+	// - pointers and each non-empty span's `bytes` slice must be 4-byte aligned
+	//   (misaligned `bytes` panics; a misaligned pointer resolves as null);
+	// - the first span containing a pointer `[base .. base + u64(len(bytes)))`
+	//   wins, so keep spans non-overlapping;
+	// - each pointer field in the push block resolves once per run, reads past
+	//   its span's bytes give 0, and writes past them are dropped;
+	// - `fixed_push`'s single span is not to be mixed with a host's own spans.
 	spans:   []Gpu_Span,
 	// The storage images for run_compute, in SDL_GPU binding order
 	// (Module.storage_images: read-only first, then read-write/writeonly), or
@@ -117,11 +124,97 @@ oplat_empty_channel :: proc "contextless" () -> Channel_Image {
 }
 
 // A CPU-visible byte slice mapped at GPU base address `base`, used by the VM to
-// resolve 64-bit push-block pointers under Layout.Oplat. `bytes` must be 4-byte
-// aligned (non-empty spans are checked at run time).
+// resolve 64-bit push-block pointers. See `Run_Options.spans` for requirements.
 Gpu_Span :: struct {
 	base:  u64,
 	bytes: []u8,
+}
+
+@(private)
+FIXED_PUSH_UNIFORM_BASE :: u64(0x1000)
+
+// Index (0..7) into `OPLAT_SAMPLERS` matching `filter` and `wrap`
+// (`filter | (wrap_u << 1) | (wrap_v << 2)`, Linear=0/Nearest=1, Clamp=0/Repeat=1).
+oplat_sampler_index :: proc "contextless" (filter: Channel_Filter, wrap: [2]Channel_Wrap) -> u32 {
+	return u32(filter == .Nearest) | (u32(wrap[0] == .Repeat) << 1) | (u32(wrap[1] == .Repeat) << 2)
+}
+
+// Stack-allocated backing for packing a fixed-rule shader's synthesized
+// `Oksl_Push` block and uniform-record `Gpu_Span` on the CPU (zero heap allocations).
+Fixed_Push :: struct {
+	bytes: [PUSH_MAX_BYTES]u8,
+	span:  [1]Gpu_Span,
+}
+
+// Packs a fixed-rule `Module`'s push block (64-bit pointer to `uniforms` at
+// offset 0, followed by each channel's texture and sampler handles) into `fp`,
+// returning `push` (aliasing `fp.bytes[:m.push.size]`, or `nil` when `m.push.size == 0`)
+// and `run_opts` (a copy of `opts` with `spans`, `textures`, and `samplers` set).
+// Preserves all non-resource fields of `opts`; caller keeps ownership of `fp`,
+// `uniforms` (must be 4-byte aligned if non-empty), and `textures`. Channel `k`
+// binds `textures[k]`. Must not be mixed with caller-provided `opts.spans`.
+fixed_push :: proc "contextless" (
+	fp:       ^Fixed_Push,
+	m:        ^Module,
+	uniforms: []u8,
+	textures: []Channel_Image = nil,
+	opts:     Run_Options = {},
+) -> (push: []u8, run_opts: Run_Options) {
+	ensure_contextless(fp != nil && m != nil, "oksl: fixed_push requires non-nil fp and module")
+	ensure_contextless(m.layout == .Oplat, "oksl: fixed_push requires Layout.Oplat")
+	ensure_contextless(len(opts.spans) == 0, "oksl: fixed_push manages Run_Options.spans; do not pass host spans")
+	ensure_contextless(len(uniforms) == 0 || uintptr(raw_data(uniforms)) & 3 == 0, "oksl: fixed_push uniforms must be 4-byte aligned")
+	if m.push.size == 0 {
+		return nil, opts
+	}
+	ensure_contextless(m.push.size <= PUSH_MAX_BYTES && len(m.push.fields) > 0 && m.push.fields[0].kind == .Pointer && m.push.fields[0].offset == 0, "oksl: fixed_push requires a fixed-rule module")
+
+	run_opts = opts
+	buf := fp.bytes[:m.push.size]
+	for &b in buf {
+		b = 0
+	}
+	if len(uniforms) > 0 {
+		intrinsics.unaligned_store((^u64)(&buf[0]), FIXED_PUSH_UNIFORM_BASE)
+		fp.span[0] = {base = FIXED_PUSH_UNIFORM_BASE, bytes = uniforms}
+		run_opts.spans = fp.span[:1]
+	}
+
+	write_chan :: proc "contextless" (buf: []u8, tex_off, smp_off, ch: int, textures: []Channel_Image) {
+		tex_h := u32(ch)
+		smp_h := u32(0)
+		if ch < len(textures) {
+			smp_h = oplat_sampler_index(textures[ch].filter, textures[ch].wrap)
+		}
+		intrinsics.unaligned_store((^u32)(&buf[tex_off]), tex_h)
+		intrinsics.unaligned_store((^u32)(&buf[smp_off]), smp_h)
+	}
+
+	if m.profile == .Shadertoy {
+		ensure_contextless(len(m.push.fields) >= 1 + CHANNEL_COUNT * 2, "oksl: unexpected Shadertoy fixed-rule push layout")
+		for ch in 0 ..< CHANNEL_COUNT {
+			tf := m.push.fields[1 + ch * 2]
+			sf := m.push.fields[2 + ch * 2]
+			write_chan(buf, tf.offset, sf.offset, ch, textures)
+		}
+	} else {
+		fi := 1
+		for ch in 0 ..< SAMPLER_COUNT {
+			if ch not_in m.channels_used {
+				continue
+			}
+			ensure_contextless(fi + 1 < len(m.push.fields), "oksl: unexpected fixed-rule channel push layout")
+			tf := m.push.fields[fi]
+			sf := m.push.fields[fi + 1]
+			ensure_contextless(tf.kind == .Texture && sf.kind == .Sampler, "oksl: fixed_push expected texture/sampler handle pair")
+			write_chan(buf, tf.offset, sf.offset, ch, textures)
+			fi += 2
+		}
+	}
+
+	run_opts.textures = textures
+	run_opts.samplers = OPLAT_SAMPLERS[:]
+	return buf, run_opts
 }
 
 // How a bound channel filters, as GPU texture units do (measured against
@@ -964,6 +1057,11 @@ runner_begin :: proc(p: ^Program, scratch: ^Scratch, uniforms: []u8, opts: Run_O
 		}
 		r.regs[f.slot] = bits
 	}
+	for v in p.inputs {
+		if v.kind == .Instance_ID {
+			r.regs[v.slot] = u32(i32(opts.instance))
+		}
+	}
 	// What is the same in every lane and batch, once.
 	execute(&r, p.code[:p.init_len])
 	return r
@@ -1243,7 +1341,6 @@ run_vertex :: proc(p: ^Program, uniforms: []u8, attributes: []Attribute, count: 
 				continue
 			}
 			if v.kind == .Instance_ID {
-				r.regs[v.slot] = u32(i32(opts.instance))
 				continue
 			}
 			a := attributes[v.location] if int(v.location) < len(attributes) else Attribute{}

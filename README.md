@@ -361,8 +361,11 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   Shadertoy and SkSL, `Oksl_Uniforms` begins with the built-ins in `INPUTS`
   order (`ODIN_OFFSET_USER = 128` bytes total), followed by user uniforms in
   declaration order; for plain GLSL, user uniforms start at offset `0` (and
-  built-ins are absent unless accessed). `bool` and matrix uniforms in
-  fixed-rule records are rejected (`Push_Bool`, `Oplat_Record_Type`). After
+  built-ins are absent unless accessed). Loose `bool`/`bvec2..4` (stored as
+  4-byte `b32`, `0`/`1`) and square matrices `mat2`/`mat3`/`mat4` (and arrays of
+  them, using Odin's column strides) are supported in fixed-rule records;
+  non-square matrices are rejected (`Oplat_Record_Type`), and explicit `push`
+  blocks continue to reject `bool` (`Push_Bool`). After
   `u`, Shadertoy always appends all four `(iChannelN_tex, iChannelN_smp)`
   handle pairs (40 bytes total `Oksl_Push`; unset or empty channels read 1x1
   zero RGBA8), while SkSL and plain GLSL append one `(<name>_tex, <name>_smp)`
@@ -396,7 +399,11 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   empty (`width == 0 && height == 0 && len(data) == 0`) or out-of-range storage
   image handles read `0`, drop stores, and return `0x0` for `imageSize` (while
   non-empty entries enforce format matching), and `Run_Options.buffers` /
-  `channel_images` / `sampler` must not be passed.
+  `channel_images` / `sampler` must not be passed. Fixed-rule CPU hosts can call
+  `fixed_push(&fp, module, uniforms, textures, opts)` (paired with
+  `Fixed_Push` on the stack and `oplat_sampler_index` for sampler handles) to
+  pack the `Oksl_Push` block, uniform `Gpu_Span`, and channel handles into
+  `Run_Options` without heap allocations.
 - **Taps:** `Options.taps` (in a pipeline, the vertex stage's) runs what
   a vertex shader's `main` does toward `gl_Position` again for other
   environments, such as a motion blur's shutter opening, once per tap and

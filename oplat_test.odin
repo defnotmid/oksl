@@ -1968,20 +1968,11 @@ out vec4 c; void main() { c = vec4(u.p[-1]); }`,
 			.Index_Range,
 		},
 		{
-			"fixed rule matrix uniform",
-			`uniform float4x4 uXform;
-half4 main(float2 p) { return (uXform * float4(p, 0.0, 1.0)).xyzw; }`,
+			"fixed rule non-square matrix uniform",
+			`uniform float2x3 uXform;
+half4 main(float2 p) { return half4((uXform * float3(p, 1.0)), 0.0, 1.0); }`,
 			{profile = .Sksl, stage = .Fragment, layout = .Oplat},
 			.Oplat_Record_Type,
-		},
-		{
-			"fixed rule bool uniform",
-			`#version 300 es
-precision highp float;
-uniform bool uFlag;
-out vec4 c; void main() { c = vec4(uFlag ? 1.0 : 0.0); }`,
-			{profile = .Glsl, stage = .Fragment, layout = .Oplat},
-			.Push_Bool,
 		},
 		{
 			"num_work_groups_uniform under Oplat rejected",
@@ -5106,20 +5097,12 @@ out vec4 c; void main() { c = vec4(1.0); }`,
 			.Glsl, .Fragment, .Push_Matrix_Shape,
 		},
 		{
-			"fixed-rule matrix uniform still diagnosed",
+			"fixed-rule non-square matrix uniform still diagnosed",
 			`#version 300 es
 precision highp float;
-uniform mat4 u_m;
-out vec4 c; void main() { c = u_m * vec4(1.0); }`,
+uniform mat2x3 u_m;
+out vec4 c; void main() { c = vec4(u_m * vec2(1.0), 1.0); }`,
 			.Glsl, .Fragment, .Oplat_Record_Type,
-		},
-		{
-			"fixed-rule bool uniform still diagnosed",
-			`#version 300 es
-precision highp float;
-uniform bool u_b;
-out vec4 c; void main() { c = vec4(u_b ? 1.0 : 0.0); }`,
-			.Glsl, .Fragment, .Push_Bool,
 		},
 	}
 	for tc in cases {
@@ -7498,4 +7481,347 @@ void main() {
 	testing.expect(t, strings.contains(mf.msl, "u.ok_block[0u].ok_arr_maps[1u]"), "full MSL must read texture2DArray handle")
 	testing.expect(t, strings.contains(mf.msl, "u.ok_block[0u].ok_smps[1u]"), "full MSL must read sampler array handle")
 	testing.expect(t, strings.contains(mf.msl, "long(int("), "full MSL must preserve long(int(...)) in weighted_fetch")
+}
+
+@(test)
+test_oplat_fixed_rule_bool_and_matrices :: proc(t: ^testing.T) {
+	// 1. testdata/uniforms.glsl compiles unchanged under .Oplat and matches .Sdl_Gpu CPU output bit-for-bit.
+	usrc, rerr := os.read_entire_file("testdata/uniforms.glsl", context.temp_allocator)
+	testing.expectf(t, rerr == nil, "read testdata/uniforms.glsl: %v", rerr)
+	if rerr == nil {
+		mo, eo, oko := compile(string(usrc), {profile = .Shadertoy, stage = .Fragment, layout = .Oplat})
+		defer destroy(mo)
+		testing.expectf(t, oko, "uniforms.glsl under Oplat failed: %s", format_errors(eo, context.temp_allocator))
+		ms, es, oks := compile(string(usrc), {profile = .Shadertoy, stage = .Fragment, layout = .Sdl_Gpu})
+		defer destroy(ms)
+		testing.expectf(t, oks, "uniforms.glsl under Sdl_Gpu failed: %s", format_errors(es, context.temp_allocator))
+		if oko && oks {
+			expect_spirv_v13(t, "uniforms_glsl_oplat", mo.spirv)
+			testing.expect(t, strings.contains(mo.msl, "static_assert(sizeof(oksl_push_Oksl_Uniforms)"), "MSL must emit push record static_assert")
+			W, H :: 16, 16
+			ro_words := make([]u32, (mo.block_size + 3) / 4, context.temp_allocator)
+			ro := slice.to_bytes(ro_words)[:mo.block_size]
+			rs := make([]u8, ms.block_size, context.temp_allocator)
+			po_words := make([]u32, (mo.push.size + 3) / 4, context.temp_allocator)
+			po := slice.to_bytes(po_words)[:mo.push.size]
+			scratch: Scratch
+			defer scratch_destroy(&scratch)
+			for inv in 0 ..< 2 {
+				for &b in ro { b = 0 }
+				for &b in rs { b = 0 }
+				write_builtins(mo, ro, {resolution = {W, H, 1}})
+				write_builtins(ms, rs, {resolution = {W, H, 1}})
+				set_uniform(mo, ro, "uInvert", {f32(inv)})
+				set_uniform(ms, rs, "uInvert", {f32(inv)})
+				set_uniform(mo, ro, "uGain", {0.9})
+				set_uniform(ms, rs, "uGain", {0.9})
+				set_uniform(mo, ro, "uPick", {2})
+				set_uniform(ms, rs, "uPick", {2})
+				rot := [4]f32{0.8, 0.6, -0.6, 0.8}
+				set_uniform(mo, ro, "uRot", rot[:])
+				set_uniform(ms, rs, "uRot", rot[:])
+				set_uniform(mo, ro, "uTint", {0.2, 0.5, 0.8}, 0)
+				set_uniform(ms, rs, "uTint", {0.2, 0.5, 0.8}, 0)
+				set_uniform(mo, ro, "uTint", {0.4, 0.7, 0.1}, 1)
+				set_uniform(ms, rs, "uTint", {0.4, 0.7, 0.1}, 1)
+				set_uniform(mo, ro, "uTint", {0.9, 0.3, 0.6}, 2)
+				set_uniform(ms, rs, "uTint", {0.9, 0.3, 0.6}, 2)
+				base := u64(0x2000)
+				(^u64)(&po[0])^ = base
+				out_oj := make([]u8, W * H * 4, context.temp_allocator)
+				out_oi := make([]u8, W * H * 4, context.temp_allocator)
+				out_sj := make([]u8, W * H * 4, context.temp_allocator)
+				run(&mo.program, po, W, H, out_oj, W * 4, &scratch, {spans = {{base = base, bytes = ro}}})
+				p_oi := mo.program
+				p_oi.jit_body, p_oi.jit_init = nil, nil
+				run(&p_oi, po, W, H, out_oi, W * 4, &scratch, {spans = {{base = base, bytes = ro}}})
+				run(&ms.program, rs, W, H, out_sj, W * 4, &scratch)
+				testing.expectf(t, slice.equal(out_oj, out_oi), "uniforms.glsl Oplat JIT vs interp mismatch (inv=%d)", inv)
+				testing.expectf(t, slice.equal(out_oj, out_sj), "uniforms.glsl Oplat vs Sdl_Gpu mismatch (inv=%d)", inv)
+			}
+		}
+	}
+
+	// 2. All bool / bvec / mat2..4 + arrays (including dynamic indexing and non-0/1 raw b32 values).
+	src := `#version 300 es
+precision highp float;
+precision highp int;
+uniform bool u_flag;
+uniform bvec2 u_b2;
+uniform bvec3 u_b3;
+uniform bvec4 u_b4;
+uniform bool u_barr[3];
+uniform bvec2 u_bv_arr[2];
+uniform mat2 u_m2;
+uniform mat3 u_m3;
+uniform mat4 u_m4;
+uniform mat2 u_m2_arr[2];
+uniform mat3 u_m3_arr[2];
+uniform mat4 u_m4_arr[2];
+uniform int u_idx;
+layout(location = 0) out vec4 o;
+void main() {
+	vec2 p = gl_FragCoord.xy * 0.05;
+	mat2 m2a = u_m2_arr[u_idx] + u_m2_arr[1];
+	mat3 m3a = u_m3_arr[u_idx] + u_m3_arr[0];
+	mat4 m4a = u_m4_arr[u_idx];
+	vec2 v2 = (u_m2 * m2a) * p;
+	vec3 v3 = (u_m3 * m3a) * vec3(p, 1.0);
+	vec4 v4 = (u_m4 * m4a) * vec4(p, 0.5, 1.0);
+	bool b = (u_flag && !(!u_flag)) || u_barr[u_idx] || u_b2.x || u_b3.z || u_b4.w || u_bv_arr[u_idx].y;
+	o = vec4(v2.x + v3.x, v2.y + v3.y, v3.z + v4.z, b ? clamp(v4.w, 0.1, 1.0) : 0.25);
+}`
+	mo, eo, oko := compile(src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	defer destroy(mo)
+	testing.expectf(t, oko, "fixed-rule bool/mat compile failed: %s", format_errors(eo, context.temp_allocator))
+	ms, es, oks := compile(src, {profile = .Glsl, stage = .Fragment, layout = .Sdl_Gpu})
+	defer destroy(ms)
+	testing.expectf(t, oks, "sdl bool/mat compile failed: %s", format_errors(es, context.temp_allocator))
+	if oko && oks {
+		expect_spirv_v13(t, "fixed_rule_bool_mat", mo.spirv)
+		testing.expect(t, !strings.contains(mo.msl, "constant Oksl_Uniforms&"), "MSL must not emit SDL Oksl_Uniforms overload")
+		testing.expect(t, strings.contains(mo.msl, "static_assert(__builtin_offsetof(oksl_push_Oksl_Uniforms, ok_u_m3)"), "MSL must check mat3 offset")
+
+		Rec :: struct {
+			u_flag:   b32,
+			u_b2:     [2]b32,
+			u_b3:     [3]b32,
+			u_b4:     [4]b32,
+			u_barr:   [3]b32,
+			u_bv_arr: [2][2]b32,
+			u_m2:     matrix[2, 2]f32,
+			u_m3:     matrix[3, 3]f32,
+			u_m4:     matrix[4, 4]f32,
+			u_m2_arr: [2]matrix[2, 2]f32,
+			u_m3_arr: [2]matrix[3, 3]f32,
+			u_m4_arr: [2]matrix[4, 4]f32,
+			u_idx:    i32,
+		}
+		testing.expect_value(t, mo.block_size, size_of(Rec))
+		testing.expect_value(t, find_or_panic(mo, "u_m3").offset, int(offset_of(Rec, u_m3)))
+		testing.expect_value(t, find_or_panic(mo, "u_m3_arr").stride, size_of(matrix[3, 3]f32))
+
+		m2 := [4]f32{0.8, 0.2, -0.3, 0.9}
+		m3 := [9]f32{0.5, 0.1, 0.0, -0.2, 0.6, 0.1, 0.1, -0.1, 0.7}
+		m4 := [16]f32{1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0.1, 0.2, 0.3, 0.8}
+		m2_1 := [4]f32{0.4, -0.1, 0.2, 0.5}
+		m3_1 := [9]f32{0.9, 0, 0.1,  0.1, 0.8, 0,  0, 0.2, 0.6}
+		m4_1 := [16]f32{0.9, 0, 0, 0,  0, 0.7, 0, 0,  0, 0, 0.5, 0,  0.2, 0.1, 0.4, 0.9}
+
+		ro_words := make([]u32, (mo.block_size + 3) / 4, context.temp_allocator)
+		ro := slice.to_bytes(ro_words)[:mo.block_size]
+		rs := make([]u8, ms.block_size, context.temp_allocator)
+		po_words := make([]u32, (mo.push.size + 3) / 4, context.temp_allocator)
+		po := slice.to_bytes(po_words)[:mo.push.size]
+		scratch: Scratch
+		defer scratch_destroy(&scratch)
+		for idx in 0 ..< 2 {
+			for raw_flag in ([?]u32{0, 7}) {
+				for &b in ro { b = 0 }
+				for &b in rs { b = 0 }
+				for tgt, bi in ([?]^Module{mo, ms}) {
+					blk := ro if bi == 0 else rs
+					set_uniform(tgt, blk, "u_b2", {0, 1})
+					set_uniform(tgt, blk, "u_b3", {0, 1, f32(idx)})
+					set_uniform(tgt, blk, "u_b4", {0, 0, 0, 0})
+					set_uniform(tgt, blk, "u_barr", {f32(raw_flag != 0 ? 1 : 0)}, 0)
+					set_uniform(tgt, blk, "u_barr", {0}, 1)
+					set_uniform(tgt, blk, "u_bv_arr", {0, 1}, 1)
+					set_uniform(tgt, blk, "u_m2", m2[:])
+					set_uniform(tgt, blk, "u_m3", m3[:])
+					set_uniform(tgt, blk, "u_m4", m4[:])
+					set_uniform(tgt, blk, "u_m2_arr", m2[:], 0)
+					set_uniform(tgt, blk, "u_m2_arr", m2_1[:], 1)
+					set_uniform(tgt, blk, "u_m3_arr", m3[:], 0)
+					set_uniform(tgt, blk, "u_m3_arr", m3_1[:], 1)
+					set_uniform(tgt, blk, "u_m4_arr", m4[:], 0)
+					set_uniform(tgt, blk, "u_m4_arr", m4_1[:], 1)
+					set_uniform(tgt, blk, "u_idx", {f32(idx)})
+					set_uniform(tgt, blk, "u_flag", {1 if raw_flag != 0 else 0})
+				}
+				// Inject raw non-0/1 bits (7) directly into Oplat record's u_flag to verify b32 normalization.
+				(^u32)(&ro[0])^ = raw_flag
+				W, H :: 8, 8
+				base := u64(0x3000)
+				(^u64)(&po[0])^ = base
+				out_oj := make([][4]f32, W * H, context.temp_allocator)
+				out_oi := make([][4]f32, W * H, context.temp_allocator)
+				out_sj := make([][4]f32, W * H, context.temp_allocator)
+				run_f32(&mo.program, po, W, H, out_oj, &scratch, {spans = {{base = base, bytes = ro}}})
+				p_oi := mo.program
+				p_oi.jit_body, p_oi.jit_init = nil, nil
+				run_f32(&p_oi, po, W, H, out_oi, &scratch, {spans = {{base = base, bytes = ro}}})
+				run_f32(&ms.program, rs, W, H, out_sj, &scratch)
+				testing.expectf(t, slice.equal(out_oj, out_oi), "Oplat bool/mat JIT vs interp mismatch (idx=%d flag=%d)", idx, raw_flag)
+				testing.expectf(t, slice.equal(out_oj, out_sj), "Oplat bool/mat vs Sdl_Gpu mismatch (idx=%d flag=%d)", idx, raw_flag)
+			}
+		}
+	}
+
+	// 3. Explicit push blocks still reject bool / bvec.
+	mpb, perrs, pok := compile("#version 300 es\nprecision highp float;\npush P { bool b; } u;\nout vec4 c;\nvoid main() { c = vec4(u.b ? 1.0 : 0.0); }", {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expect(t, !pok && has_error_code(perrs, .Push_Bool), "explicit push bool must still fail with Push_Bool")
+	destroy(mpb)
+
+	find_or_panic :: proc(m: ^Module, name: string) -> Uniform_Info {
+		u, _ := find_uniform(m, name)
+		return u
+	}
+}
+
+@(test)
+test_oplat_fixed_push_helper :: proc(t: ^testing.T) {
+	make_solid_tex :: proc(r, g, b, a: u8, filter: Channel_Filter, wrap: [2]Channel_Wrap) -> (img: Channel_Image, backing: []u8) {
+		W, H :: 4, 4
+		backing = make([]u8, W * H * 4, context.temp_allocator)
+		for i := 0; i < len(backing); i += 4 {
+			backing[i + 0] = r
+			backing[i + 1] = g
+			backing[i + 2] = b
+			backing[i + 3] = a
+		}
+		img = Channel_Image{format = .Rgba8, pixels = backing, width = W, height = H, stride = W * 4, filter = filter, wrap = wrap}
+		return
+	}
+	red, _ := make_solid_tex(240, 20, 10, 255, .Nearest, {.Clamp, .Clamp})
+	green, _ := make_solid_tex(20, 220, 30, 255, .Nearest, {.Clamp, .Clamp})
+	blue, _ := make_solid_tex(10, 40, 245, 255, .Linear, {.Repeat, .Repeat})
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+
+	// 1. Sparse Shadertoy channel 1 only (`iChannel1` -> `textures[1]`).
+	st1_src := `void mainImage(out vec4 c, in vec2 p) { c = texture(iChannel1, p / iResolution.xy); }`
+	m1o, e1o, ok1o := compile(st1_src, {profile = .Shadertoy, stage = .Fragment, layout = .Oplat})
+	defer destroy(m1o)
+	m1s, e1s, ok1s := compile(st1_src, {profile = .Shadertoy, stage = .Fragment, layout = .Sdl_Gpu})
+	defer destroy(m1s)
+	testing.expectf(t, ok1o && ok1s, "st1 compile: %s / %s", format_errors(e1o, context.temp_allocator), format_errors(e1s, context.temp_allocator))
+	if ok1o && ok1s {
+		testing.expect_value(t, m1o.channels_used, bit_set[0 ..< SAMPLER_COUNT]{1})
+		W, H :: 4, 4
+		ro_w := make([]u32, (m1o.block_size + 3) / 4, context.temp_allocator)
+		ro := slice.to_bytes(ro_w)[:m1o.block_size]
+		rs := make([]u8, m1s.block_size, context.temp_allocator)
+		write_builtins(m1o, ro, {resolution = {W, H, 1}})
+		write_builtins(m1s, rs, {resolution = {W, H, 1}})
+		texs := [3]Channel_Image{red, green, blue}
+		fp: Fixed_Push
+		push, ropts := fixed_push(&fp, m1o, ro, texs[:])
+		out_o := make([]u8, W * H * 4, context.temp_allocator)
+		out_s := make([]u8, W * H * 4, context.temp_allocator)
+		run(&m1o.program, push, W, H, out_o, W * 4, &scratch, ropts)
+		run(&m1s.program, rs, W, H, out_s, W * 4, &scratch, {channel_images = texs[:]})
+		testing.expect(t, slice.equal(out_o, out_s), "sparse iChannel1 fixed_push vs Sdl_Gpu mismatch")
+		testing.expect_value(t, out_o[1], u8(220))
+	}
+
+	// 2. Sparse Shadertoy channels 0 and 2 with distinct samplers + sub-region options preserved.
+	st02_src := `uniform float uWeight;
+void mainImage(out vec4 c, in vec2 p) {
+	vec2 uv = p / iResolution.xy * 2.3;
+	c = mix(texture(iChannel0, uv), texture(iChannel2, uv), uWeight);
+}`
+	m02o, _, ok02o := compile(st02_src, {profile = .Shadertoy, stage = .Fragment, layout = .Oplat})
+	defer destroy(m02o)
+	m02s, _, ok02s := compile(st02_src, {profile = .Shadertoy, stage = .Fragment, layout = .Sdl_Gpu})
+	defer destroy(m02s)
+	testing.expect(t, ok02o && ok02s)
+	if ok02o && ok02s {
+		testing.expect_value(t, m02o.channels_used, bit_set[0 ..< SAMPLER_COUNT]{0, 2})
+		grad_px := make([]u8, 4 * 4 * 4, context.temp_allocator)
+		for y in 0 ..< 4 {
+			for x in 0 ..< 4 {
+				i := (y * 4 + x) * 4
+				grad_px[i + 0], grad_px[i + 1], grad_px[i + 2], grad_px[i + 3] = u8(x * 60), u8(y * 60), 180, 255
+			}
+		}
+		chan2 := Channel_Image{format = .Rgba8, pixels = grad_px, width = 4, height = 4, stride = 16, filter = .Linear, wrap = {.Repeat, .Repeat}}
+		texs := [3]Channel_Image{red, green, chan2}
+		W, H :: 8, 6
+		ro_w := make([]u32, (m02o.block_size + 3) / 4, context.temp_allocator)
+		ro := slice.to_bytes(ro_w)[:m02o.block_size]
+		rs := make([]u8, m02s.block_size, context.temp_allocator)
+		write_builtins(m02o, ro, {resolution = {W, H, 1}})
+		write_builtins(m02s, rs, {resolution = {W, H, 1}})
+		set_uniform(m02o, ro, "uWeight", {0.5})
+		set_uniform(m02s, rs, "uWeight", {0.5})
+		fp: Fixed_Push
+		push, ropts := fixed_push(&fp, m02o, ro, texs[:], {x = 2, y = 2, w = 4, h = 4})
+		testing.expect_value(t, ropts.x, 2)
+		testing.expect_value(t, ropts.w, 4)
+		out_o := make([]u8, W * H * 4, context.temp_allocator)
+		out_s := make([]u8, W * H * 4, context.temp_allocator)
+		run(&m02o.program, push, W, H, out_o, W * 4, &scratch, ropts)
+		run(&m02s.program, rs, W, H, out_s, W * 4, &scratch, {x = 2, y = 2, w = 4, h = 4, channel_images = texs[:]})
+		testing.expect(t, slice.equal(out_o, out_s), "sparse iChannel0+iChannel2 fixed_push vs Sdl_Gpu mismatch")
+	}
+
+	// 3. SkSL with bool + mat2 + uniform shader child + run_f32.
+	sk_src := `uniform shader child;
+uniform bool uFlip;
+uniform float2x2 uRot;
+half4 main(float2 p) {
+	float2 q = uRot * p;
+	half4 s = child.eval(uFlip ? p : q);
+	return half4(s.rgb, 1.0);
+}`
+	sko, _, oksko := compile(sk_src, {profile = .Sksl, stage = .Fragment, layout = .Oplat})
+	defer destroy(sko)
+	sks, _, oksks := compile(sk_src, {profile = .Sksl, stage = .Fragment, layout = .Sdl_Gpu})
+	defer destroy(sks)
+	testing.expect(t, oksko && oksks)
+	if oksko && oksks {
+		W, H :: 4, 4
+		ro_w := make([]u32, (sko.block_size + 3) / 4, context.temp_allocator)
+		ro := slice.to_bytes(ro_w)[:sko.block_size]
+		rs := make([]u8, sks.block_size, context.temp_allocator)
+		write_builtins(sko, ro, {resolution = {W, H, 1}})
+		write_builtins(sks, rs, {resolution = {W, H, 1}})
+		set_uniform(sko, ro, "uFlip", {1})
+		set_uniform(sks, rs, "uFlip", {1})
+		rot := [4]f32{0, 1, -1, 0}
+		set_uniform(sko, ro, "uRot", rot[:])
+		set_uniform(sks, rs, "uRot", rot[:])
+		texs := [1]Channel_Image{blue}
+		fp: Fixed_Push
+		push, ropts := fixed_push(&fp, sko, ro, texs[:])
+		out_o := make([][4]f32, W * H, context.temp_allocator)
+		out_s := make([][4]f32, W * H, context.temp_allocator)
+		run_f32(&sko.program, push, W, H, out_o, &scratch, ropts)
+		run_f32(&sks.program, rs, W, H, out_s, &scratch, {channel_images = texs[:]})
+		testing.expect(t, slice.equal(out_o, out_s), "SkSL fixed_push run_f32 mismatch")
+	}
+
+	// 4. GLSL sampler-only (nil uniforms), uniform-only (nil textures), and empty shader (`m.push.size == 0`).
+	sampler_only, _, okso := compile("#version 300 es\nprecision highp float;\nuniform sampler2D tex;\nlayout(location=0) in vec2 uv;\nlayout(location=0) out vec4 c;\nvoid main() { c = texture(tex, uv); }", {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	defer destroy(sampler_only)
+	testing.expect(t, okso && sampler_only.block_size == 0)
+	if okso {
+		texs := [1]Channel_Image{green}
+		fp: Fixed_Push
+		push, ropts := fixed_push(&fp, sampler_only, nil, texs[:])
+		testing.expect_value(t, len(ropts.spans), 0)
+		out := make([]u8, 4 * 4 * 4, context.temp_allocator)
+		run(&sampler_only.program, push, 4, 4, out, 16, &scratch, ropts)
+		testing.expect_value(t, out[1], u8(220))
+	}
+
+	empty_m, _, okem := compile("#version 300 es\nprecision highp float;\nlayout(location=0) out vec4 c;\nvoid main() { c = vec4(0.5, 0.0, 0.0, 1.0); }", {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	defer destroy(empty_m)
+	testing.expect(t, okem && empty_m.push.size == 0)
+	if okem {
+		fp: Fixed_Push
+		push, ropts := fixed_push(&fp, empty_m, nil, nil, {x = 1, y = 1, w = 2, h = 2})
+		testing.expect(t, push == nil)
+		testing.expect_value(t, ropts.x, 1)
+		out := make([]u8, 4 * 4 * 4, context.temp_allocator)
+		run(&empty_m.program, push, 4, 4, out, 16, &scratch, ropts)
+		testing.expect_value(t, out[(1 * 4 + 1) * 4 + 0], u8(128))
+	}
+
+	// Verify `oplat_sampler_index` encodes filter + wrap bits identically to `OPLAT_SAMPLERS`.
+	for idx in 0 ..< len(OPLAT_SAMPLERS) {
+		s := OPLAT_SAMPLERS[idx]
+		testing.expect_value(t, oplat_sampler_index(s.filter, s.wrap), u32(idx))
+	}
 }

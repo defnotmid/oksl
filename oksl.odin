@@ -617,7 +617,9 @@ set_uniform :: proc(m: ^Module, block: []u8, name: string, values: []f32, index 
 	if !ok || index < 0 || index > max(u.count - 1, 0) {
 		return false
 	}
-	write_values(block, u.offset + index * u.stride, elem_type(u.type), values)
+	et := elem_type(u.type)
+	col_stride := odin_matrix_stride(et) if m.layout == .Oplat else 16
+	write_values(block, u.offset + index * u.stride, et, values, col_stride)
 	return true
 }
 

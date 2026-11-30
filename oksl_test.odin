@@ -19326,3 +19326,44 @@ void main() {
 		testing.expect(t, slice.equal(img_j, img_i))
 	}
 }
+
+@(test)
+test_vertex_instance_id_hoisted :: proc(t: ^testing.T) {
+	vsrc := `#version 300 es
+layout(location = 0) in vec2 pos;
+layout(location = 0) out vec2 v_out;
+void main() {
+	float scale = float(gl_InstanceID) * 0.25 + 1.0;
+	v_out = vec2(scale, float(gl_InstanceID + 2));
+	gl_Position = vec4(pos.x * scale, pos.y + float(gl_InstanceID), 0.0, 1.0);
+}`
+	m, errs, ok := compile(vsrc, {profile = .Glsl, stage = .Vertex})
+	defer destroy(m)
+	testing.expectf(t, ok, "vertex compile failed: %s", format_errors(errs, context.temp_allocator))
+	if !ok {
+		return
+	}
+	testing.expect(t, m.program.init_len > 0, "gl_InstanceID arithmetic should hoist into p.init_len")
+
+	pts := [3][2]f32{{1, 2}, {3, 4}, {-1, 0.5}}
+	attrs := [1]Attribute{{data = raw_data(pts[:]), stride = size_of([2]f32), format = .Float2}}
+	p_int := m.program
+	p_int.jit_body, p_int.jit_init = nil, nil
+	pos_j := make([][4]f32, 3, context.temp_allocator)
+	pos_i := make([][4]f32, 3, context.temp_allocator)
+	vary_j := make([]f32, 3 * m.varying_floats, context.temp_allocator)
+	vary_i := make([]f32, 3 * m.varying_floats, context.temp_allocator)
+
+	for inst_id in ([?]int{0, 1, 2, 5}) {
+		run_vertex(&m.program, nil, attrs[:], 3, pos_j, vary_j, temp_scratch(), {instance = inst_id})
+		run_vertex(&p_int, nil, attrs[:], 3, pos_i, vary_i, temp_scratch(), {instance = inst_id})
+		testing.expect(t, slice.equal(pos_j, pos_i), "vertex JIT vs interp position mismatch")
+		testing.expect(t, slice.equal(vary_j, vary_i), "vertex JIT vs interp varyings mismatch")
+		scale := f32(inst_id) * 0.25 + 1.0
+		for v in 0 ..< 3 {
+			testing.expect_value(t, pos_j[v], [4]f32{pts[v].x * scale, pts[v].y + f32(inst_id), 0, 1})
+			testing.expect_value(t, vary_j[v * m.varying_floats + 0], scale)
+			testing.expect_value(t, vary_j[v * m.varying_floats + 1], f32(inst_id + 2))
+		}
+	}
+}

@@ -1238,6 +1238,9 @@ push_type_id :: proc(s: ^Spv, t: Type) -> u32 {
 		s.push_types[t] = id
 		return id
 	}
+	if t.base == .Bool {
+		return type_id(s, with_base(t, .Uint))
+	}
 	return type_id(s, t)
 }
 

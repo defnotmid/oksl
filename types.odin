@@ -531,7 +531,7 @@ odin_layout :: proc(u: ^Unit, t: Type) -> (size, align: int, ok: bool) {
 		return 0, 0, false
 	}
 	#partial switch t.base {
-	case .Float, .Int, .Uint, .Texture, .Sampler_Handle:
+	case .Float, .Int, .Uint, .Bool, .Texture, .Sampler_Handle:
 		if is_handle(t) {
 			return 4, 4, true
 		}

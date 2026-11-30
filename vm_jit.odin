@@ -1508,6 +1508,11 @@ jit_begin :: proc(p: ^Program, scratch: ^Scratch, uniforms: []u8, opts: ^Run_Opt
 		}
 		slots[f.slot] = bits
 	}
+	for v in p.inputs {
+		if v.kind == .Instance_ID {
+			slots[v.slot] = u32(i32(opts.instance))
+		}
+	}
 	if p.jit_init != nil {
 		masks[MASK_DISCARD] = 0
 		(Jit_Fn(p.jit_init))(&ctx)
@@ -1886,7 +1891,6 @@ jit_run_vertex :: proc(p: ^Program, uniforms: []u8, attributes: []Attribute, cou
 				continue
 			}
 			if v.kind == .Instance_ID {
-				slots[v.slot] = u32(i32(opts_local.instance))
 				continue
 			}
 			a := attributes[v.location] if int(v.location) < len(attributes) else Attribute{}

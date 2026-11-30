@@ -4011,12 +4011,13 @@ layout_oplat_fixed_rule :: proc(c: ^Checker) {
 		sym := u.syms[id]
 		t := ty(u, sym.type)
 		et := elem_type(t)
-		if et.base == .Bool {
-			add_error(c, sym.pos, .Push_Bool, sym.name, a = tn(c, t))
-			record_ok = false
-			continue
-		}
-		if is_matrix(et) || (et.base != .Float && et.base != .Int && et.base != .Uint) {
+		if is_matrix(et) {
+			if et.base != .Float || et.cols != et.rows || et.cols < 2 || et.cols > 4 {
+				add_error(c, sym.pos, .Oplat_Record_Type, sym.name, a = tn(c, t))
+				record_ok = false
+				continue
+			}
+		} else if et.base != .Float && et.base != .Int && et.base != .Uint && et.base != .Bool {
 			add_error(c, sym.pos, .Oplat_Record_Type, sym.name, a = tn(c, t))
 			record_ok = false
 			continue

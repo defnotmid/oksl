@@ -248,7 +248,8 @@ upload_texture_levels :: proc(g: ^Gpu, tex: gpu.Texture, fmt_size: int, w0, h0, 
 }
 
 gpu_init :: proc(g: ^Gpu) -> bool {
-	if err := gpu.device_init(&g.dev, {debug = true}); err != .None {
+	library := os.get_env("OPLAT_VULKAN_LIBRARY", context.temp_allocator)
+	if err := gpu.device_init(&g.dev, {debug = true, vulkan_library = library}); err != .None {
 		fmt.eprintfln("gpu.device_init: %v (%s)", err, g.dev.missing)
 		return false
 	}

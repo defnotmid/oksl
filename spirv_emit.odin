@@ -793,6 +793,12 @@ psb_load :: proc(s: ^Spv, ptr: u32, t: Type) -> u32 {
 		}
 		return construct(s, type_id(s, t), ..cols[:t.cols])
 	}
+	if t.base == .Bool {
+		ut := with_base(t, .Uint)
+		v := new_id(s)
+		inst(&s.body, .Load, type_id(s, ut), v, ptr, MEM_ALIGNED, 4)
+		return convert(s, v, ut, t)
+	}
 	v := new_id(s)
 	inst(&s.body, .Load, type_id(s, t), v, ptr, MEM_ALIGNED, 4)
 	return v

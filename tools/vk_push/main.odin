@@ -1502,6 +1502,109 @@ void mainImage(out vec4 c, in vec2 p) {
 	return max_diff <= 1
 }
 
+check_fixed_rule_bool_and_matrices :: proc(ctx: ^Vk_Ctx) -> bool {
+	vs_src := `#version 300 es
+layout(location = 0) out vec2 v_uv;
+void main() {
+	vec2 pos = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+	v_uv = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
+	gl_Position = vec4(pos, 0.0, 1.0);
+}`
+	fs_src := `#version 300 es
+precision highp float;
+uniform bool u_flag;
+uniform bvec3 u_mask;
+uniform bool u_flags[2];
+uniform mat2 u_m2;
+uniform mat3 u_m3;
+uniform mat4 u_m4;
+uniform mat2 u_m2_arr[2];
+uniform mat3 u_m3_arr[2];
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 fragColor;
+void main() {
+	vec2 a = (u_m2 * u_m2_arr[1]) * v_uv;
+	vec3 b = (u_m3 * u_m3_arr[u_flags[1] ? 1 : 0]) * vec3(v_uv, 1.0);
+	vec4 c = u_m4 * vec4(a, b.x, 1.0);
+	vec3 rgb = clamp(vec3(
+		u_mask.x ? c.x : b.x,
+		u_mask.y ? c.y : b.y,
+		u_flag ? c.z : b.z,
+	), 0.0, 1.0);
+	fragColor = vec4(rgb, 1.0);
+}`
+	vm, verrs, vok := oksl.compile(vs_src, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	defer oksl.destroy(vm)
+	if !vok {
+		fmt.eprint(oksl.format_errors(verrs))
+		return false
+	}
+	fm, ferrs, fok := oksl.compile(fs_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	defer oksl.destroy(fm)
+	if !fok {
+		fmt.eprint(oksl.format_errors(ferrs))
+		return false
+	}
+	W, H :: 16, 16
+	rec_words := make([]u32, (fm.block_size + 3) / 4)
+	defer delete(rec_words)
+	rec := slice.to_bytes(rec_words)[:fm.block_size]
+	m2 := [4]f32{0.8, 0.15, -0.2, 0.9}
+	m2_1 := [4]f32{0.6, 0.25, 0.1, 0.7}
+	m3 := [9]f32{0.6, 0.1, 0.0,  -0.1, 0.7, 0.1,  0.15, 0.05, 0.8}
+	m3_1 := [9]f32{0.5, 0.2, 0.0,  0.0, 0.8, 0.1,  0.2, 0.1, 0.6}
+	m4 := [16]f32{0.9, 0.1, 0.0, 0.0,  0.0, 0.8, 0.1, 0.0,  0.1, 0.0, 0.7, 0.0,  0.15, 0.2, 0.25, 1.0}
+	rt := img_create(ctx, W, H, .R8G8B8A8_UNORM, {.COLOR}, {.COLOR_ATTACHMENT, .TRANSFER_SRC}) or_return
+	defer img_destroy(ctx, &rt)
+	pipe := create_gfx_pipe(ctx, vm.spirv, fm.spirv) or_return
+	defer vk.DestroyPipeline(ctx.device, pipe, nil)
+
+	worst := 0
+	for flag in 0 ..< 2 {
+		for &b in rec { b = 0 }
+		oksl.set_uniform(fm, rec, "u_flag", {f32(flag)})
+		oksl.set_uniform(fm, rec, "u_mask", {1, 0, 1})
+		oksl.set_uniform(fm, rec, "u_flags", {0}, 0)
+		oksl.set_uniform(fm, rec, "u_flags", {f32(flag)}, 1)
+		oksl.set_uniform(fm, rec, "u_m2", m2[:])
+		oksl.set_uniform(fm, rec, "u_m3", m3[:])
+		oksl.set_uniform(fm, rec, "u_m4", m4[:])
+		oksl.set_uniform(fm, rec, "u_m2_arr", m2[:], 0)
+		oksl.set_uniform(fm, rec, "u_m2_arr", m2_1[:], 1)
+		oksl.set_uniform(fm, rec, "u_m3_arr", m3[:], 0)
+		oksl.set_uniform(fm, rec, "u_m3_arr", m3_1[:], 1)
+
+		ub := buf_create_bytes(ctx, rec) or_return
+		defer buf_destroy(ctx, &ub)
+		push_bytes := slice.bytes_from_ptr(&ub.addr, size_of(u64))
+
+		record_begin(ctx) or_return
+		barrier_img_init(ctx.cmd, &rt)
+		pass_begin(ctx, &rt, {0, 0, 0, 1})
+		vk.CmdBindPipeline(ctx.cmd, .GRAPHICS, pipe)
+		push_bytes_cmd(ctx, push_bytes)
+		vk.CmdDraw(ctx.cmd, 3, 1, 0, 0)
+		vk.CmdEndRendering(ctx.cmd)
+		submit_wait(ctx) or_return
+
+		gpu_px := make([]u8, W * H * 4)
+		defer delete(gpu_px)
+		readback_img(ctx, &rt, gpu_px) or_return
+
+		scratch: oksl.Scratch
+		defer oksl.scratch_destroy(&scratch)
+		cpu_px := make([]u8, W * H * 4)
+		defer delete(cpu_px)
+		oksl.run(&fm.program, push_bytes, W, H, cpu_px, W * 4, &scratch, {spans = {{base = ub.addr, bytes = rec}}})
+
+		for i in 0 ..< len(cpu_px) {
+			worst = max(worst, abs(int(gpu_px[i]) - int(cpu_px[i])))
+		}
+	}
+	fmt.printfln("[%s] fixed_rule_bool_matrices parity: worst max_diff=%d (<=1)", ctx.device_name, worst)
+	return worst <= 1
+}
+
 // ---- Check 5: textured quad (all 8 samplers), 2D array, Shadertoy channel ------------
 
 check_textured_quad :: proc(ctx: ^Vk_Ctx) -> bool {
@@ -3045,6 +3148,7 @@ main :: proc() {
 	ok = check_discard_terminate(&ctx) && ok
 	ok = check_indexed_depth(&ctx) && ok
 	ok = check_fixed_rule(&ctx) && ok
+	ok = check_fixed_rule_bool_and_matrices(&ctx) && ok
 	ok = check_textured_quad(&ctx) && ok
 	ok = check_texture_array(&ctx) && ok
 	ok = check_shadertoy_tex(&ctx) && ok

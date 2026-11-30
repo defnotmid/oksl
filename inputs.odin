@@ -201,10 +201,10 @@ write_builtins_block :: proc(block: []u8, b: Builtins, layout := Layout.Sdl_Gpu)
 }
 
 // Float components of a scalar, vector or matrix (columns in order) at
-// `offset`, std140: matrix columns are 16 bytes apart. Ints and bools are
-// converted.
+// `offset`: `col_stride` is 16 bytes for std140 or `odin_matrix_stride(t)`
+// for `.Oplat`. Ints and bools are converted.
 @(private)
-write_values :: proc(block: []u8, offset: int, t: Type, values: []f32) {
+write_values :: proc(block: []u8, offset: int, t: Type, values: []f32, col_stride := 16) {
 	cols := max(int(t.cols), 1)
 	k := 0
 	for col in 0 ..< cols {
@@ -212,7 +212,7 @@ write_values :: proc(block: []u8, offset: int, t: Type, values: []f32) {
 			if k >= len(values) {
 				return
 			}
-			off := offset + col * 16 + row * 4
+			off := offset + col * col_stride + row * 4
 			if off + 4 > len(block) {
 				return
 			}

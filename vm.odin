@@ -1004,6 +1004,12 @@ buffer_loads :: proc(l: ^Lower, t: Type, dst, idx, stride: i32, word, buf: int, 
 		return dst + 1
 	}
 	if t.base != .Struct {
+		if t.base == .Bool {
+			tmp := alloc_slots(l, int(t.rows))
+			emit(l, .Load_Buf, n = int(t.rows), k = buf, dst = tmp, a = idx, b = stride, c = i32(word), d = 1 if writable else 0)
+			emit(l, .I_To_B, n = int(t.rows), dst = dst, a = tmp)
+			return dst + i32(t.rows)
+		}
 		emit(l, .Load_Buf, n = int(t.rows), k = buf, dst = dst, a = idx, b = stride, c = i32(word), d = 1 if writable else 0)
 		return dst + i32(t.rows)
 	}
@@ -2455,6 +2461,13 @@ hoist_uniform :: proc(p: ^Program, blocks: []Slots = nil) {
 	}
 	for f in p.fills {
 		uniform[f.slot] = writers[f.slot] == 1
+	}
+	for v in p.inputs {
+		if v.kind == .Instance_ID {
+			for s in v.slot ..< v.slot + v.n {
+				uniform[s] = writers[s] == 1
+			}
+		}
 	}
 	hoisted := make([]bool, len(p.code), context.temp_allocator)
 	count := 0
