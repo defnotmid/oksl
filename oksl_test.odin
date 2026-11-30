@@ -19345,22 +19345,26 @@ void main() {
 	}
 	testing.expect(t, m.program.init_len > 0, "gl_InstanceID arithmetic should hoist into p.init_len")
 
-	pts := [3][2]f32{{1, 2}, {3, 4}, {-1, 0.5}}
+	N :: 25 // spans multiple 8-lane/4-lane batches plus a 1-vertex tail batch
+	pts: [N][2]f32
+	for v in 0 ..< N {
+		pts[v] = {f32(v) * 0.5 - 3.0, f32(v) * 0.25 + 1.0}
+	}
 	attrs := [1]Attribute{{data = raw_data(pts[:]), stride = size_of([2]f32), format = .Float2}}
 	p_int := m.program
 	p_int.jit_body, p_int.jit_init = nil, nil
-	pos_j := make([][4]f32, 3, context.temp_allocator)
-	pos_i := make([][4]f32, 3, context.temp_allocator)
-	vary_j := make([]f32, 3 * m.varying_floats, context.temp_allocator)
-	vary_i := make([]f32, 3 * m.varying_floats, context.temp_allocator)
+	pos_j := make([][4]f32, N, context.temp_allocator)
+	pos_i := make([][4]f32, N, context.temp_allocator)
+	vary_j := make([]f32, N * m.varying_floats, context.temp_allocator)
+	vary_i := make([]f32, N * m.varying_floats, context.temp_allocator)
 
 	for inst_id in ([?]int{0, 1, 2, 5}) {
-		run_vertex(&m.program, nil, attrs[:], 3, pos_j, vary_j, temp_scratch(), {instance = inst_id})
-		run_vertex(&p_int, nil, attrs[:], 3, pos_i, vary_i, temp_scratch(), {instance = inst_id})
+		run_vertex(&m.program, nil, attrs[:], N, pos_j, vary_j, temp_scratch(), {instance = inst_id})
+		run_vertex(&p_int, nil, attrs[:], N, pos_i, vary_i, temp_scratch(), {instance = inst_id})
 		testing.expect(t, slice.equal(pos_j, pos_i), "vertex JIT vs interp position mismatch")
 		testing.expect(t, slice.equal(vary_j, vary_i), "vertex JIT vs interp varyings mismatch")
 		scale := f32(inst_id) * 0.25 + 1.0
-		for v in 0 ..< 3 {
+		for v in 0 ..< N {
 			testing.expect_value(t, pos_j[v], [4]f32{pts[v].x * scale, pts[v].y + f32(inst_id), 0, 1})
 			testing.expect_value(t, vary_j[v * m.varying_floats + 0], scale)
 			testing.expect_value(t, vary_j[v * m.varying_floats + 1], f32(inst_id + 2))

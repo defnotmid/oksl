@@ -41,7 +41,7 @@ Run_Options :: struct {
 	// x max(h >> l, 1) while max(w, h) >> l is not 0, or channel_levels'
 	// levels of it), and (0, 0, 0, 0) is read anywhere else. A channel
 	// without one is 0x0: texture() samples it at its bias, and texelFetch
-	// reads 0.
+	// reads 0. Ignored under Layout.Oplat (sizes come from `textures[handle]`).
 	channel_sizes: [][3]i32,
 	// Each channel's mip levels for texelFetch: n > 0 means levels 0 ..< n
 	// of channel_sizes' chain (n at most 16, as a Channel_Image's levels,
@@ -52,6 +52,7 @@ Run_Options :: struct {
 	// level reads 0 there at every lod above 0, where the full chain calls
 	// the sampler. texture(), textureLod and textureGrad pass the sampler
 	// their level whatever it is, and a bound image has its own levels.
+	// Ignored under Layout.Oplat (mip levels come from `textures[handle]`).
 	channel_levels: []i32,
 	// run_vertex: gl_VertexID of its first vertex (vertex i's is
 	// first_vertex + i), as a draw's first vertex counts on the GPU.
@@ -900,6 +901,9 @@ read_oplat_handle :: proc(uniforms: []u8, spans: []Gpu_Span, h: Oplat_Handle_Bin
 		return 0, true
 	}
 	ptr := intrinsics.unaligned_load((^u64)(&uniforms[h.ptr_offset]))
+	if ptr == 0 || (ptr & 3) != 0 {
+		return 0, true
+	}
 	for sp in spans {
 		if len(sp.bytes) == 0 || ptr < sp.base {
 			continue

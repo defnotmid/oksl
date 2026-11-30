@@ -1786,13 +1786,13 @@ uniform mat3 u_m3_arr[2];
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 fragColor;
 void main() {
-	vec2 a = (u_m2 * u_m2_arr[1]) * v_uv;
+	vec2 a = (u_m2 * u_m2_arr[u_flags[0] ? 0 : 1]) * v_uv;
 	vec3 b = (u_m3 * u_m3_arr[u_flags[1] ? 1 : 0]) * vec3(v_uv, 1.0);
 	vec4 c = u_m4 * vec4(a, b.x, 1.0);
 	vec3 rgb = clamp(vec3(
 		u_mask.x ? c.x : b.x,
 		u_mask.y ? c.y : b.y,
-		u_flag ? c.z : b.z,
+		(u_flag && u_mask.z) ? c.z : b.z,
 	), 0.0, 1.0);
 	fragColor = vec4(rgb, 1.0);
 }`
@@ -1851,8 +1851,15 @@ void main() {
 	for flag in 0 ..< 2 {
 		for &b in rec { b = 0 }
 		oksl.set_uniform(fm, rec, "u_flag", {f32(flag)})
-		oksl.set_uniform(fm, rec, "u_mask", {1, 0, 1})
-		oksl.set_uniform(fm, rec, "u_flags", {0}, 0)
+		if flag == 0 {
+			oksl.set_uniform(fm, rec, "u_mask", {1, 0, 1})
+		} else {
+			oksl.set_uniform(fm, rec, "u_mask", {0, 1, 1})
+			if uf, ok := oksl.find_uniform(fm, "u_flag"); ok {
+				(^u32)(&rec[uf.offset])^ = 7
+			}
+		}
+		oksl.set_uniform(fm, rec, "u_flags", {f32(flag)}, 0)
 		oksl.set_uniform(fm, rec, "u_flags", {f32(flag)}, 1)
 		oksl.set_uniform(fm, rec, "u_m2", m2[:])
 		oksl.set_uniform(fm, rec, "u_m3", m3[:])

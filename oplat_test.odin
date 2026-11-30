@@ -1970,7 +1970,7 @@ out vec4 c; void main() { c = vec4(u.p[-1]); }`,
 		{
 			"fixed rule non-square matrix uniform",
 			`uniform float2x3 uXform;
-half4 main(float2 p) { return half4((uXform * float3(p, 1.0)), 0.0, 1.0); }`,
+half4 main(float2 p) { return half4(uXform * p, 1.0); }`,
 			{profile = .Sksl, stage = .Fragment, layout = .Oplat},
 			.Oplat_Record_Type,
 		},
@@ -1989,6 +1989,15 @@ void main() { uvec3 n = gl_NumWorkGroups; }`,
 		testing.expectf(t, !ok && has_error_code(errs, dc.want), "%s: want %v, got ok=%v errs=%s", dc.name, dc.want, ok, format_errors(errs, context.temp_allocator))
 		destroy(m)
 	}
+
+	nonsq_src := `uniform float2x3 uXform;
+half4 main(float2 p) { return half4(uXform * p, 1.0); }`
+	ns_sdl, ns_serrs, ns_sok := compile(nonsq_src, {profile = .Sksl, stage = .Fragment, layout = .Sdl_Gpu})
+	testing.expectf(t, ns_sok && len(ns_serrs) == 0, "non-square matrix must be valid SkSL under Sdl_Gpu: %s", format_errors(ns_serrs, context.temp_allocator))
+	destroy(ns_sdl)
+	ns_op, ns_oerrs, ns_ook := compile(nonsq_src, {profile = .Sksl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, !ns_ook && len(ns_oerrs) == 1 && ns_oerrs[0].code == .Oplat_Record_Type, "non-square matrix under Oplat must produce only Oplat_Record_Type, got %s", format_errors(ns_oerrs, context.temp_allocator))
+	destroy(ns_op)
 
 	// Pipeline stage mismatch on pointee type or ptr-vs-value.
 	vs_v3 := `#version 300 es
@@ -4348,8 +4357,8 @@ void main() {
 
 			tap_sd := make([]u8, TW * TH * 4, context.temp_allocator)
 			out_sd := make([]u8, TW * TH * 16, context.temp_allocator)
-			tap_op := make([]u8, TW * TH * 4, context.temp_allocator)
-			out_op := make([]u8, TW * TH * 16, context.temp_allocator)
+			tap_op := slice.to_bytes(make([]u32, TW * TH, context.temp_allocator))
+			out_op := slice.to_bytes(make([]u32, TW * TH * 4, context.temp_allocator))
 			run_compute(&ms.program, nil, {1, 1, 1}, &scratch, {
 				channel_images = {0 = timg},
 				images = {
@@ -7823,5 +7832,226 @@ half4 main(float2 p) {
 	for idx in 0 ..< len(OPLAT_SAMPLERS) {
 		s := OPLAT_SAMPLERS[idx]
 		testing.expect_value(t, oplat_sampler_index(s.filter, s.wrap), u32(idx))
+	}
+
+	// 5. Sparse GLSL channels: channel 1 alone (`t1` -> `textures[1]`).
+	glsl1_src := `#version 300 es
+precision highp float;
+uniform sampler2D t0;
+uniform sampler2D t1;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 c;
+void main() { c = texture(t1, uv); }`
+	g1o, _, okg1o := compile(glsl1_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	defer destroy(g1o)
+	g1s, _, okg1s := compile(glsl1_src, {profile = .Glsl, stage = .Fragment, layout = .Sdl_Gpu})
+	defer destroy(g1s)
+	testing.expect(t, okg1o && okg1s)
+	if okg1o && okg1s {
+		// GLSL assigns declared samplers densely from 0; leave textures[0] unbound to verify channel 1 uses textures[1].
+		testing.expect_value(t, g1o.channels_used, bit_set[0 ..< SAMPLER_COUNT]{0, 1})
+		W, H :: 4, 4
+		texs := [3]Channel_Image{{}, green, blue}
+		fp: Fixed_Push
+		push, ropts := fixed_push(&fp, g1o, nil, texs[:])
+		out_o := make([]u8, W * H * 4, context.temp_allocator)
+		out_s := make([]u8, W * H * 4, context.temp_allocator)
+		run(&g1o.program, push, W, H, out_o, W * 4, &scratch, ropts)
+		run(&g1s.program, nil, W, H, out_s, W * 4, &scratch, {channel_images = texs[:]})
+		testing.expect(t, slice.equal(out_o, out_s), "sparse GLSL channel 1 fixed_push vs Sdl_Gpu mismatch")
+		testing.expect_value(t, out_o[1], u8(220))
+	}
+
+	// 6. Sparse SkSL channels: channels 0 and 2 (`c0` -> `textures[0]`, `c2` -> `textures[2]`) with distinct samplers.
+	sk02_src := `uniform shader c0;
+uniform shader c1;
+uniform shader c2;
+half4 main(float2 p) {
+	return mix(c0.eval(p * 2.3), c2.eval(p * 2.3), half(0.5));
+}`
+	sk02o, _, oksk02o := compile(sk02_src, {profile = .Sksl, stage = .Fragment, layout = .Oplat})
+	defer destroy(sk02o)
+	sk02s, _, oksk02s := compile(sk02_src, {profile = .Sksl, stage = .Fragment, layout = .Sdl_Gpu})
+	defer destroy(sk02s)
+	testing.expect(t, oksk02o && oksk02s)
+	if oksk02o && oksk02s {
+		// SkSL assigns declared children densely from 0; leave textures[1] unbound to verify channels 0 and 2 use textures[0] and textures[2].
+		testing.expect_value(t, sk02o.channels_used, bit_set[0 ..< SAMPLER_COUNT]{0, 1, 2})
+		grad_px := make([]u8, 4 * 4 * 4, context.temp_allocator)
+		for y in 0 ..< 4 {
+			for x in 0 ..< 4 {
+				i := (y * 4 + x) * 4
+				grad_px[i + 0], grad_px[i + 1], grad_px[i + 2], grad_px[i + 3] = u8(x * 60), u8(y * 60), 180, 255
+			}
+		}
+		chan2 := Channel_Image{format = .Rgba8, pixels = grad_px, width = 4, height = 4, stride = 16, filter = .Linear, wrap = {.Repeat, .Repeat}}
+		texs := [3]Channel_Image{red, {}, chan2}
+		W, H :: 6, 6
+		ro_w := make([]u32, (sk02o.block_size + 3) / 4, context.temp_allocator)
+		ro := slice.to_bytes(ro_w)[:sk02o.block_size]
+		rs := make([]u8, sk02s.block_size, context.temp_allocator)
+		write_builtins(sk02o, ro, {resolution = {W, H, 1}})
+		write_builtins(sk02s, rs, {resolution = {W, H, 1}})
+		fp: Fixed_Push
+		push, ropts := fixed_push(&fp, sk02o, ro, texs[:])
+		out_o := make([][4]f32, W * H, context.temp_allocator)
+		out_s := make([][4]f32, W * H, context.temp_allocator)
+		run_f32(&sk02o.program, push, W, H, out_o, &scratch, ropts)
+		run_f32(&sk02s.program, rs, W, H, out_s, &scratch, {channel_images = texs[:]})
+		testing.expect(t, slice.equal(out_o, out_s), "sparse SkSL channels 0+2 fixed_push vs Sdl_Gpu mismatch")
+	}
+}
+
+@(test)
+test_oplat_texture_sizes_from_textures :: proc(t: ^testing.T) {
+	src := `#version 300 es
+precision highp float;
+push P {
+	texture2D tex;
+	sampler smp;
+} u;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 c;
+void main() {
+	ivec2 s0 = textureSize(u.tex, 0);
+	ivec2 s1 = textureSize(u.tex, 1);
+	vec4 f1_in = texelFetch(u.tex, ivec2(1, 1), 1);
+	vec4 f1_out = texelFetch(u.tex, ivec2(5, 1), 1);
+	vec4 samp = texture(u.tex, u.smp, uv * 2.0);
+	c = vec4(float(s0.x * 100 + s0.y), float(s1.x * 100 + s1.y), f1_in.r + f1_out.r * 10.0, samp.g);
+}`
+	m, errs, ok := compile(src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	defer destroy(m)
+	testing.expectf(t, ok, "compile failed: %s", format_errors(errs, context.temp_allocator))
+	if !ok {
+		return
+	}
+
+	TW, TH :: 8, 4
+	lvl0 := make([]u8, TW * TH * 4, context.temp_allocator)
+	for y in 0 ..< TH {
+		for x in 0 ..< TW {
+			i := (y * TW + x) * 4
+			lvl0[i + 0], lvl0[i + 1], lvl0[i + 2], lvl0[i + 3] = 51, u8(25 + (x + y) * 15), 0, 255
+		}
+	}
+	lvl_bytes := channel_levels_bytes(.Rgba8, 4, TW, TH, 2, 1)
+	backing := make([]u8, lvl_bytes, context.temp_allocator)
+	levels: [1]Channel_Level
+	channel_levels_layout(levels[:], backing, .Rgba8, 4, TW, TH, 1)
+	lvl1 := make([]u8, 4 * 2 * 4, context.temp_allocator)
+	for i := 0; i < len(lvl1); i += 4 {
+		lvl1[i + 0], lvl1[i + 1], lvl1[i + 2], lvl1[i + 3] = 204, 102, 0, 255
+	}
+	copy(levels[0].texels, lvl1)
+
+	tex2 := Channel_Image{
+		format = .Rgba8,
+		pixels = lvl0,
+		width  = TW,
+		height = TH,
+		stride = TW * 4,
+		levels = levels[:],
+	}
+	dummy_px := [4]u8{10, 20, 30, 255}
+	dummy := Channel_Image{format = .Rgba8, pixels = dummy_px[:], width = 1, height = 1, stride = 4}
+
+	// Handle 2 lives at textures[2], whereas the shader has only one oplat channel (index 0).
+	// Intentionally pass conflicting channel_sizes/channel_levels to confirm .Oplat ignores them.
+	Push_Data :: struct { tex, smp: u32 }
+	pd := Push_Data{tex = 2, smp = 0}
+	W, H :: 4, 4
+	out_j_nil := make([][4]f32, W * H, context.temp_allocator)
+	out_j_bogus := make([][4]f32, W * H, context.temp_allocator)
+	out_i_nil := make([][4]f32, W * H, context.temp_allocator)
+	out_i_bogus := make([][4]f32, W * H, context.temp_allocator)
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+
+	texs := [3]Channel_Image{dummy, dummy, tex2}
+	bad_sizes := [1][3]i32{{99, 77, 5}}
+	bad_levels := [1]i32{1}
+	p_int := m.program
+	p_int.jit_body, p_int.jit_init = nil, nil
+
+	run_f32(&m.program, slice.bytes_from_ptr(&pd, size_of(pd)), W, H, out_j_nil, &scratch, {
+		textures = texs[:],
+		samplers = OPLAT_SAMPLERS[:],
+	})
+	run_f32(&m.program, slice.bytes_from_ptr(&pd, size_of(pd)), W, H, out_j_bogus, &scratch, {
+		textures       = texs[:],
+		samplers       = OPLAT_SAMPLERS[:],
+		channel_sizes  = bad_sizes[:],
+		channel_levels = bad_levels[:],
+	})
+	run_f32(&p_int, slice.bytes_from_ptr(&pd, size_of(pd)), W, H, out_i_nil, &scratch, {
+		textures = texs[:],
+		samplers = OPLAT_SAMPLERS[:],
+	})
+	run_f32(&p_int, slice.bytes_from_ptr(&pd, size_of(pd)), W, H, out_i_bogus, &scratch, {
+		textures       = texs[:],
+		samplers       = OPLAT_SAMPLERS[:],
+		channel_sizes  = bad_sizes[:],
+		channel_levels = bad_levels[:],
+	})
+
+	testing.expect(t, slice.equal(out_j_nil, out_j_bogus), "Oplat JIT must ignore Run_Options.channel_sizes/channel_levels")
+	testing.expect(t, slice.equal(out_i_nil, out_i_bogus), "Oplat interp must ignore Run_Options.channel_sizes/channel_levels")
+	testing.expect(t, slice.equal(out_j_nil, out_i_nil), "Oplat JIT vs interp textureSize mismatch")
+	testing.expect_value(t, out_j_nil[0][0], f32(804))
+	testing.expect_value(t, out_j_nil[0][1], f32(402))
+	testing.expect(t, math.abs(out_j_nil[0][2] - f32(204)/f32(255)) < 1e-5, "texelFetch level 1 should read textures[2] level 1 (204/255) and ignore channel_levels")
+}
+
+@(test)
+test_oplat_null_and_misaligned_handle_ptr :: proc(t: ^testing.T) {
+	src := `#version 300 es
+precision highp float;
+struct Box { texture2D tex; };
+push P { readonly Box* box; } u;
+layout(location = 0) out vec4 c;
+void main() { c = texelFetch(u.box[0].tex, ivec2(0), 0); }`
+	m, errs, ok := compile(src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	defer destroy(m)
+	testing.expectf(t, ok, "compile failed: %s", format_errors(errs, context.temp_allocator))
+	if !ok {
+		return
+	}
+
+	red_px := [4]u8{240, 20, 10, 255}
+	green_px := [4]u8{20, 220, 30, 255}
+	texs := [2]Channel_Image{
+		{format = .Rgba8, pixels = red_px[:], width = 1, height = 1, stride = 4},
+		{format = .Rgba8, pixels = green_px[:], width = 1, height = 1, stride = 4},
+	}
+	h_green := u32(1)
+	h_bytes := slice.bytes_from_ptr(&h_green, size_of(h_green))
+	spans := [2]Gpu_Span{
+		{base = 0, bytes = h_bytes},
+		{base = 0x1000, bytes = h_bytes},
+	}
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+	p_int := m.program
+	p_int.jit_body, p_int.jit_init = nil, nil
+	out_j := make([]u8, 4, context.temp_allocator)
+	out_i := make([]u8, 4, context.temp_allocator)
+
+	for tc in ([?]struct {
+		ptr:    u64,
+		want_r: u8,
+		want_g: u8,
+	}{
+		{ptr = 0, want_r = 240, want_g = 20},
+		{ptr = 0x1002, want_r = 240, want_g = 20},
+		{ptr = 0x1000, want_r = 20, want_g = 220},
+	}) {
+		ptr := tc.ptr
+		push := slice.bytes_from_ptr(&ptr, size_of(ptr))
+		run(&m.program, push, 1, 1, out_j, 4, &scratch, {spans = spans[:], textures = texs[:], samplers = OPLAT_SAMPLERS[:]})
+		run(&p_int, push, 1, 1, out_i, 4, &scratch, {spans = spans[:], textures = texs[:], samplers = OPLAT_SAMPLERS[:]})
+		testing.expect(t, slice.equal(out_j, out_i), "null/misaligned handle ptr JIT vs interp mismatch")
+		testing.expect_value(t, out_j[0], tc.want_r)
+		testing.expect_value(t, out_j[1], tc.want_g)
 	}
 }
