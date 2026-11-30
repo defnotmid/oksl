@@ -509,6 +509,12 @@ module_emit :: proc(m: ^Module, u: ^Unit, c: ^Checked, options: Options) {
 	}
 	m.stage_inputs = inputs[:]
 	m.stage_outputs = outputs[:]
+	if !options.no_cpu {
+		m.program = build_program(u, c)
+	}
+	if u.layout == .Oplat && (!options.no_spirv || !options.no_msl) {
+		inline_oplat_ptr_helpers(u, c)
+	}
 	if !options.no_spirv {
 		m.spirv = emit_spirv(u, c)
 	}
@@ -517,9 +523,6 @@ module_emit :: proc(m: ^Module, u: ^Unit, c: ^Checked, options: Options) {
 	}
 	if options.dxbc {
 		m.dxbc = emit_dxbc(u, c)
-	}
-	if !options.no_cpu {
-		m.program = build_program(u, c)
 	}
 	m.profile = u.profile
 	m.stage = u.stage

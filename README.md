@@ -315,7 +315,10 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   read-write, or `writeonly` in compute shaders; `T` is any 32-bit
   float/int/uint scalar, vector, square matrix, or struct of those, their fixed
   arrays including square matrices, and `texture2D`/`texture2DArray`/`sampler`
-  handles; indexed only via `p[i]` with `int`/`uint`, no pointer
+  handles; indexed only via `p[i]` with `int`/`uint` — 32-bit pointer-index
+  arithmetic that wraps modulo `2^32` may be undefined on the GPU, except that
+  `p[base + uint(i)]` (or `base + i`) with `i < 0` and `base + i >= 0` must
+  still read `p[base + i]` — no pointer
   arithmetic/assignment/passing; compute shaders also support all eight
   `atomic*` ops on `int`/`uint` fields through read-write pointers), opaque
   handle fields (`texture2D`, `texture2DArray`, `sampler`: 4 bytes, align 4),

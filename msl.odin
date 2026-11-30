@@ -1671,12 +1671,39 @@ msl_ptr_prepare :: proc(m: ^Msl, id: Expr_Id, pre: ^[dynamic]string) -> (lv: Msl
 		return {}, false
 	}
 
+	terms := make([dynamic]Expr_Id, 0, 4, context.temp_allocator)
+	const_sum: i64 = 0
+	collect_psb_add_terms(u, root.b, &terms, &const_sum)
 	elem_idx: string
-	if ix := u.exprs[root.b]; ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
-		elem_idx = fmt.aprintf("%du", u32(ix.value))
-	} else {
+	if len(terms) == 0 {
+		if const_sum >= 0 && const_sum <= i64(max(u32)) {
+			elem_idx = fmt.aprintf("%du", u32(const_sum))
+		} else if const_sum >= 0 {
+			elem_idx = fmt.aprintf("%dul", u64(const_sum))
+		} else {
+			elem_idx = fmt.aprintf("(%dl)", const_sum)
+		}
+	} else if len(terms) == 1 && const_sum == 0 {
 		etmp := msl_temp(m, T_UINT)
-		append(pre, fmt.aprintf("(%s = uint(%s))", etmp, msl_expr(m, root.b)))
+		append(pre, fmt.aprintf("(%s = uint(%s))", etmp, msl_expr(m, terms[0])))
+		elem_idx = etmp
+	} else {
+		etmp := msl_temp_long(m)
+		sb := strings.builder_make(context.temp_allocator)
+		fmt.sbprintf(&sb, "(%s = (", etmp)
+		for tid, i in terms {
+			if i > 0 {
+				strings.write_string(&sb, " + ")
+			}
+			fmt.sbprintf(&sb, "long(int(%s))", msl_expr(m, tid))
+		}
+		if const_sum > 0 {
+			fmt.sbprintf(&sb, " + %dl", const_sum)
+		} else if const_sum < 0 {
+			fmt.sbprintf(&sb, " - %dl", -const_sum)
+		}
+		strings.write_string(&sb, "))")
+		append(pre, strings.to_string(sb))
 		elem_idx = etmp
 	}
 
@@ -2579,6 +2606,14 @@ msl_temp :: proc(m: ^Msl, t: Type, is_volatile := false) -> string {
 	} else {
 		fmt.sbprintf(&m.fn_vars, "\t%s %s = {{}};\n", msl_type(m, t), tmp)
 	}
+	return tmp
+}
+
+@(private)
+msl_temp_long :: proc(m: ^Msl) -> string {
+	tmp := fmt.aprintf("_t%d", m.temp_id)
+	m.temp_id += 1
+	fmt.sbprintf(&m.fn_vars, "\tlong %s = {{}};\n", tmp)
 	return tmp
 }
 

@@ -561,6 +561,9 @@ main :: proc() {
 	if !render_and_check_pointee_handle_arrays(device, queue) {
 		os.exit(1)
 	}
+	if !render_and_check_ptr_neg_index(device, queue) {
+		os.exit(1)
+	}
 	fmt.println("metal_push: all checks passed")
 }
 
@@ -2789,4 +2792,158 @@ void main() {
 	}
 	fmt.printfln("pa pointee_handle_arrays parity: max channel diff = %d (expected <= 2)", max_diff)
 	return max_diff <= 2
+}
+
+render_and_check_ptr_neg_index :: proc(device: ^MTL.Device, queue: ^MTL.CommandQueue) -> bool {
+	vs_src :: `#version 300 es
+push PNI_Push {
+	readonly vec4* rows;
+	readonly uint* buf;
+	uint base;
+	int neg_i;
+	uint wrap_s;
+	uint ok_s;
+} u;
+void main() {
+	vec2 pos[6] = vec2[6](
+		vec2(-1.0,  1.0), vec2(-1.0, -1.0), vec2( 1.0, -1.0),
+		vec2(-1.0,  1.0), vec2( 1.0, -1.0), vec2( 1.0,  1.0)
+	);
+	gl_Position = vec4(pos[gl_VertexID], 0.0, 1.0);
+}
+`
+	fs_src :: `#version 300 es
+precision highp float;
+push PNI_Push {
+	readonly vec4* rows;
+	readonly uint* buf;
+	uint base;
+	int neg_i;
+	uint wrap_s;
+	uint ok_s;
+} u;
+layout(location = 0) out vec4 fragColor;
+vec4 Q(int i) { return u.rows[u.base + uint(i)]; }
+uint rd(uint i) { return u.buf[i]; }
+void main() {
+	uint off = uint(u.neg_i);
+	vec4 a = u.rows[u.base + uint(u.neg_i)];
+	vec4 b = Q(-2);
+	vec4 c = u.rows[u.base + off];
+	uint d = rd(u.wrap_s + 1u);
+	uint e = rd(u.ok_s + 1u);
+	uint f = rd(u.base - 6u);
+	fragColor = vec4(a.x * 0.25 + b.y * 0.25 + c.z * 0.25, float(d + e + f) / 255.0, a.w, 1.0);
+}
+`
+	pm, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src}, {layout = .Oplat})
+	defer oksl.destroy_pipeline(pm)
+	if !ok {
+		fmt.eprint(oksl.format_errors(errs))
+		return false
+	}
+	vlib, vlok := compile_msl_lib(device, "ptr_neg_index.vert", pm.vertex.msl)
+	if !vlok {
+		return false
+	}
+	defer vlib->release()
+	flib, flok := compile_msl_lib(device, "ptr_neg_index.frag", pm.fragment.msl)
+	if !flok {
+		return false
+	}
+	defer flib->release()
+
+	entry_ns := NS.to_ns_string(oksl.MSL_ENTRY)
+	defer entry_ns->release()
+	vfn := vlib->newFunctionWithName(entry_ns)
+	ffn := flib->newFunctionWithName(entry_ns)
+	if vfn == nil || ffn == nil {
+		return false
+	}
+	defer vfn->release()
+	defer ffn->release()
+
+	W, H :: 16, 16
+	rd := MTL.TextureDescriptor.texture2DDescriptorWithPixelFormat(.RGBA8Unorm, W, H, false)
+	rd->setUsage({.RenderTarget})
+	rd->setStorageMode(.Shared)
+	rt := device->newTextureWithDescriptor(rd)
+	defer rt->release()
+
+	rpd := MTL.new(MTL.RenderPipelineDescriptor)
+	defer rpd->release()
+	rpd->setVertexFunction(vfn)
+	rpd->setFragmentFunction(ffn)
+	rpd->colorAttachments()->object(0)->setPixelFormat(.RGBA8Unorm)
+	pso, _ := device->newRenderPipelineStateWithDescriptor(rpd)
+	if pso == nil {
+		return false
+	}
+	defer pso->release()
+
+	Pni_Push :: struct {
+		rows:   u64,
+		buf:    u64,
+		base:   u32,
+		neg_i:  i32,
+		wrap_s: u32,
+		ok_s:   u32,
+	}
+	rows := [16][4]f32{}
+	rows[8] = {0.1, 0.8, 0.2, 1.0}
+	rows[9] = {0.6, 0.2, 0.4, 0.9}
+	words := [8]u32{40, 10, 20, 30, 50, 60, 70, 80}
+
+	rb := device->newBufferWithBytes(slice.bytes_from_ptr(&rows[0], size_of(rows)), {})
+	defer rb->release()
+	bb := device->newBufferWithBytes(slice.bytes_from_ptr(&words[0], size_of(words)), {})
+	defer bb->release()
+
+	push_val := Pni_Push{
+		rows   = u64(rb->gpuAddress()),
+		buf    = u64(bb->gpuAddress()),
+		base   = 10,
+		neg_i  = -1,
+		wrap_s = 0xFFFF_FFFF,
+		ok_s   = 2,
+	}
+	push_bytes := slice.bytes_from_ptr(&push_val, size_of(push_val))
+
+	pass := MTL.RenderPassDescriptor.renderPassDescriptor()
+	ca := pass->colorAttachments()->object(0)
+	ca->setTexture(rt)
+	ca->setLoadAction(.Clear)
+	ca->setStoreAction(.Store)
+	ca->setClearColor(MTL.ClearColor{0, 0, 0, 0})
+
+	cb := queue->commandBuffer()
+	enc := cb->renderCommandEncoderWithDescriptor(pass)
+	enc->setRenderPipelineState(pso)
+	enc->useResource(cast(^MTL.Resource)rb, {.Read})
+	enc->useResource(cast(^MTL.Resource)bb, {.Read})
+	enc->setVertexBytes(push_bytes, 0)
+	enc->setFragmentBytes(push_bytes, 0)
+	enc->drawPrimitives(.Triangle, 0, 6)
+	enc->endEncoding()
+	cb->commit()
+	cb->waitUntilCompleted()
+
+	gpu_px := make([]u8, W * H * 4)
+	defer delete(gpu_px)
+	rt->getBytes(raw_data(gpu_px), W * 4, MTL.Region{origin = {0, 0, 0}, size = {W, H, 1}}, 0)
+
+	scratch: oksl.Scratch
+	defer oksl.scratch_destroy(&scratch)
+	cpu_px := make([]u8, W * H * 4)
+	defer delete(cpu_px)
+	oksl.run(&pm.fragment.program, push_bytes, W, H, cpu_px, W * 4, &scratch, {
+		spans = {{base = push_val.rows, bytes = slice.bytes_from_ptr(&rows[0], size_of(rows))}, {base = push_val.buf, bytes = slice.bytes_from_ptr(&words[0], size_of(words))}},
+	})
+
+	max_diff := 0
+	for i in 0 ..< len(cpu_px) {
+		max_diff = max(max_diff, abs(int(gpu_px[i]) - int(cpu_px[i])))
+	}
+	fmt.printfln("pa ptr_neg_index parity: max channel diff = %d (expected <= 1)", max_diff)
+	return max_diff <= 1
 }

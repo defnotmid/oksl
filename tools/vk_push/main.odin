@@ -2733,6 +2733,120 @@ void main() {
 	return max_diff <= 2
 }
 
+check_ptr_neg_index :: proc(ctx: ^Vk_Ctx) -> bool {
+	vs_src :: `#version 300 es
+push PNI_Push {
+	readonly vec4* rows;
+	readonly uint* buf;
+	uint base;
+	int neg_i;
+	uint wrap_s;
+	uint ok_s;
+} u;
+void main() {
+	vec2 pos[6] = vec2[6](
+		vec2(-1.0,  1.0), vec2(-1.0, -1.0), vec2( 1.0, -1.0),
+		vec2(-1.0,  1.0), vec2( 1.0, -1.0), vec2( 1.0,  1.0)
+	);
+	gl_Position = vec4(pos[gl_VertexID], 0.0, 1.0);
+}
+`
+	fs_src :: `#version 300 es
+precision highp float;
+push PNI_Push {
+	readonly vec4* rows;
+	readonly uint* buf;
+	uint base;
+	int neg_i;
+	uint wrap_s;
+	uint ok_s;
+} u;
+layout(location = 0) out vec4 fragColor;
+vec4 Q(int i) { return u.rows[u.base + uint(i)]; }
+uint rd(uint i) { return u.buf[i]; }
+void main() {
+	uint off = uint(u.neg_i);
+	vec4 a = u.rows[u.base + uint(u.neg_i)];
+	vec4 b = Q(-2);
+	vec4 c = u.rows[u.base + off];
+	uint d = rd(u.wrap_s + 1u);
+	uint e = rd(u.ok_s + 1u);
+	uint f = rd(u.base - 6u);
+	fragColor = vec4(a.x * 0.25 + b.y * 0.25 + c.z * 0.25, float(d + e + f) / 255.0, a.w, 1.0);
+}
+`
+	p, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src}, {layout = .Oplat})
+	defer oksl.destroy_pipeline(p)
+	if !ok {
+		fmt.eprint(oksl.format_errors(errs))
+		return false
+	}
+
+	Pni_Push :: struct {
+		rows:   u64,
+		buf:    u64,
+		base:   u32,
+		neg_i:  i32,
+		wrap_s: u32,
+		ok_s:   u32,
+	}
+	rows := [16][4]f32{}
+	rows[8] = {0.1, 0.8, 0.2, 1.0} // Q(-2) at base=10 -> index 8
+	rows[9] = {0.6, 0.2, 0.4, 0.9} // base + uint(-1) -> index 9 (also off = uint(-1))
+	words := [8]u32{40, 10, 20, 30, 50, 60, 70, 80} // d: buf[0]=40, e: buf[3]=30, f: buf[4]=50
+
+	rb := buf_create_bytes(ctx, slice.bytes_from_ptr(&rows[0], size_of(rows))) or_return
+	defer buf_destroy(ctx, &rb)
+	bb := buf_create_bytes(ctx, slice.bytes_from_ptr(&words[0], size_of(words))) or_return
+	defer buf_destroy(ctx, &bb)
+
+	push_val := Pni_Push{
+		rows   = rb.addr,
+		buf    = bb.addr,
+		base   = 10,
+		neg_i  = -1,
+		wrap_s = 0xFFFF_FFFF,
+		ok_s   = 2,
+	}
+	push_bytes := slice.bytes_from_ptr(&push_val, size_of(push_val))
+
+	W, H :: 16, 16
+	rt := img_create(ctx, W, H, .R8G8B8A8_UNORM, {.COLOR}, {.COLOR_ATTACHMENT, .TRANSFER_SRC}) or_return
+	defer img_destroy(ctx, &rt)
+	pipe := create_gfx_pipe(ctx, p.vertex.spirv, p.fragment.spirv) or_return
+	defer vk.DestroyPipeline(ctx.device, pipe, nil)
+
+	record_begin(ctx) or_return
+	barrier_img_init(ctx.cmd, &rt)
+	pass_begin(ctx, &rt, {0, 0, 0, 0})
+	vk.CmdBindPipeline(ctx.cmd, .GRAPHICS, pipe)
+	push_bytes_cmd(ctx, push_bytes)
+	vk.CmdDraw(ctx.cmd, 6, 1, 0, 0)
+	vk.CmdEndRendering(ctx.cmd)
+	submit_wait(ctx) or_return
+
+	gpu_px := make([]u8, W * H * 4)
+	defer delete(gpu_px)
+	readback_img(ctx, &rt, gpu_px) or_return
+
+	spans := [2]oksl.Gpu_Span{
+		{base = rb.addr, bytes = slice.bytes_from_ptr(&rows[0], size_of(rows))},
+		{base = bb.addr, bytes = slice.bytes_from_ptr(&words[0], size_of(words))},
+	}
+	scratch: oksl.Scratch
+	defer oksl.scratch_destroy(&scratch)
+	cpu_px := make([]u8, W * H * 4)
+	defer delete(cpu_px)
+	oksl.run(&p.fragment.program, push_bytes, W, H, cpu_px, W * 4, &scratch, {spans = spans[:]})
+
+	max_diff := 0
+	for i in 0 ..< len(cpu_px) {
+		max_diff = max(max_diff, abs(int(gpu_px[i]) - int(cpu_px[i])))
+	}
+	fmt.printfln("[%s] ptr_neg_index parity: max_diff=%d (<=1)", ctx.device_name, max_diff)
+	return max_diff <= 1
+}
+
 main :: proc() {
 	icd := ""
 	device_filter := ""
@@ -2776,6 +2890,7 @@ main :: proc() {
 	ok = check_pointee_matrices(&ctx) && ok
 	ok = check_pointee_handles(&ctx) && ok
 	ok = check_pointee_handle_arrays(&ctx) && ok
+	ok = check_ptr_neg_index(&ctx) && ok
 	if !ok {
 		os.exit(1)
 	}

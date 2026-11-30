@@ -567,6 +567,37 @@ emit_psb_clamped_index :: proc(s: ^Spv, expr: Expr_Id, limit: int) -> u32 {
 }
 
 @(private)
+emit_psb_term :: proc(s: ^Spv, id: Expr_Id) -> u32 {
+	t_uint := type_id(s, T_UINT)
+	v := emit_expr(s, id)
+	if expr_type(s.u, id).base == .Int {
+		v = unop(s, .Bitcast, t_uint, v)
+	}
+	return v
+}
+
+@(private)
+append_psb_const_steps :: proc(s: ^Spv, offs: ^[dynamic]u32, val: i64) {
+	rem := val
+	for rem != 0 {
+		step: i32
+		if rem > i64(max(i32)) {
+			step = max(i32)
+		} else if rem < i64(min(i32)) {
+			step = min(i32)
+		} else {
+			step = i32(rem)
+		}
+		if step < 0 {
+			append(offs, const_i32(s, step))
+		} else {
+			append(offs, const_u32(s, u32(step)))
+		}
+		rem -= i64(step)
+	}
+}
+
+@(private)
 emit_psb_lvalue :: proc(s: ^Spv, id: Expr_Id) -> (lv: Spv_Psb_LV, ok: bool) {
 	u := s.u
 	steps := make([dynamic]Expr_Id, 0, 8, context.temp_allocator)
@@ -595,18 +626,16 @@ emit_psb_lvalue :: proc(s: ^Spv, id: Expr_Id) -> (lv: Spv_Psb_LV, ok: bool) {
 
 	t_uint := type_id(s, T_UINT)
 	psb_ptr := load_push_psb_ptr(s, s.members[root.sym])
-	elem_idx: u32
-	if ix := u.exprs[root.b]; ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
-		elem_idx = const_u32(s, u32(ix.value))
-	} else {
-		elem_idx = emit_expr(s, root.b)
-		if expr_type(u, root.b).base == .Int {
-			elem_idx = unop(s, .Bitcast, t_uint, elem_idx)
-		}
+
+	terms := make([dynamic]Expr_Id, 0, 4, context.temp_allocator)
+	const_sum: i64 = 0
+	collect_psb_add_terms(u, root.b, &terms, &const_sum)
+	term_ids := make([dynamic]u32, 0, len(terms), context.temp_allocator)
+	for tid in terms {
+		append(&term_ids, emit_psb_term(s, tid))
 	}
 
-	indices := make([dynamic]u32, 0, len(steps) + 2, context.temp_allocator)
-	append(&indices, const_u32(s, 0), elem_idx)
+	step_indices := make([dynamic]u32, 0, len(steps), context.temp_allocator)
 	cur_t := ty(u, root.type)
 	swz: [4]u8
 	swz_len := 0
@@ -616,7 +645,7 @@ emit_psb_lvalue :: proc(s: ^Spv, id: Expr_Id) -> (lv: Spv_Psb_LV, ok: bool) {
 		#partial switch se.kind {
 		case .Field:
 			if se.swizzle_len == 0 {
-				append(&indices, const_u32(s, u32(se.field)))
+				append(&step_indices, const_u32(s, u32(se.field)))
 				cur_t = ty(u, se.type)
 			} else if is_scalar(cur_t) {
 				swz = {}
@@ -624,7 +653,7 @@ emit_psb_lvalue :: proc(s: ^Spv, id: Expr_Id) -> (lv: Spv_Psb_LV, ok: bool) {
 			} else if se.swizzle_len == 1 {
 				c := int(se.swizzle[0])
 				comp := int(swz[c]) if swz_len > 0 else c
-				append(&indices, const_u32(s, u32(comp)))
+				append(&step_indices, const_u32(s, u32(comp)))
 				swz_len = 0
 				cur_t = scalar_of(cur_t)
 			} else {
@@ -650,7 +679,7 @@ emit_psb_lvalue :: proc(s: ^Spv, id: Expr_Id) -> (lv: Spv_Psb_LV, ok: bool) {
 				ix := u.exprs[se.b]
 				if ix.kind == .Int_Lit || ix.kind == .Uint_Lit {
 					c := clamp(int(ix.value), 0, swz_len - 1)
-					append(&indices, const_u32(s, u32(swz[c])))
+					append(&step_indices, const_u32(s, u32(swz[c])))
 				} else {
 					cu := emit_psb_clamped_index(s, se.b, swz_len)
 					mapped := const_u32(s, u32(swz[0]))
@@ -660,23 +689,71 @@ emit_psb_lvalue :: proc(s: ^Spv, id: Expr_Id) -> (lv: Spv_Psb_LV, ok: bool) {
 						inst(&s.body, .Select, t_uint, sel, cond, const_u32(s, u32(swz[k])), mapped)
 						mapped = sel
 					}
-					append(&indices, mapped)
+					append(&step_indices, mapped)
 				}
 				swz_len = 0
 				cur_t = scalar_of(cur_t)
 			} else {
 				limit := int(cur_t.array) if cur_t.array > 0 else (int(cur_t.cols) if is_matrix(cur_t) else int(cur_t.rows))
-				append(&indices, emit_psb_clamped_index(s, se.b, limit))
+				append(&step_indices, emit_psb_clamped_index(s, se.b, limit))
 				cur_t = ty(u, se.type)
 			}
 		}
 	}
 
+	final_ptr_ty := ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, push_type_id(s, cur_t))
+
+	if len(terms) == 0 && const_sum >= i64(min(i32)) && const_sum <= i64(max(i32)) {
+		cidx := const_i32(s, i32(const_sum)) if const_sum < 0 else const_u32(s, u32(const_sum))
+		ptr := new_id(s)
+		words := make([dynamic]u32, 0, len(step_indices) + 4, context.temp_allocator)
+		append(&words, final_ptr_ty, ptr, psb_ptr, const_u32(s, 0), cidx)
+		append(&words, ..step_indices[:])
+		inst_words(&s.body, .Access_Chain, words[:])
+		return {ptr = ptr, type = cur_t, swz = swz, swz_len = swz_len}, true
+	}
+
+	if len(term_ids) == 1 && const_sum == 0 {
+		elem_idx := term_ids[0]
+		ptr := new_id(s)
+		words := make([dynamic]u32, 0, len(step_indices) + 4, context.temp_allocator)
+		append(&words, final_ptr_ty, ptr, psb_ptr, const_u32(s, 0), elem_idx)
+		append(&words, ..step_indices[:])
+		inst_words(&s.body, .Access_Chain, words[:])
+		return {ptr = ptr, type = cur_t, swz = swz, swz_len = swz_len}, true
+	}
+
+	root_t := ty(u, root.type)
+	stride_sz, _, _ := odin_layout(u, root_t)
+	strided_ptr_ty := ptr_type_strided(s, SC_PHYSICAL_STORAGE_BUFFER, push_type_id(s, root_t), u32(stride_sz))
+
+	offs := make([dynamic]u32, 0, len(term_ids) + 2, context.temp_allocator)
+	first_idx: u32
+	if len(term_ids) > 0 {
+		first_idx = term_ids[0]
+		for ti in 1 ..< len(term_ids) {
+			append(&offs, term_ids[ti])
+		}
+		append_psb_const_steps(s, &offs, const_sum)
+	} else {
+		first_idx = const_u32(s, 0)
+		append_psb_const_steps(s, &offs, const_sum)
+	}
+
+	base_ptr := new_id(s)
+	inst(&s.body, .Access_Chain, strided_ptr_ty, base_ptr, psb_ptr, const_u32(s, 0), first_idx)
+	for i in 0 ..< len(offs) - 1 {
+		next_ptr := new_id(s)
+		inst(&s.body, .Ptr_Access_Chain, strided_ptr_ty, next_ptr, base_ptr, offs[i])
+		base_ptr = next_ptr
+	}
+
+	last_off := offs[len(offs) - 1]
 	ptr := new_id(s)
-	words := make([dynamic]u32, 0, len(indices) + 3, context.temp_allocator)
-	append(&words, ptr_type(s, SC_PHYSICAL_STORAGE_BUFFER, push_type_id(s, cur_t)), ptr, psb_ptr)
-	append(&words, ..indices[:])
-	inst_words(&s.body, .Access_Chain, words[:])
+	words := make([dynamic]u32, 0, len(step_indices) + 4, context.temp_allocator)
+	append(&words, final_ptr_ty, ptr, base_ptr, last_off)
+	append(&words, ..step_indices[:])
+	inst_words(&s.body, .Ptr_Access_Chain, words[:])
 	return {ptr = ptr, type = cur_t, swz = swz, swz_len = swz_len}, true
 }
 

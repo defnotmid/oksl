@@ -45,6 +45,7 @@ Op :: enum u32 {
 	Load                     = 61,
 	Store                    = 62,
 	Access_Chain             = 65,
+	Ptr_Access_Chain         = 67,
 	Decorate                 = 71,
 	Member_Decorate          = 72,
 	Vector_Extract_Dynamic   = 77,
@@ -325,8 +326,9 @@ Spv :: struct {
 	annotations: [dynamic]u32,
 	globals:     [dynamic]u32,
 	functions:   [dynamic]u32,
-	types:       map[Type]u32,
-	ptr_types:   map[[2]u32]u32,
+	types:             map[Type]u32,
+	ptr_types:         map[[2]u32]u32,
+	strided_ptr_types: map[[3]u32]u32,
 	fn_types:    map[string]u32,
 	consts:      map[[3]u32]u32,
 	nulls:       map[u32]u32,
@@ -688,6 +690,19 @@ ptr_type :: proc(s: ^Spv, storage, pointee: u32) -> u32 {
 	id := new_id(s)
 	inst(&s.globals, .Type_Pointer, id, storage, pointee)
 	s.ptr_types[key] = id
+	return id
+}
+
+@(private)
+ptr_type_strided :: proc(s: ^Spv, storage, pointee, stride: u32) -> u32 {
+	key := [3]u32{storage, pointee, stride}
+	if id, ok := s.strided_ptr_types[key]; ok {
+		return id
+	}
+	id := new_id(s)
+	inst(&s.globals, .Type_Pointer, id, storage, pointee)
+	inst(&s.annotations, .Decorate, id, DEC_ARRAY_STRIDE, stride)
+	s.strided_ptr_types[key] = id
 	return id
 }
 

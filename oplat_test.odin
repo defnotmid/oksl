@@ -7335,3 +7335,73 @@ void main() {
 		}
 	}
 }
+
+@(test)
+test_oplat_ptr_index_chains_and_inline :: proc(t: ^testing.T) {
+	// Checks that .Oplat pointer subscripts inline pure single-return helpers
+	// and split additive 32-bit offsets into OpPtrAccessChain (with ArrayStride,
+	// no Int64 capability) in SPIR-V and 64-bit `long(int(...))` sums in MSL,
+	// while preserving negative-int-converted-to-uint offsets and avoiding
+	// duplication of non-pure/discarding arguments.
+	src := `#version 300 es
+precision highp float;
+push P {
+	readonly vec4* rows;
+	readonly uint* buf;
+	uint base;
+	int neg_i;
+	uint wrap_s;
+	int discard_flag;
+} u;
+layout(location = 0) out vec4 o;
+
+uint rd_word(uint i) { return u.buf[i]; }
+float rd_f(uint i) { return uintBitsToFloat(rd_word(i)); }
+vec2 rd_pt(uint c, vec2 rc) { return vec2(rd_f(c), rd_f(c + 1u)) - rc; }
+vec4 Q(int i) { return u.rows[u.base + uint(i)]; }
+uint idx_off(int k) { return uint(k); }
+float discard_read(int i) {
+	if (u.discard_flag != 0) discard;
+	return u.rows[uint(i)].x;
+}
+
+void main() {
+	uint s = u.wrap_s;
+	uint off = uint(u.neg_i);
+	vec4 r_direct = u.rows[u.base + uint(u.neg_i)];
+	vec4 r_helper = Q(-2);
+	vec4 r_var    = u.rows[u.base + off];
+	vec4 r_sub    = u.rows[u.base - 1u];
+	uint w_sub    = rd_word(s + 1u);
+	vec2 p_dup    = rd_pt(u.base + 2u, vec2(0.0));
+	vec2 p_nondup = rd_pt(rd_word(0u), vec2(0.0));
+	vec4 r_fnidx  = u.rows[u.base + idx_off(-1)];
+	float d_val   = discard_read(0);
+	o = r_direct + r_helper + r_var + r_sub + r_fnidx + vec4(float(w_sub), p_dup.x + p_nondup.x, d_val, 1.0);
+}`
+	m, errs, ok := compile(src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	testing.expectf(t, ok, "compile failed: %s", format_errors(errs, context.temp_allocator))
+	defer destroy(m)
+	if !ok {
+		return
+	}
+
+	expect_spirv_v13(t, "ptr_index_chains", m.spirv)
+	// No Int64 capability (11); uses OpPtrAccessChain (67) and ArrayStride (6).
+	testing.expect(t, !spirv_has_cap(m.spirv, 11), "SPIR-V must not declare Int64 capability")
+	testing.expect(t, spirv_has_op(m.spirv, 67), "SPIR-V must emit OpPtrAccessChain")
+	testing.expect(t, spirv_has_decor(m.spirv, 6), "SPIR-V must decorate strided pointer with ArrayStride")
+
+	// Extract ok_main body in MSL to verify call sites were inlined cleanly
+	// except multi-use memory-reading argument (rd_word(0u)) and discarding helper.
+	main_pos := strings.index(m.msl, "void ok_main(")
+	testing.expect(t, main_pos >= 0, "MSL missing ok_main")
+	if main_pos >= 0 {
+		main_body := m.msl[main_pos:]
+		testing.expect(t, !strings.contains(main_body, "ok_Q("), "ok_Q must be inlined in ok_main")
+		testing.expect(t, !strings.contains(main_body, "ok_rd_word("), "ok_rd_word must be inlined in ok_main")
+		testing.expect(t, strings.contains(main_body, "ok_rd_pt("), "ok_rd_pt with non-duplicable arg rd_word(0u) must not duplicate memory load")
+		testing.expect(t, strings.contains(main_body, "ok_discard_read("), "discarding helper must not be inlined")
+		testing.expect(t, strings.contains(main_body, "long(int("), "MSL multi-term pointer indices must compute in signed 64-bit long(int(...))")
+	}
+}
