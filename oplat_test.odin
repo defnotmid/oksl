@@ -642,15 +642,6 @@ half4 main(float2 p) { return half4(tint); }`,
 			{}, true,
 		},
 		{
-			"dxbc requested with Oplat",
-			`#version 300 es
-precision highp float;
-push P { float x; } u;
-out vec4 c; void main() { c = vec4(u.x); }`,
-			{profile = .Glsl, stage = .Fragment, layout = .Oplat, dxbc = true},
-			.Oplat_Dxbc, false,
-		},
-		{
 			"vertex input under Oplat rejected",
 			`#version 300 es
 in vec3 pos;
@@ -8444,4 +8435,96 @@ void main() {
 	// Writes were dropped; backing buffers untouched.
 	testing.expect_value(t, img16[0], u32(0x3C00_3C00))
 	testing.expect_value(t, img8[0], u32(0x5566_7788))
+}
+
+@(test)
+test_oplat_inline_dead_code_independent :: proc(t: ^testing.T) {
+	ctor_head := `#version 310 es
+precision highp float;
+push P {
+	readonly uint* words;
+} p;
+uint word(uint i) { return p.words[i]; }
+float wf(uint i) { return uintBitsToFloat(word(i)); }
+vec2 pair(uint c, vec2 rc) {
+	vec2 q = vec2(wf(c), wf(c + 1u)) - rc;
+	return q;
+}
+`
+	ctor_tail := `
+layout(location = 0) out vec4 color;
+void main() {
+	vec2 v = pair(0u, vec2(0.5));
+	color = vec4(v, 0.0, 1.0);
+}
+`
+	user_head := `#version 310 es
+precision highp float;
+push P {
+	readonly uint* words;
+} p;
+uint word(uint i) { return p.words[i]; }
+float wf(uint i) { return uintBitsToFloat(word(i)); }
+float combine(float a, float b) { return a + b; }
+`
+	user_tail := `
+layout(location = 0) out vec4 color;
+void main() {
+	float v = combine(wf(0u), wf(1u));
+	color = vec4(v, 0.0, 0.0, 1.0);
+}
+`
+	build_src :: proc(head, tail: string, dead_stmts: int) -> string {
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, head)
+		if dead_stmts >= 0 {
+			strings.write_string(&b, "float dead_pad(float x) {\n")
+			for _ in 0 ..< dead_stmts {
+				strings.write_string(&b, "\tx = x + 1.0;\n")
+			}
+			strings.write_string(&b, "\treturn x;\n}\n")
+		}
+		strings.write_string(&b, tail)
+		return strings.to_string(b)
+	}
+
+	Case :: struct {
+		name, head, tail: string,
+	}
+	cases := [?]Case{
+		{"ctor_arg", ctor_head, ctor_tail},
+		{"user_arg", user_head, user_tail},
+	}
+	for cs in cases {
+		base_src := build_src(cs.head, cs.tail, -1)
+		bm, berrs, bok := compile(base_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat, no_cpu = true})
+		testing.expectf(t, bok, "%s base compile: %s", cs.name, format_errors(berrs, context.temp_allocator))
+		if !bok {
+			destroy(bm)
+			continue
+		}
+		base_spv := slice.clone(bm.spirv, context.temp_allocator)
+		base_msl := strings.clone(bm.msl, context.temp_allocator)
+		destroy(bm)
+		// Only ok_wf's own definition appears; zero call sites remain.
+		testing.expectf(t, strings.count(base_msl, "ok_wf(") == 1, "%s base kept un-inlined ok_wf call:\n%s", cs.name, base_msl)
+
+		for k in 0 ..= 128 {
+			src := build_src(cs.head, cs.tail, k)
+			m, errs, ok := compile(src, {profile = .Glsl, stage = .Fragment, layout = .Oplat, no_cpu = true})
+			testing.expectf(t, ok, "%s k=%d compile: %s", cs.name, k, format_errors(errs, context.temp_allocator))
+			if ok {
+				spv_eq := slice.equal(m.spirv, base_spv)
+				msl_eq := m.msl == base_msl
+				testing.expectf(t, spv_eq, "%s k=%d SPIR-V changed with unreachable dead_pad", cs.name, k)
+				testing.expectf(t, msl_eq, "%s k=%d MSL changed with unreachable dead_pad", cs.name, k)
+				testing.expectf(t, strings.count(m.msl, "ok_wf(") == 1, "%s k=%d kept un-inlined ok_wf call", cs.name, k)
+				if !spv_eq || !msl_eq {
+					destroy(m)
+					break
+				}
+			}
+			destroy(m)
+		}
+	}
 }

@@ -2221,22 +2221,11 @@ emit_copy_mask :: proc(e: ^Jit_Emitter, dst, a: i32) {
 	}
 }
 
-// Component i of a vm_math.odin built-in (F_Fn1, F_Fn2), through the
-// interpreter's math_8: the same procs, a register (eight lanes) at a time.
-// The operands are read from their slots; the result is returned in ymm0
-// (emit_math_call).
-@(private, enable_target_feature = JIT_FEATURE)
-jit_help_math :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, i: i32) -> F8 #no_bounds_check {
-	r: [8]u32
-	math_8(in_.op, Builtin(in_.k), &ctx.slots[in_.a + i], &ctx.slots[in_.b + i], &r)
-	return transmute(F8)r
-}
-
 // A jit_help_math call that doesn't end the basic block (as texture
 // callbacks): dirty cached operands are stored to their slots, the
 // ymm8..15 values still live after this instruction saved around the call
-// (the SysV ABI clobbers every YMM register), and the result taken from
-// ymm0 into the destination like any other op's.
+// (the SysV ABI clobbers every YMM register), and the result loaded from
+// ctx.math_out directly into the destination register.
 @(private)
 emit_math_call :: proc(e: ^Jit_Emitter, in_ptr: ^Instr, i: i32) {
 	in_ := in_ptr^
@@ -2288,7 +2277,9 @@ emit_math_call :: proc(e: ^Jit_Emitter, in_ptr: ^Instr, i: i32) {
 		emit_u32(&e.buf, u32(frame))
 	}
 	e.exec_ymask_valid = false
-	copy_to_dst(e, dst, 0)
+	yd := prep_dst(e, dst, 0)
+	emit_vex_rm(&e.buf, 1, 0, 1, 0, 0x10, yd, 0, GPR_RBP, OFF_CTX_MATH_OUT) // vmovups yd, [rbp + math_out]
+	commit_dst(e, dst, yd)
 }
 
 // Store_Dyn (its own basic block, so its operands are in memory): where every

@@ -691,19 +691,12 @@ a_call_in_block :: proc(e: ^Jit_Emitter, fn: rawptr, in_ptr: ^Instr, arg: i32, r
 	e.exec_ymask_valid = false
 }
 
-// Component i of a vm_math.odin built-in through the interpreter's math_8,
-// into ctx.math_out.
-@(private, enable_target_feature = JIT_FEATURE)
-jit_help_math_a64 :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, i: i32) #no_bounds_check {
-	math_8(in_.op, Builtin(in_.k), &ctx.slots[in_.a + i], &ctx.slots[in_.b + i], (^[8]u32)(&ctx.math_out))
-}
-
 @(private)
 a_math_call :: proc(e: ^Jit_Emitter, in_ptr: ^Instr, i: i32) {
 	in_ := in_ptr^
 	n := i32(in_.n)
 	reads := [2]Slots{{in_.a, n}, {in_.b, n if in_.op == .F_Fn2 else 0}}
-	a_call_in_block(e, rawptr(jit_help_math_a64), in_ptr, i, reads[:], in_.dst + i, 1)
+	a_call_in_block(e, rawptr(jit_help_math), in_ptr, i, reads[:], in_.dst + i, 1)
 	a_pair_mem(e, true, 0, A_CTX, i64(OFF_CTX_MATH_OUT))
 	copy_to_dst(e, in_.dst + i, 0)
 }

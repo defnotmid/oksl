@@ -34,8 +34,6 @@ Checked :: struct {
 	num_ro_buffers: int,
 	num_ro_images:  int,
 	local_size:     [3]u32,
-	// Where each local_size_* was first declared.
-	local_size_pos: [3]Pos,
 	// Options.num_work_groups_uniform: gl_NumWorkGroups' uniform (0 when
 	// unused or off).
 	num_groups_uniform: Sym_Id,
@@ -103,7 +101,6 @@ Checker :: struct {
 	num_ro_buffers:  int,
 	num_ro_images:   int,
 	local_size:      [3]u32,
-	local_size_pos:  [3]Pos,
 	local_size_seen: [3]bool,
 	has_workgroup:   bool,
 	workgroup_bad:   bool,
@@ -276,7 +273,6 @@ check :: proc(u: ^Unit) -> (out: Checked, ok: bool) {
 	out.num_ro_buffers = c.num_ro_buffers
 	out.num_ro_images = c.num_ro_images
 	out.local_size = c.local_size
-	out.local_size_pos = c.local_size_pos
 	if c.u.num_groups_uniform {
 		out.num_groups_uniform = c.gl_num_groups
 	}
@@ -1148,9 +1144,6 @@ check_workgroup :: proc(c: ^Checker, wg: Range) {
 		}
 	}
 	if !c.workgroup_bad {
-		if !c.has_workgroup {
-			c.local_size_pos = decl_pos
-		}
 		c.local_size = {u32(decl_size[0]), u32(decl_size[1]), u32(decl_size[2])}
 		c.local_size_seen = seen
 		c.has_workgroup = true

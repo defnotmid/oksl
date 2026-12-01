@@ -184,7 +184,10 @@ rewrite_inline_expr :: proc(u: ^Unit, c: ^Checked, may_discard: []bool, helpers:
 				} else if h.kind == .Int && in_psb_idx {
 					arg_in_idx = true
 				}
-				u.ids[int(e.args.start) + i] = u32(rewrite_inline_expr(u, c, may_discard, helpers, aid, arg_in_idx))
+				// Not inline in the assignment below: rewrite_inline_expr can append to u.ids
+				// (through clone_expr_subst), moving the backing array after LHS indexing.
+				rewritten := rewrite_inline_expr(u, c, may_discard, helpers, aid, arg_in_idx)
+				u.ids[int(e.args.start) + i] = u32(rewritten)
 			}
 			eligible := h.kind == .Push || (h.kind == .Int && in_psb_idx)
 			if eligible && n == len(h.param_syms) {
@@ -230,7 +233,10 @@ rewrite_inline_expr :: proc(u: ^Unit, c: ^Checked, may_discard: []bool, helpers:
 			arg_in_idx := in_psb_idx && e.call == .Constructor
 			for i in 0 ..< int(e.args.count) {
 				aid := Expr_Id(u.ids[int(e.args.start) + i])
-				u.ids[int(e.args.start) + i] = u32(rewrite_inline_expr(u, c, may_discard, helpers, aid, arg_in_idx))
+				// Not inline in the assignment below: rewrite_inline_expr can append to u.ids
+				// (through clone_expr_subst), moving the backing array after LHS indexing.
+				rewritten := rewrite_inline_expr(u, c, may_discard, helpers, aid, arg_in_idx)
+				u.ids[int(e.args.start) + i] = u32(rewritten)
 			}
 		}
 		return id
@@ -254,7 +260,8 @@ rewrite_inline_stmt :: proc(u: ^Unit, c: ^Checked, may_discard: []bool, helpers:
 	}
 	for i in 0 ..< int(st.decls.count) {
 		d := u.ids[int(st.decls.start) + i]
-		u.vars[d].init = rewrite_inline_expr(u, c, may_discard, helpers, u.vars[d].init, false)
+		init := rewrite_inline_expr(u, c, may_discard, helpers, u.vars[d].init, false)
+		u.vars[d].init = init
 	}
 	st.expr = rewrite_inline_expr(u, c, may_discard, helpers, st.expr, false)
 	rewrite_inline_stmt(u, c, may_discard, helpers, st.init)

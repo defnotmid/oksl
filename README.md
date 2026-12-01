@@ -9,13 +9,12 @@ plain GLSL ES 3.0 / 3.1 vertex, fragment and compute shaders, into:
 
 - **SPIR-V** for Vulkan,
 - **MSL** for Metal,
-- **DXBC** (Shader Model 5.1) for Direct3D 12,
 - a **CPU program** that renders or dispatches the same shader with no GPU at all.
 
 It's plain Odin with no external toolchain. Runtime shaders usually mean
 shipping glslang, shaderc, SPIRV-Cross, DXC or Slang; with oksl the compiler
 is part of your binary, so nobody installs anything. The library depends on
-`core:` only; the parity tools use `vendor:stb` (and `tools/gpu_parity` imports `oplat`'s `gpu/` package).
+`core:` only (built and tested with Odin `dev-2026-12`); the parity tools use `vendor:stb` (and `tools/gpu_parity` imports `oplat`'s `gpu/` package).
 
 ## Who it's for
 
@@ -53,9 +52,8 @@ if !ok {
 	fmt.eprint(oksl.format_errors(errors))   // "12:7: undeclared identifier \"foo\""
 	return
 }
-// GPU: SDL_CreateGPUShader with m.spirv (entry oksl.SPIRV_ENTRY), m.msl
-// (entry oksl.MSL_ENTRY) or m.dxbc (format .DXBC, entry oksl.DXBC_ENTRY;
-// compiled with dxbc = true), num_samplers = m.num_samplers, num_uniform_buffers =
+// GPU: SDL_CreateGPUShader with m.spirv (entry oksl.SPIRV_ENTRY) or m.msl
+// (entry oksl.MSL_ENTRY), num_samplers = m.num_samplers, num_uniform_buffers =
 // m.num_uniform_buffers, num_storage_buffers = len(m.storage_buffers);
 // Vertex shader: oksl.compile(oksl.LAYER_VERTEX_GLSL, {profile = .Glsl, stage = .Vertex}), once.
 // CPU:
@@ -260,11 +258,7 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   that lod)` and a layer below the layers, the lod and coordinates it
   queries and fetches moved to 0 where they are out of range, the result
   selected from the in-range mask. MSL calls `read()` behind the same
-  check, the level checked before its size is queried. DXBC is one `ld`,
-  which D3D12 makes 0 out of range in the format's components but 1 in an
-  alpha the format lacks (vkd3d's `R8` and `R16` read `(0, 0, 0, 1)`), so
-  its w is masked by the texel being inside `resinfo_uint`'s size at that
-  lod (and layers) and its levels. In the Shadertoy profile `p.y`
+  check, the level checked before its size is queried. In the Shadertoy profile `p.y`
   counts from the bottom row of its level (`h - 1 - p.y` with `h` that
   level's height, as the image reports it). A shader that wants the edge
   texel instead clamps the coordinate itself: `texelFetch(s, clamp(p,
@@ -276,14 +270,12 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   set `channel_levels` to your GPU texture's `num_levels` for the CPU to
   match it (a texture made with `num_levels = 1` reads 0 on the GPU at
   every lod above 0, where the full chain calls the sampler).
-  `tools/gpu_parity` and `tools/d3d12_parity`'s `bound_fetch` check it on
+  `tools/gpu_parity`'s `bound_fetch` checks it on
   every format, with SDL's default sampler (whose `max_lod` 0 pinned a
   sampled texelFetch to level 0), `max_lod` 1000 wrapping and clamped, and
   a 16x anisotropic sampler with a lod bias of 3: the texel inside, `(0,
-  0, 0, 0)` bit for bit outside; `d3d12_parity`'s `bound_fetch_layers` the
-  same through arrays of every format, layers out of range included (where
-  `R8` and `R16` would read alpha 1); and both tools'
-  `testdata/st_texel_fetch_levels.glsl` the Shadertoy flip at every level
+  0, 0, 0)` bit for bit outside; and
+  `testdata/st_texel_fetch_levels.glsl` tests the Shadertoy flip at every level
   of a non-square 48 x 20 image with 4 of its 6 levels, which the CPU gets
   as `channel_levels` 4.
 - **Storage buffers:** in vertex and fragment shaders, read-only, GLSL ES
@@ -311,9 +303,9 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   `[[buffer(2)]]`, and early return on `discard_fragment()` so nothing runs
   after `discard`). Derivatives after a non-uniform `discard` are undefined on
   the GPU, matching GLSL. Vertex-stage `in` attributes (use `gl_VertexID` /
-  `gl_InstanceID`), `Options.taps`, `Options.num_work_groups_uniform`
-  (`gl_NumWorkGroups` is built in natively on Vulkan 1.3 and Metal 3.0), and
-  DXBC are rejected under `.Oplat`.
+  `gl_InstanceID`), `Options.taps`, and `Options.num_work_groups_uniform`
+  (`gl_NumWorkGroups` is built in natively on Vulkan 1.3 and Metal 3.0)
+  are rejected under `.Oplat`.
   GLSL shaders declare `push Name { ... } inst;` (optional instance name) with
   value fields (32-bit scalars/vectors, `mat2`, `mat3`, `mat4`, structs of
   those, and fixed arrays of those including square matrices), buffer pointer
@@ -453,8 +445,8 @@ Shadertoy profiles) compiles a GLSL ES 3.1 compute shader:
   `gl_WorkGroupSize` (`const uvec3`, usable in constant expressions and
   array sizes). With `Options.num_work_groups_uniform`, `gl_NumWorkGroups`
   is a `uvec3` in the uniform block on the GPU, at
-  `Module.num_work_groups_offset` (for Direct3D 12, which has no group
-  count; see DXBC below), and still the dispatch's `groups` on the CPU.
+  `Module.num_work_groups_offset` (for hosts that pass the group count in
+  the uniform block), and still the dispatch's `groups` on the CPU.
 - **Storage buffers and binding order:** `std430` storage buffers may be
   `readonly`, read-write (unqualified) or `writeonly` (`readonly` and
   `writeonly` together is diagnosed; reads from `writeonly` and writes to
@@ -660,88 +652,6 @@ four channels (the rows above); GLSL shaders have 16 (`SAMPLER_COUNT`).
   `[[buffer(0)]]` when present, then read-only storage buffers (`const
   device uint*`) followed by read-write / `writeonly` storage buffers
   (`device uint*`) starting at `[[buffer(num_uniform_buffers)]]`.
-- **DXBC** (`Module.dxbc`, SDL_GPU's `DXBC` format: a container with
-  ISGN, OSGN and an SM5.1 SHEX chunk, signed with the DXBC checksum, and
-  SFI0 when a compute shader uses UAV registers past `u7`; entry `main`,
-  profiles `vs_5_1`, `ps_5_1` and `cs_5_1`; emitted only with
-  `Options.dxbc`): SDL_GPU's D3D12 registers. Vertex
-  shaders: channel n at `t[n]` and `s[n]` in space 0, storage buffer i at
-  `t[num_samplers + i]` (a `ByteAddressBuffer`), the uniform block at
-  `b0` in space 1. Fragment shaders: the same in space 2, the block in
-  space 3. A stage variable at location N is `TEXCOORD`N in register N
-  (SDL_GPU's vertex semantics), so a vertex shader's outputs and a
-  fragment shader's inputs agree by register whichever a stage reads;
-  `SV_Position` takes register 16 (after the 16 locations), as do a vertex
-  shader's `SV_VertexID` input, `SV_InstanceID` 17 (on VS inputs), and `SV_IsFrontFace` 17 (on PS inputs); colour target N
-  is `SV_Target`N and `gl_SampleMask[0]` `SV_Coverage` (`oMask`).
-  `gl_FragCoord.w` is `1 / SV_Position.w` (D3D gives the clip w). D3D's
-  `SV_VertexID` leaves out the draw's first vertex (`StartVertexLocation`,
-  and `BaseVertexLocation` of an indexed draw) and `SV_InstanceID` leaves out
-  its first instance (`StartInstanceLocation`), so on D3D12 `gl_VertexID`
-  and `gl_InstanceID` are 0 at the draw's first vertex and instance, where
-  Vulkan and Metal (and `Run_Options.first_vertex` and `Run_Options.instance`
-  on the CPU) count SDL's `first_vertex` and `first_instance` in
-  (a host that batches draws passes its base in a uniform instead).
-  Every function is inlined (vkd3d takes no DXBC subroutines); every loop
-  has one shape (a first-pass flag runs a for's step and a do-while's
-  test at the top, so `continue` is a bare continue); `discard` ends the
-  invocation (`ret` after it, as SPIR-V's `OpKill`); integer division and
-  remainder follow the CPU's rules (`x / 0` and `x % 0` are 0); run-time
-  indexes are clamped as on the CPU, and a storage buffer read loads only
-  the words it reads, at element * stride + offset in 32-bit words (0 past
-  the buffer's end, as on the CPU). The emitter's tables live in the
-  temporary allocator; the container is the only allocation on the
-  module's.
-- **DXBC compute shaders** (`cs_5_1`, `dcl_thread_group` from
-  `local_size`): SDL_GPU's D3D12 compute registers (`SDL_gpu_d3d12.c`'s
-  compute root signature): channel n at `t[n]` and `s[n]` in space 0,
-  read-only storage images at `t[num_samplers + i]` and read-only storage
-  buffers after them, in space 0; read-write and `writeonly` storage images
-  at `u[i]`, read-write and `writeonly` storage buffers after them, in space
-  1; the uniform block at `b0` in space 2. `gl_GlobalInvocationID`,
-  `gl_WorkGroupID`, `gl_LocalInvocationID` and `gl_LocalInvocationIndex`
-  are `SV_DispatchThreadID`, `SV_GroupID`, `SV_GroupThreadID` and
-  `SV_GroupIndex`. Direct3D has no `gl_NumWorkGroups`, and SDL_GPU passes
-  no group count, so reading it is the error `Dxbc_Num_Work_Groups` unless
-  the shader is compiled with `Options.num_work_groups_uniform`: then in
-  every GPU backend (SPIR-V, MSL and DXBC, so one block layout serves them
-  all) `gl_NumWorkGroups` is a `uvec3` the checker adds to the block after
-  the shader's own uniforms, under an internal name no shader can declare
-  (so a uniform of the shader's never meets it; it is not in
-  `Module.uniforms`, which lists the shader's own); the host writes the
-  dispatch's group count there as three u32s, at
-  `Module.num_work_groups_offset` (-1 when the shader does not read it),
-  while the CPU (`run_compute`) keeps reading its `groups`, which it knows.
-  A `local_size_z` over Direct3D's 64 is
-  `Dxbc_Local_Size_Z`, more than 64 UAV registers (writable images and
-  buffers) `Dxbc_Too_Many_Uavs` and more than 128 SRV registers (samplers,
-  read-only images and buffers) `Dxbc_Too_Many_Srvs`, each with the count
-  and the limit. Storage buffers are raw views (read-only ones
-  SRVs, the others UAVs) with the CPU's rules: word element * stride +
-  offset in 32 bits, reads past the end 0, a write past it dropped word by
-  word (a vector or struct straddling the end keeps its words inside),
-  atomics past it dropped and returning 0 (D3D leaves their value
-  undefined, so it is masked by the buffer's size). Read-only images are
-  typed SRVs read with `ld`, read-write and `writeonly` ones typed UAVs
-  (`ld_uav_typed` only on the read-write `r32f`, `r32ui` and `r32i` that
-  GLSL ES 3.10 allows, which every D3D12 device loads, so no feature flag
-  is needed); out of bounds a load gives 0 in every component (a single
-  channel format's w too, as on the CPU; D3D would give 1) and a store
-  writes nothing. Shared variables are packed into one `g0` as the CPU lays
-  them out, their run-time indexes clamped as on the CPU. Barriers map to
-  `sync` as the SPIR-V backend's scopes and semantics say: `barrier()` is
-  `sync_g_t`, `memoryBarrier()` `sync_uglobal_g`, `memoryBarrierShared()`
-  `sync_g`, `memoryBarrierBuffer()` and `memoryBarrierImage()`
-  `sync_uglobal`, `groupMemoryBarrier()` `sync_ugroup_g`; a device-scope
-  fence orders only UAVs declared globally coherent, so the raw UAVs are
-  `_glc` when the shader calls `memoryBarrier()` or `memoryBarrierBuffer()`,
-  the typed ones when it calls `memoryBarrier()` or `memoryBarrierImage()`
-  (and only then, keeping the other shaders' caches). Every atomic is
-  the immediate form (`imm_atomic_*`, `imm_atomic_cmp_exch` for
-  `atomicCompSwap`), its operands evaluated left to right after its
-  target. `rgba16f` stores round toward zero on D3D (its rule for float
-  conversions) where the CPU rounds to nearest: they can differ by one
-  half-float ulp.
 - **Layer vertex shader** (`LAYER_VERTEX_GLSL`, the source of
   `testdata/layer.vert`, which a host compiles once like any vertex
   shader: `compile(LAYER_VERTEX_GLSL, {profile = .Glsl, stage =
@@ -1173,8 +1083,8 @@ it makes the others, and `built_levels` lists and skips them.
   engines (as GPU compilers fold small whole powers), cheaper than
   `exp2(y * log2(x))` and within 2.61 ulp, inside the 3 ulp Vulkan allows
   `pow` at the least. GLSL leaves `pow` of a negative
-  `x` undefined, and GPUs differ (`exp2(y * log2(x))` is NaN on D3D12's
-  WARP), but with such an exponent a negative `x` is the product
+  `x` undefined, and GPUs differ (`exp2(y * log2(x))` can be NaN),
+  but with such an exponent a negative `x` is the product
   everywhere (`pow(-0.5, 2.0)` is 0.25 and `pow(-0.5, 3.0)` -0.125); for
   any other exponent it follows C99 on the CPU and may be NaN on a GPU. A NaN's sign and payload depend on the
   CPU (x86 makes `0xffc00000`, arm64 `0x7fc00000`) and on the operand
@@ -1249,13 +1159,12 @@ indexed by id, a frame stack for rescans, flat tokens out) -> `parser.odin`
 `inputs.odin` and `builtins.odin` tables, the Shadertoy entry adapter in
 `shadertoy.odin`, the stage entry and interface in `stage.odin`, both
 built with `nodes.odin`) ->
-`spirv.odin` / `spirv_emit.odin`, `msl.odin`, `dxbc.odin` / `dxbc_emit.odin`
+`spirv.odin` / `spirv_emit.odin`, `msl.odin`
 and `vm.odin` / `vm_run.odin` / `vm_jit.odin`.
 `errors.odin` holds the error codes and their text. `switch` reaches each
 backend natively: SPIR-V as `OpSwitch` (fallthrough as the following
 labels' code, since structured SPIR-V only falls into the next operand),
-MSL as `switch`, DXBC as `switch` with each case's code from its label
-to the end (no case falls into another), the interpreter under masks.
+MSL as `switch`, and the interpreter under masks.
 
 `program.odin` builds multipass programs on these pieces: one
 `Preprocessor` runs Common, marks its macro table and resets to the mark
@@ -1270,14 +1179,10 @@ and emitted like a single compile.
 odin test . -vet -strict-style                      # SkSL, GLSL/Shadertoy, the preprocessor, diagnostics,
                                                     # built-ins on the CPU, control flow and switch, discard,
                                                     # uniforms, children and channels, programs, corpus
-                                                    # (+ spirv-val, and vkd3d for DXBC, when installed)
+                                                    # (+ spirv-val when installed)
 odin test . -vet -strict-style -define:OKSL_JIT=false # force the portable interpreter
 odin run tools/gpu_parity -collection:oplat=/path/to/oplat-v0.1.7 -- out_dir # oplat:gpu (pinned v0.1.7, c2f49a6; Layout.Oplat) vs CPU VM on testdata/
-odin run tools/d3d12_parity -- out_dir              # the same checks (compute too) with the DXBC through Direct3D 12 on vkd3d (Linux)
-                                                    # or on WARP under the debug layer and GPU-based validation (Windows;
-                                                    # -hardware: the first hardware adapter), and the DXBC emitter's
-                                                    # own cases (tools/parity: the shared CPU side)
-odin run tools/okslc -- a.sksl b.glsl ...           # compile (by extension: SOURCE_EXTENSIONS); -o prefix writes .spv / .metal / .dxbc
+odin run tools/okslc -- a.sksl b.glsl ...           # compile (by extension: SOURCE_EXTENSIONS); -o prefix writes .spv and .metal
 odin run tools/okslc -- --oplat --odin-asserts a.frag # Layout.Oplat compile + Odin offset_of/size_of/align_of #asserts
 odin run tools/cpu_render -- shader.sksl out.png    # CPU render
 odin run tools/golden -- snapshot ref                # before a refactor: ~95k generated cases + every shader
@@ -1313,13 +1218,6 @@ macros, `texture` / `texelFetch` / `textureSize`, `switch` and `discard`.
 - **MSL is compiled only on macOS:** Metal has no Linux compiler, so on
   Linux the emitter is checked textually; on macOS `tools/gpu_parity` runs
   the MSL through `oplat`'s `gpu/` Metal backend against the CPU VM.
-- **DXBC, not DXIL:** Direct3D 12 takes the shaders as DXBC (SM5.1); a
-  compute shader reading `gl_NumWorkGroups` needs the count in a uniform
-  (`Options.num_work_groups_uniform`). The DXBC is checked with vkd3d (Wine's D3D12 over Vulkan:
-  `vkd3d-dxbc`, `vkd3d-compiler` and `tools/d3d12_parity`) and on
-  Windows' own runtime with WARP, its software device, under the debug
-  layer and GPU-based validation (`tools/d3d12_parity`), not yet on
-  vendor drivers.
 - **Not supported:** struct uniforms, arrays of arrays,
   `colorFilter` / `blender` children; in GLSL, cubemap and 3D samplers,
   arrays of samplers and Shadertoy's keyboard, sound and webcam inputs. Children

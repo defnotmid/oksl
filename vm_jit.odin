@@ -73,8 +73,8 @@ Jit_Ctx :: struct #align(16) {
 	// storage images (Run_Options.images).
 	shared:   [^]u32,
 	imgs:     [IMAGE_COUNT]Jit_Img,
-	// arm64's in-block math helper's result (jit_help_math_a64), read back
-	// with one ldp of two q registers.
+	// In-block math helper's result (jit_help_math), read back into the
+	// destination register (x86-64 vmovups, arm64 ldp of two q registers).
 	math_out: Jit_Floats_Q,
 }
 
@@ -839,6 +839,15 @@ jit_help_atomic_shared :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_b
 jit_help_atomic_buf :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_bounds_check {
 	words := ctx.opts.buffers[in_.d] if int(in_.d) < len(ctx.opts.buffers) else nil
 	atomic_buf_lanes(ctx.slots, words, in_^, exec)
+}
+
+// Component i of a vm_math.odin built-in (F_Fn1, F_Fn2), through the
+// interpreter's math_8, into ctx.math_out (x86-64 emit_math_call and arm64
+// a_math_call). Scalar/pointer arguments and void return keep the C ABI
+// independent of build-level target features.
+@(private, enable_target_feature = JIT_FEATURE)
+jit_help_math :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, i: i32) #no_bounds_check {
+	math_8(in_.op, Builtin(in_.k), &ctx.slots[in_.a + i], &ctx.slots[in_.b + i], (^[8]u32)(&ctx.math_out))
 }
 
 // ---- IR lowering, shared ----------------------------------------------------------------
@@ -1742,9 +1751,7 @@ jit_runner_run :: proc(p: ^Program, uniforms: []u8, width, height: int, opts: Ru
 	jit_validate_run(p, out_x, out_y, out_stride, start_x, start_y, end_x, end_y, out, stride, targets)
 	opts_local := opts
 	ctx := jit_begin(p, scratch, uniforms, &opts_local)
-	when JIT_A64 {
-		assert(uintptr(&ctx.math_out) % 16 == 0)
-	}
+	assert(uintptr(&ctx.math_out) % 16 == 0)
 	slots := ctx.slots
 	masks := ctx.masks
 	body_fn := Jit_Fn(p.jit_body)
@@ -1874,9 +1881,7 @@ jit_run_vertex :: proc(p: ^Program, uniforms: []u8, attributes: []Attribute, cou
 	jit_validate_vertex(p, count, position, varyings)
 	opts_local := opts
 	ctx := jit_begin(p, scratch, uniforms, &opts_local)
-	when JIT_A64 {
-		assert(uintptr(&ctx.math_out) % 16 == 0)
-	}
+	assert(uintptr(&ctx.math_out) % 16 == 0)
 	slots := ctx.slots
 	masks := ctx.masks
 	body_fn := Jit_Fn(p.jit_body)
@@ -2095,9 +2100,7 @@ jit_run_fragment :: proc(p: ^Program, uniforms: []u8, quads: Fragment_Quads, tar
 	jit_validate_fragment(p, meta, quads, targets, shaded, sample_masks)
 	opts_local := opts
 	ctx := jit_begin(p, scratch, uniforms, &opts_local)
-	when JIT_A64 {
-		assert(uintptr(&ctx.math_out) % 16 == 0)
-	}
+	assert(uintptr(&ctx.math_out) % 16 == 0)
 	slots := ctx.slots
 	masks := ctx.masks
 	body_fn := Jit_Fn(p.jit_body)
@@ -2302,9 +2305,7 @@ jit_run_fragment :: proc(p: ^Program, uniforms: []u8, quads: Fragment_Quads, tar
 jit_run_compute :: proc(p: ^Program, uniforms: []u8, groups: [3]int, start, end: int, scratch: ^Scratch, opts: Run_Options) #no_bounds_check {
 	opts_local := opts
 	ctx := jit_begin(p, scratch, uniforms, &opts_local)
-	when JIT_A64 {
-		assert(uintptr(&ctx.math_out) % 16 == 0)
-	}
+	assert(uintptr(&ctx.math_out) % 16 == 0)
 	slots := ctx.slots
 	masks := ctx.masks
 	body_fn := Jit_Fn(p.jit_body)

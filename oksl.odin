@@ -1,4 +1,4 @@
-// oksl compiles shaders to SPIR-V, MSL and DXBC for SDL_GPU, and to a program the
+// oksl compiles shaders to SPIR-V and MSL for SDL_GPU, and to a program the
 // CPU interpreter runs, with no external compiler. One front end (lexer,
 // preprocessor, parser, checker) takes three kinds of source: SkSL (Skia
 // runtime effects, `half4 main(float2 coord)`), Shadertoy's GLSL ES 3
@@ -37,16 +37,10 @@ Options :: struct {
 	no_spirv: bool,
 	no_msl:   bool,
 	no_cpu:   bool,
-	// Also emit DXBC (Module.dxbc) for Direct3D 12; what D3D12 lacks is an
-	// error (gl_NumWorkGroups without num_work_groups_uniform:
-	// Dxbc_Num_Work_Groups; local_size_z over 64: Dxbc_Local_Size_Z; more
-	// than 64 UAVs or 128 SRVs: Dxbc_Too_Many_Uavs, Dxbc_Too_Many_Srvs).
-	dxbc:     bool,
 	// Compute: gl_NumWorkGroups is a uvec3 the checker adds to the uniform
-	// block, read by SPIR-V, MSL and DXBC, for hosts that dispatch through
-	// APIs without a group count (Direct3D 12 has no system value for it and
-	// SDL_GPU passes none): write the dispatch's group count as three u32s
-	// at Module.num_work_groups_offset. The CPU reads run_compute's
+	// block, read by SPIR-V and MSL, for hosts that pass the dispatch's
+	// group count in the uniform block: write the dispatch's group count as
+	// three u32s at Module.num_work_groups_offset. The CPU reads run_compute's
 	// `groups`, which it knows, whatever the block holds.
 	num_work_groups_uniform: bool,
 	// Vertex shaders: runs of main for other environments, each giving the
@@ -167,9 +161,6 @@ Module :: struct {
 	spirv:         []u32,
 	// Metal source; entry point MSL_ENTRY.
 	msl:           string,
-	// A DXBC container (Shader Model 5.1: vs_5_1, ps_5_1 or cs_5_1) for Direct3D
-	// 12, when Options.dxbc asks for it; entry point DXBC_ENTRY.
-	dxbc:          []u8,
 	// The uniforms of the block's first environment (the shader's own;
 	// not Options.num_work_groups_uniform's).
 	uniforms:      []Uniform_Info,
@@ -231,7 +222,6 @@ Module :: struct {
 
 SPIRV_ENTRY :: "main"
 MSL_ENTRY :: "oksl_main"
-DXBC_ENTRY :: "main"
 
 // Compiles `source` as `options.profile` (SkSL by default). On failure
 // `errors` lists every problem found (with line:column) and the module is
@@ -257,10 +247,6 @@ module_front :: proc(source: string, options: Options, src, prelude_src: Source)
 	unit_init(u, options.profile, context.allocator, buffer_pass = options.unclamped, stage = options.stage, taps = options.taps, num_groups_uniform = options.num_work_groups_uniform, layout = options.layout)
 	if options.stage not_in PROFILE_RULES[options.profile].stages {
 		append(&u.errors, Error{pos = {line = 1, col = 1, src = src}, code = .Stage_Unsupported, a = PROFILE_NAMES[options.profile], b = STAGE_NAMES[options.stage]})
-		return u, nil, false
-	}
-	if options.dxbc && options.layout == .Oplat {
-		append(&u.errors, Error{pos = {line = 1, col = 1, src = src}, code = .Oplat_Dxbc})
 		return u, nil, false
 	}
 	if len(options.taps) > 0 && options.stage != .Vertex {
@@ -323,9 +309,6 @@ tokens_valid :: proc(toks: []Token, errors: ^[dynamic]Error) -> bool {
 @(private)
 module_build :: proc(m: ^Module, u: ^Unit, toks: []Token, options: Options) -> bool {
 	checked := module_check(u, toks) or_return
-	if options.dxbc && !dxbc_supported(u, &checked) {
-		return false
-	}
 	module_emit(m, u, &checked, options)
 	return true
 }
@@ -533,9 +516,6 @@ module_emit :: proc(m: ^Module, u: ^Unit, c: ^Checked, options: Options) {
 	}
 	if !options.no_msl {
 		m.msl = emit_msl(u, c)
-	}
-	if options.dxbc {
-		m.dxbc = emit_dxbc(u, c)
 	}
 	m.profile = u.profile
 	m.stage = u.stage

@@ -13,7 +13,7 @@ concurrency:
 
 env:
   # The Odin nightly oksl is developed against (same pin as onimite).
-  ODIN_VERSION: dev-2026-11a
+  ODIN_VERSION: dev-2026-12
 
 # The library imports no sibling repositories and no vendor C libraries. The tests
 # cover the compiler and the CPU VM; tools/gpu_parity imports oplat:gpu
