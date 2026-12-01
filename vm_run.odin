@@ -78,6 +78,10 @@ Run_Options :: struct {
 	// The storage images for run_compute, in SDL_GPU binding order
 	// (Module.storage_images: read-only first, then read-write/writeonly), or
 	// the storage-image table indexed by (handle & 0xFFFF) under Layout.Oplat.
+	// Under Layout.Oplat, an out-of-range handle index, empty image
+	// (`width == 0 && height == 0 && len(data) == 0`), or entry whose format
+	// differs from the field's declared format resolves as unbound (`imageLoad`
+	// reads 0, `imageStore` is dropped, `imageSize` gives `0x0`).
 	// Out-of-bounds loads read 0 and out-of-bounds stores are dropped.
 	images:         []Storage_Image,
 	// Optional 2D images bound to sampled channels, indexed by channel
@@ -1005,7 +1009,7 @@ resolve_run_buffers :: proc(p: ^Program, uniforms: []u8, scratch: ^Scratch, opts
 				idx := int(h & 0xFFFF)
 				if idx < len(opts.images) {
 					cand := opts.images[idx]
-					if !(cand.width == 0 && cand.height == 0 && len(cand.data) == 0) {
+					if !(cand.width == 0 && cand.height == 0 && len(cand.data) == 0) && cand.format == im_bind.format {
 						resolved = cand
 					}
 				}

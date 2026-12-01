@@ -3698,15 +3698,14 @@ void main() {}`,
 		destroy(m)
 	}
 
-	// Non-rgba8 storage image formats are rejected under Layout.Oplat, while remaining accepted under Layout.Sdl_Gpu.
+	// Storage image formats other than rgba8 and rgba16f are rejected under Layout.Oplat, while remaining accepted under Layout.Sdl_Gpu.
 	Fmt_Case :: struct {
 		fmt_name:  string,
 		qual:      string,
 		img_type:  string,
 		sdl_qual:  string,
 	}
-	non_rgba8 := []Fmt_Case{
-		{"rgba16f", "writeonly ", "image2D", "writeonly "},
+	bad_oplat_fmts := []Fmt_Case{
 		{"rgba32f", "writeonly ", "image2D", "writeonly "},
 		{"r32f", "writeonly ", "image2D", "writeonly "},
 		{"r32f", "", "image2D", ""},
@@ -3715,14 +3714,14 @@ void main() {}`,
 		{"r32i", "writeonly ", "iimage2D", "writeonly "},
 		{"r32i", "", "iimage2D", ""},
 	}
-	for fc in non_rgba8 {
+	for fc in bad_oplat_fmts {
 		op_src := fmt.tprintf("#version 310 es\nlayout(local_size_x = 1) in;\npush P {{ layout(%s) %s%s bad_im; }} p;\nvoid main() {{}}\n", fc.fmt_name, fc.qual, fc.img_type)
 		mo, oerrs, ook := compile(op_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
 		testing.expectf(t, !ook && len(oerrs) == 1 && oerrs[0].code == .Oplat_Image_Format && oerrs[0].name == "bad_im" && oerrs[0].a == fc.fmt_name,
 			"%s (%s) under Oplat: got ok=%v errs=%s", fc.fmt_name, fc.qual, ook, format_errors(oerrs, context.temp_allocator))
 		if len(oerrs) > 0 {
 			msg := error_message(oerrs[0], context.temp_allocator)
-			testing.expectf(t, strings.contains(msg, "oplat") && strings.contains(msg, "rgba8"), "bad message: %q", msg)
+			testing.expectf(t, strings.contains(msg, "oplat") && strings.contains(msg, "rgba8") && strings.contains(msg, "rgba16f"), "bad message: %q", msg)
 		}
 		destroy(mo)
 
@@ -4815,18 +4814,16 @@ void main() {
 
 when !ODIN_DISABLE_ASSERT {
 	@(test)
-	test_oplat_rung4_image_format_mismatch :: proc(t: ^testing.T) {
+	test_sdl_gpu_image_format_mismatch :: proc(t: ^testing.T) {
 		p := Program{
 			stage         = .Compute,
-			layout        = .Oplat,
+			layout        = .Sdl_Gpu,
 			image_formats = {.Rgba8},
-			oplat_images  = {{offset = 0, format = .Rgba8}},
 		}
-		scratch := Scratch{resolved_imgs = make([dynamic]Storage_Image, context.temp_allocator)}
+		scratch := Scratch{}
 		buf: [16]u8
-		push := u32(0)
 		testing.expect_assert_message(t, "oksl: Storage_Image.format does not match shader declaration")
-		run_compute(&p, slice.bytes_from_ptr(&push, 4), {1, 1, 1}, &scratch, {
+		run_compute(&p, nil, {1, 1, 1}, &scratch, {
 			images = {{data = buf[:], width = 2, height = 2, format = .R32f}},
 		})
 	}
@@ -8054,4 +8051,397 @@ void main() { c = texelFetch(u.box[0].tex, ivec2(0), 0); }`
 		testing.expect_value(t, out_j[0], tc.want_r)
 		testing.expect_value(t, out_j[1], tc.want_g)
 	}
+}
+
+@(test)
+test_oplat_storage_rgba16f :: proc(t: ^testing.T) {
+	src := `#version 310 es
+layout(local_size_x = 4, local_size_y = 2) in;
+push P {
+	layout(rgba16f) writeonly image2D dst_wo;
+	layout(rgba16f) image2D dst_rw;
+	ivec2* sizes;
+} p;
+void main() {
+	ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+	if (xy.x == 0 && xy.y == 0) {
+		p.sizes[0] = imageSize(p.dst_wo);
+		p.sizes[1] = imageSize(p.dst_rw);
+	}
+	ivec2 sz = imageSize(p.dst_rw);
+	if (xy.x < sz.x && xy.y < sz.y) {
+		vec4 prev = imageLoad(p.dst_rw, xy);
+		vec4 next = prev * 2.0 + vec4(float(xy.x) * 0.5, -float(xy.y) * 1.25, 42.5, -0.5);
+		imageStore(p.dst_rw, xy, next);
+		imageStore(p.dst_wo, xy, next + vec4(1.0));
+	}
+	// Out-of-bounds read returns 0 and write is dropped.
+	vec4 oob = imageLoad(p.dst_rw, ivec2(-1, sz.y));
+	imageStore(p.dst_wo, ivec2(sz.x, 0), vec4(99.0));
+	if (xy.x == 0 && xy.y == 0) {
+		p.sizes[2] = ivec2(int(oob.x * 100.0 + oob.w * 100.0), 7);
+	}
+}`
+	m, errs, ok := compile(src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, ok, "rgba16f compile: %s", format_errors(errs, context.temp_allocator))
+	defer destroy(m)
+	if !ok {
+		return
+	}
+	expect_spirv_v13(t, "oplat_storage_rgba16f", m.spirv)
+	testing.expect(t, strings.contains(m.msl, "img2d_w"), "expected img2d_w in MSL")
+	testing.expect(t, strings.contains(m.msl, "img2d_rw"), "expected img2d_rw in MSL")
+	testing.expect(t, !strings.contains(m.msl, "oksl_fence(texture2d_array"), "unexpected texture2d_array fence in 2D shader")
+
+	Spv_Binding1_Var :: struct {
+		spv_fmt:      u32,
+		non_readable: bool,
+	}
+	collect_binding1_vars :: proc(spv: []u32, allocator := context.temp_allocator) -> []Spv_Binding1_Var {
+		Var_Entry :: struct {
+			id, ptr_type: u32,
+		}
+		img_fmt := make(map[u32]u32, context.temp_allocator)
+		arr_elem := make(map[u32]u32, context.temp_allocator)
+		ptr_elem := make(map[u32]u32, context.temp_allocator)
+		has_set0 := make(map[u32]bool, context.temp_allocator)
+		has_bind1 := make(map[u32]bool, context.temp_allocator)
+		non_read := make(map[u32]bool, context.temp_allocator)
+		vars := make([dynamic]Var_Entry, context.temp_allocator)
+		for idx := 5; idx < len(spv); {
+			wc := int(spv[idx] >> 16)
+			op := Op(spv[idx] & 0xffff)
+			if wc <= 0 || idx + wc > len(spv) {
+				break
+			}
+			#partial switch op {
+			case .Decorate:
+				if wc >= 3 {
+					target, dec := spv[idx + 1], spv[idx + 2]
+					if dec == DEC_DESCRIPTOR_SET && wc >= 4 && spv[idx + 3] == 0 {
+						has_set0[target] = true
+					} else if dec == DEC_BINDING && wc >= 4 && spv[idx + 3] == 1 {
+						has_bind1[target] = true
+					} else if dec == DEC_NON_READABLE {
+						non_read[target] = true
+					}
+				}
+			case .Type_Image:
+				if wc >= 9 {
+					img_fmt[spv[idx + 1]] = spv[idx + 8]
+				}
+			case .Type_Runtime_Array:
+				if wc >= 3 {
+					arr_elem[spv[idx + 1]] = spv[idx + 2]
+				}
+			case .Type_Pointer:
+				if wc >= 4 {
+					ptr_elem[spv[idx + 1]] = spv[idx + 3]
+				}
+			case .Variable:
+				if wc >= 4 && spv[idx + 3] == SC_UNIFORM_CONSTANT {
+					append(&vars, Var_Entry{id = spv[idx + 2], ptr_type = spv[idx + 1]})
+				}
+			}
+			idx += wc
+		}
+		out := make([dynamic]Spv_Binding1_Var, allocator)
+		for v in vars {
+			if has_set0[v.id] && has_bind1[v.id] {
+				append(&out, Spv_Binding1_Var{
+					spv_fmt      = img_fmt[arr_elem[ptr_elem[v.ptr_type]]],
+					non_readable = non_read[v.id],
+				})
+			}
+		}
+		return out[:]
+	}
+
+	// Verify set 0 binding 1 declares two Rgba16f (format 2) OpTypeImage aliases: writeonly (NonReadable) and read-write.
+	vars_m := collect_binding1_vars(m.spirv)
+	testing.expect_value(t, len(vars_m), 2)
+	saw_wo16, saw_rw16 := false, false
+	for v in vars_m {
+		testing.expect_value(t, v.spv_fmt, u32(2))
+		if v.non_readable {
+			saw_wo16 = true
+		} else {
+			saw_rw16 = true
+		}
+	}
+	testing.expect(t, saw_wo16 && saw_rw16, "expected both NonReadable and read-write Rgba16f binding-1 variables")
+	W, H :: 4, 2
+	Push_Data :: struct {
+		dst_wo, dst_rw: u32,
+		sizes:          u64,
+	}
+	pd := Push_Data{dst_wo = 0, dst_rw = 1, sizes = 0x2000}
+	push_bytes := slice.bytes_from_ptr(&pd, size_of(pd))
+
+	init_half := proc(vals: []f32, allocator := context.temp_allocator) -> []u8 {
+		u16s := make([]u16, len(vals), allocator)
+		for v, i in vals {
+			u16s[i] = f32_to_f16(v)
+		}
+		return slice.to_bytes(u16s)
+	}
+	read_half4 :: proc(data: []u8, stride, x, y: int) -> [4]f32 {
+		rs := stride if stride != 0 else 4 * 8
+		off := y * rs + x * 8
+		out: [4]f32
+		for c in 0 ..< 4 {
+			hv := u16(data[off + c * 2]) | (u16(data[off + c * 2 + 1]) << 8)
+			out[c] = f16_to_f32(hv)
+		}
+		return out
+	}
+
+	rw_init := make([]f32, W * H * 4, context.temp_allocator)
+	for i in 0 ..< W * H {
+		rw_init[i * 4 + 0] = -1.25 + f32(i) * 0.25
+		rw_init[i * 4 + 1] = 3.5
+		rw_init[i * 4 + 2] = -0.5
+		rw_init[i * 4 + 3] = 1.0
+	}
+
+	wo_j := make([]u32, (W * H * 8) / 4, context.temp_allocator)
+	wo_i := make([]u32, (W * H * 8) / 4, context.temp_allocator)
+	rw_j := init_half(rw_init)
+	rw_i := init_half(rw_init)
+	sizes_j := make([][2]i32, 3, context.temp_allocator)
+	sizes_i := make([][2]i32, 3, context.temp_allocator)
+
+	scratch: Scratch
+	defer scratch_destroy(&scratch)
+	p_int := m.program
+	p_int.jit_body, p_int.jit_init = nil, nil
+
+	run_compute(&m.program, push_bytes, {1, 1, 1}, &scratch, {
+		spans  = {{base = pd.sizes, bytes = slice.to_bytes(sizes_j)}},
+		images = {
+			0 = {data = slice.to_bytes(wo_j), width = W, height = H, format = .Rgba16f},
+			1 = {data = rw_j, width = W, height = H, format = .Rgba16f},
+		},
+	})
+	run_compute(&p_int, push_bytes, {1, 1, 1}, &scratch, {
+		spans  = {{base = pd.sizes, bytes = slice.to_bytes(sizes_i)}},
+		images = {
+			0 = {data = slice.to_bytes(wo_i), width = W, height = H, format = .Rgba16f},
+			1 = {data = rw_i, width = W, height = H, format = .Rgba16f},
+		},
+	})
+
+	testing.expect(t, slice.equal(wo_j, wo_i), "rgba16f wo JIT != interp")
+	testing.expect(t, slice.equal(rw_j, rw_i), "rgba16f rw JIT != interp")
+	testing.expect(t, slice.equal(sizes_j, sizes_i), "rgba16f sizes JIT != interp")
+	testing.expect_value(t, sizes_j[0], [2]i32{W, H})
+	testing.expect_value(t, sizes_j[1], [2]i32{W, H})
+	testing.expect_value(t, sizes_j[2], [2]i32{0, 7})
+
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			idx := y * W + x
+			p0 := [4]f32{rw_init[idx * 4 + 0], rw_init[idx * 4 + 1], rw_init[idx * 4 + 2], rw_init[idx * 4 + 3]}
+			want_rw := [4]f32{
+				p0[0] * 2 + f32(x) * 0.5,
+				p0[1] * 2 - f32(y) * 1.25,
+				p0[2] * 2 + 42.5,
+				p0[3] * 2 - 0.5,
+			}
+			got_rw := read_half4(rw_j, W * 8, x, y)
+			got_wo := read_half4(slice.to_bytes(wo_j), W * 8, x, y)
+			for c in 0 ..< 4 {
+				testing.expectf(t, got_rw[c] == want_rw[c], "(%d,%d)[%d] rw=%v want=%v", x, y, c, got_rw[c], want_rw[c])
+				testing.expectf(t, got_wo[c] == want_rw[c] + 1, "(%d,%d)[%d] wo=%v want=%v", x, y, c, got_wo[c], want_rw[c] + 1)
+			}
+		}
+	}
+
+	// Helper parameter format propagation with rgba16f, conflict rejection, and rgba8-only SPIR-V isolation.
+	helper_src := `#version 310 es
+layout(local_size_x = 1) in;
+push P { layout(rgba16f) writeonly image2D dst; } p;
+void write_texel(writeonly image2D im, ivec2 xy, vec4 v) { imageStore(im, xy, v); }
+void main() { write_texel(p.dst, ivec2(0), vec4(-1.5, 2.25, 0.5, 1.0)); }`
+	mh, herrs, hok := compile(helper_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, hok, "rgba16f helper compile: %s", format_errors(herrs, context.temp_allocator))
+	defer destroy(mh)
+	if hok {
+		expect_spirv_v13(t, "oplat_storage_rgba16f_helper", mh.spirv)
+		vars_h := collect_binding1_vars(mh.spirv)
+		testing.expect_value(t, len(vars_h), 1)
+		if len(vars_h) == 1 {
+			testing.expect_value(t, vars_h[0], Spv_Binding1_Var{spv_fmt = 2, non_readable = true})
+		}
+		buf_j := make([]u32, 2, context.temp_allocator)
+		buf_i := make([]u32, 2, context.temp_allocator)
+		p_hi := mh.program
+		p_hi.jit_body, p_hi.jit_init = nil, nil
+		hz := u32(0)
+		run_compute(&mh.program, slice.bytes_from_ptr(&hz, size_of(hz)), {1, 1, 1}, &scratch, {
+			images = {{data = slice.to_bytes(buf_j), width = 1, height = 1, format = .Rgba16f}},
+		})
+		run_compute(&p_hi, slice.bytes_from_ptr(&hz, size_of(hz)), {1, 1, 1}, &scratch, {
+			images = {{data = slice.to_bytes(buf_i), width = 1, height = 1, format = .Rgba16f}},
+		})
+		testing.expect(t, slice.equal(buf_j, buf_i), "rgba16f helper JIT != interp")
+		got := read_half4(slice.to_bytes(buf_j), 8, 0, 0)
+		testing.expectf(t, got == [4]f32{-1.5, 2.25, 0.5, 1.0}, "helper wrote %v", got)
+	}
+
+	conflict_src := `#version 310 es
+layout(local_size_x = 1) in;
+push P { layout(rgba8) writeonly image2D d8; layout(rgba16f) writeonly image2D d16; } p;
+void write_texel(writeonly image2D im, ivec2 xy, vec4 v) { imageStore(im, xy, v); }
+void main() { write_texel(p.d8, ivec2(0), vec4(1.0)); write_texel(p.d16, ivec2(0), vec4(1.0)); }`
+	mc, cerrs, cok := compile(conflict_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, !cok && has_error_code(cerrs, .Image_Param_Format), "mixed format helper should fail with Image_Param_Format: %s", format_errors(cerrs, context.temp_allocator))
+	destroy(mc)
+
+	// An rgba8-only module creates only the rgba8 SPIR-V table (Rgba16f format id 2 never appears in OpTypeImage).
+	r8_src := `#version 310 es
+layout(local_size_x = 1) in;
+push P { layout(rgba8) writeonly image2D dst; } p;
+void main() { imageStore(p.dst, ivec2(0), vec4(1.0)); }`
+	m8, _, ok8 := compile(r8_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	defer destroy(m8)
+	testing.expect(t, ok8, "rgba8-only compile")
+	if ok8 {
+		vars_8 := collect_binding1_vars(m8.spirv)
+		testing.expect_value(t, len(vars_8), 1)
+		if len(vars_8) == 1 {
+			testing.expect_value(t, vars_8[0], Spv_Binding1_Var{spv_fmt = 4, non_readable = true})
+		}
+	}
+
+	// Dual dst8/dst16 module passes spirv-val and declares one Rgba8 and one Rgba16f binding-1 variable.
+	dual_src := `#version 310 es
+layout(local_size_x = 1) in;
+push P {
+	layout(rgba8) writeonly image2D dst8;
+	layout(rgba16f) writeonly image2D dst16;
+	uint mode;
+} p;
+void main() {
+	ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+	if (p.mode == 0u) {
+		imageStore(p.dst8, xy, vec4(0.5, 0.25, 0.75, 1.0));
+	} else {
+		imageStore(p.dst16, xy, vec4(-2.0, 4.5, 0.25, 1.0));
+	}
+}`
+	md, errs_d, ok_d := compile(dual_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, ok_d, "dual compile: %s", format_errors(errs_d, context.temp_allocator))
+	defer destroy(md)
+	if !ok_d {
+		return
+	}
+	expect_spirv_v13(t, "oplat_storage_dual_mismatch", md.spirv)
+	vars_d := collect_binding1_vars(md.spirv)
+	testing.expect_value(t, len(vars_d), 2)
+	saw_d8, saw_d16 := false, false
+	for v in vars_d {
+		testing.expect(t, v.non_readable, "dual binding-1 aliases should be NonReadable")
+		if v.spv_fmt == 4 {
+			saw_d8 = true
+		} else if v.spv_fmt == 2 {
+			saw_d16 = true
+		}
+	}
+	testing.expect(t, saw_d8 && saw_d16, "dual shader must declare both Rgba8 and Rgba16f binding-1 aliases")
+	Dual_Push :: struct {
+		dst8, dst16, mode: u32,
+	}
+	p_dual_i := md.program
+	p_dual_i.jit_body, p_dual_i.jit_init = nil, nil
+
+	buf8_j := make([]u32, 4, context.temp_allocator)
+	buf8_i := make([]u32, 4, context.temp_allocator)
+	pd0 := Dual_Push{dst8 = 0, dst16 = 0, mode = 0}
+	run_compute(&md.program, slice.bytes_from_ptr(&pd0, size_of(pd0)), {2, 2, 1}, &scratch, {
+		images = {{data = slice.to_bytes(buf8_j), width = 2, height = 2, format = .Rgba8}},
+	})
+	run_compute(&p_dual_i, slice.bytes_from_ptr(&pd0, size_of(pd0)), {2, 2, 1}, &scratch, {
+		images = {{data = slice.to_bytes(buf8_i), width = 2, height = 2, format = .Rgba8}},
+	})
+	testing.expect(t, slice.equal(buf8_j, buf8_i), "dual mode 0 JIT != interp")
+	testing.expect_value(t, buf8_j[0], u32(0xFFBF_4080))
+
+	buf16_j := make([]u32, 8, context.temp_allocator)
+	buf16_i := make([]u32, 8, context.temp_allocator)
+	pd1 := Dual_Push{dst8 = 0, dst16 = 0, mode = 1}
+	run_compute(&md.program, slice.bytes_from_ptr(&pd1, size_of(pd1)), {2, 2, 1}, &scratch, {
+		images = {{data = slice.to_bytes(buf16_j), width = 2, height = 2, format = .Rgba16f}},
+	})
+	run_compute(&p_dual_i, slice.bytes_from_ptr(&pd1, size_of(pd1)), {2, 2, 1}, &scratch, {
+		images = {{data = slice.to_bytes(buf16_i), width = 2, height = 2, format = .Rgba16f}},
+	})
+	testing.expect(t, slice.equal(buf16_j, buf16_i), "dual mode 1 JIT != interp")
+	for y in 0 ..< 2 {
+		for x in 0 ..< 2 {
+			got := read_half4(slice.to_bytes(buf16_j), 16, x, y)
+			testing.expect_value(t, got, [4]f32{-2.0, 4.5, 0.25, 1.0})
+		}
+	}
+
+	// Active access to format-mismatched 2D slots reads (0,0,0,0), drops writes, and gives size (0,0).
+	active_src := `#version 310 es
+layout(local_size_x = 1) in;
+push P {
+	layout(rgba8) image2D im8;
+	layout(rgba16f) image2D im16;
+	ivec4* out_vals;
+} p;
+void main() {
+	ivec2 s8 = imageSize(p.im8);
+	ivec2 s16 = imageSize(p.im16);
+	vec4 r8 = imageLoad(p.im8, ivec2(0));
+	vec4 r16 = imageLoad(p.im16, ivec2(0));
+	imageStore(p.im8, ivec2(0), vec4(1.0));
+	imageStore(p.im16, ivec2(0), vec4(2.0));
+	p.out_vals[0] = ivec4(s8, int(dot(r8, vec4(1.0)) * 100.0), 11);
+	p.out_vals[1] = ivec4(s16, int(dot(r16, vec4(1.0)) * 100.0), 22);
+}`
+	ma, errs_a, ok_a := compile(active_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	testing.expectf(t, ok_a, "active mismatch compile: %s", format_errors(errs_a, context.temp_allocator))
+	defer destroy(ma)
+	if !ok_a {
+		return
+	}
+	Active_Push :: struct {
+		im8, im16: u32,
+		out_vals:  u64,
+	}
+	// Slot 0 holds rgba16f (mismatch on im8); slot 1 holds rgba8 (mismatch on im16).
+	img16 := make([]u32, 8, context.temp_allocator)
+	slice.fill(img16, u32(0x3C00_3C00))
+	img8 := make([]u32, 4, context.temp_allocator)
+	slice.fill(img8, u32(0x5566_7788))
+
+	ap := Active_Push{im8 = 0, im16 = 1, out_vals = 0x3000}
+	out_j := make([][4]i32, 2, context.temp_allocator)
+	out_i := make([][4]i32, 2, context.temp_allocator)
+	p_act_i := ma.program
+	p_act_i.jit_body, p_act_i.jit_init = nil, nil
+
+	run_compute(&ma.program, slice.bytes_from_ptr(&ap, size_of(ap)), {1, 1, 1}, &scratch, {
+		spans  = {{base = ap.out_vals, bytes = slice.to_bytes(out_j)}},
+		images = {
+			0 = {data = slice.to_bytes(img16), width = 2, height = 2, format = .Rgba16f},
+			1 = {data = slice.to_bytes(img8), width = 2, height = 2, format = .Rgba8},
+		},
+	})
+	run_compute(&p_act_i, slice.bytes_from_ptr(&ap, size_of(ap)), {1, 1, 1}, &scratch, {
+		spans  = {{base = ap.out_vals, bytes = slice.to_bytes(out_i)}},
+		images = {
+			0 = {data = slice.to_bytes(img16), width = 2, height = 2, format = .Rgba16f},
+			1 = {data = slice.to_bytes(img8), width = 2, height = 2, format = .Rgba8},
+		},
+	})
+	testing.expect(t, slice.equal(out_j, out_i), "active mismatch JIT != interp")
+	testing.expect_value(t, out_j[0], [4]i32{0, 0, 0, 11})
+	testing.expect_value(t, out_j[1], [4]i32{0, 0, 0, 22})
+	// Writes were dropped; backing buffers untouched.
+	testing.expect_value(t, img16[0], u32(0x3C00_3C00))
+	testing.expect_value(t, img8[0], u32(0x5566_7788))
 }

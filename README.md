@@ -329,10 +329,10 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   `atomic*` ops on `int`/`uint` fields through read-write pointers), opaque
   handle fields (`texture2D`, `texture2DArray`, `sampler`: 4 bytes, align 4),
   and in compute shaders **storage image handles**
-  (`layout(<fmt>) [writeonly] image2D/uimage2D/iimage2D`: 4 bytes, align 4, for
-  `rgba8`, `rgba16f`, `rgba32f`, `r32f`, `r32ui`, and `r32i`, supporting
-  `imageStore`, `imageLoad` on read-write images, `imageSize`, and passing to
-  `in` helper parameters). Upper 16 bits of all handles are reserved for
+  (`layout(<fmt>) [writeonly] image2D`: 4 bytes, align 4, for `rgba8` and
+  `rgba16f`, supporting `imageStore`, `imageLoad` on read-write images,
+  `imageSize`, and passing to `in` helper parameters). Upper 16 bits of all
+  handles are reserved for
   generation tags and masked with `& 0xFFFF`. Texture and sampler handles may
   also live inside pointee structs and fixed arrays inside them (4 bytes,
   align 4 in Odin layout; e.g. `d.mat[0].albedo`, `d.draw[0].tex[3]`) when
@@ -379,14 +379,15 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   declare.
   On Vulkan, shaders using textures, storage images, or samplers emit
   `OpTypeRuntimeArray` descriptor tables at set 0 binding 0 (`texture2D` /
-  `texture2DArray`), binding 1 (`rgba8` storage images, write-only or read-write),
-  and binding 2 (samplers); shaders that use none emit no descriptor sets or Metal
-  `Tables` buffers. Storage images under `Layout.Oplat` support only `rgba8`
-  (other formats are rejected with `Oplat_Image_Format`), while `Layout.Sdl_Gpu`
-  keeps all six formats (`rgba8`, `rgba16f`, `rgba32f`, `r32f`, `r32ui`, `r32i`).
-  `readonly` storage images (`readonly image2D`), image atomics (`imageAtomic*`),
-  `image2DArray`, format-less storage image declarations in push blocks, storage
-  images or writable pointers in vertex/fragment stages, integer textures
+  `texture2DArray`), binding 1 (`rgba8` and `rgba16f` 2D storage images,
+  write-only or read-write), and binding 2 (samplers); shaders that use none emit
+  no descriptor sets or Metal `Tables` buffers. Storage images under
+  `Layout.Oplat` support `rgba8` and `rgba16f` (other formats are rejected with
+  `Oplat_Image_Format`), while `Layout.Sdl_Gpu` keeps all six formats (`rgba8`,
+  `rgba16f`, `rgba32f`, `r32f`, `r32ui`, `r32i`). `readonly` storage images
+  (`readonly image2D`), image atomics (`imageAtomic*`), `image2DArray`,
+  format-less storage image declarations in push blocks, storage images or
+  writable pointers in vertex/fragment stages, integer textures
   (`itexture2D`/`utexture2D`), `textureProj`/`textureOffset`/etc., and `uniform
   image2D`/`buffer` globals alongside or under `.Oplat` are diagnosed.
   On the CPU under `.Oplat`, pass the push block's bytes as `uniforms`, GPU
@@ -396,9 +397,9 @@ offset, type, found := oksl.uniform_offset(p.vertex, "modelViewMatrix")
   or `OPLAT_SAMPLERS[:]` for `gpu/`'s 8 fixed samplers), and the storage-view
   table as `Run_Options.images` (`[]Storage_Image`, indexed by `handle & 0xFFFF`);
   empty or out-of-range texture handles resolve to a 1x1 RGBA8 zero texture,
-  empty (`width == 0 && height == 0 && len(data) == 0`) or out-of-range storage
-  image handles read `0`, drop stores, and return `0x0` for `imageSize` (while
-  non-empty entries enforce format matching), and `Run_Options.buffers` /
+  empty (`width == 0 && height == 0 && len(data) == 0`), out-of-range, or
+  format-mismatched storage image handles resolve as unbound (read `0`, drop
+  stores, and return `0x0` for `imageSize`), and `Run_Options.buffers` /
   `channel_images` / `sampler` must not be passed. Fixed-rule CPU hosts can call
   `fixed_push(&fp, module, uniforms, textures, opts)` (paired with
   `Fixed_Push` on the stack and `oplat_sampler_index` for sampler handles) to

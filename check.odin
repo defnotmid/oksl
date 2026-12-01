@@ -1185,7 +1185,7 @@ validate_image_type :: proc(c: ^Checker, pos: Pos, name: string, t: ^Type, forma
 		add_error(c, pos, .Image_Format_Mismatch, a = IMAGE_FORMAT_NAMES[format], b = image_base_name(t^), c = want_img)
 		return false
 	}
-	if u.layout == .Oplat && format != .Rgba8 {
+	if u.layout == .Oplat && format != .Rgba8 && format != .Rgba16f {
 		add_error(c, pos, .Oplat_Image_Format, name, a = IMAGE_FORMAT_NAMES[format])
 		return false
 	}

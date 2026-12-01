@@ -9,6 +9,7 @@ package vk_push
 import "base:runtime"
 import "core:dynlib"
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -790,28 +791,34 @@ upload_channel_img :: proc(ctx: ^Vk_Ctx, im: oksl.Channel_Image) -> (img: Vk_Img
 	return
 }
 
-upload_img_data :: proc(ctx: ^Vk_Ctx, img: ^Vk_Img, data: []u8) -> bool {
+upload_img_data :: proc(ctx: ^Vk_Ctx, img: ^Vk_Img, data: []u8, mip_level := 0) -> bool {
 	stg := buf_create_bytes(ctx, data) or_return
 	defer buf_destroy(ctx, &stg)
+	mw := max(img.w >> uint(mip_level), 1)
+	mh := max(img.h >> uint(mip_level), 1)
+	layers := u32(max(img.layers, 1))
 	record_begin(ctx) or_return
 	barrier_img_init(ctx.cmd, img)
 	cp := vk.BufferImageCopy {
-		imageSubresource = {aspectMask = img.aspect, mipLevel = 0, layerCount = 1},
-		imageExtent      = {u32(img.w), u32(img.h), 1},
+		imageSubresource = {aspectMask = img.aspect, mipLevel = u32(mip_level), layerCount = layers},
+		imageExtent      = {u32(mw), u32(mh), 1},
 	}
 	vk.CmdCopyBufferToImage(ctx.cmd, stg.buf, img.image, .GENERAL, 1, &cp)
 	barrier_all(ctx.cmd)
 	return submit_wait(ctx)
 }
 
-readback_img :: proc(ctx: ^Vk_Ctx, img: ^Vk_Img, out: []u8) -> bool {
+readback_img :: proc(ctx: ^Vk_Ctx, img: ^Vk_Img, out: []u8, mip_level := 0) -> bool {
 	stg := buf_create(ctx, len(out), true) or_return
 	defer buf_destroy(ctx, &stg)
+	mw := max(img.w >> uint(mip_level), 1)
+	mh := max(img.h >> uint(mip_level), 1)
+	layers := u32(max(img.layers, 1))
 	record_begin(ctx) or_return
 	barrier_all(ctx.cmd)
 	cp := vk.BufferImageCopy {
-		imageSubresource = {aspectMask = img.aspect, mipLevel = 0, layerCount = 1},
-		imageExtent      = {u32(img.w), u32(img.h), 1},
+		imageSubresource = {aspectMask = img.aspect, mipLevel = u32(mip_level), layerCount = layers},
+		imageExtent      = {u32(mw), u32(mh), 1},
 	}
 	vk.CmdCopyImageToBuffer(ctx.cmd, img.image, .GENERAL, stg.buf, 1, &cp)
 	barrier_all(ctx.cmd)
@@ -3122,6 +3129,345 @@ void main() {
 	return max_diff <= 2
 }
 
+check_compute_storage_rgba16f :: proc(ctx: ^Vk_Ctx) -> bool {
+	src := `#version 310 es
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+push Storage_F16 {
+	layout(rgba16f) writeonly image2D f16_wo;
+	layout(rgba16f) image2D f16_rw;
+	ivec4* meta;
+} c;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 sz_wo = imageSize(c.f16_wo);
+	ivec2 sz_rw = imageSize(c.f16_rw);
+	if (p == ivec2(0)) {
+		c.meta[0] = ivec4(sz_wo, sz_rw);
+	}
+	if (p.x < sz_rw.x && p.y < sz_rw.y) {
+		vec4 prev = imageLoad(c.f16_rw, p);
+		vec4 next = prev * 1.5 + vec4(float(p.x) * 0.25, -float(p.y) * 0.5, 3.5, -0.25);
+		imageStore(c.f16_rw, p, next);
+		imageStore(c.f16_wo, p, next + vec4(1.0));
+	}
+}`
+	Push_Data :: struct {
+		f16_wo, f16_rw: u32,
+		meta:           u64,
+	}
+	m, errs, ok := oksl.compile(src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	defer oksl.destroy(m)
+	if !ok {
+		fmt.eprint(oksl.format_errors(errs))
+		return false
+	}
+	pipe := create_comp_pipe(ctx, m.spirv) or_return
+	defer vk.DestroyPipeline(ctx.device, pipe, nil)
+
+	W, H :: 8, 8
+	f16_wo := img_create(ctx, W, H, .R16G16B16A16_SFLOAT, {.COLOR}, {.STORAGE, .TRANSFER_SRC}) or_return
+	defer img_destroy(ctx, &f16_wo)
+	f16_rw := img_create(ctx, W, H, .R16G16B16A16_SFLOAT, {.COLOR}, {.STORAGE, .TRANSFER_SRC, .TRANSFER_DST}) or_return
+	defer img_destroy(ctx, &f16_rw)
+
+	f16_rw_init := make([][4]f16, W * H)
+	defer delete(f16_rw_init)
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			f16_rw_init[y * W + x] = {f16(-0.5 + f32(x) * 0.25), f16(1.5 - f32(y) * 0.125), f16(0.5), f16(2.0)}
+		}
+	}
+	upload_img_data(ctx, &f16_rw, slice.to_bytes(f16_rw_init)) or_return
+
+	set_storage_slot(ctx, 2, &f16_wo)
+	set_storage_slot(ctx, 3, &f16_rw)
+
+	meta_init: [1][4]i32
+	mb := buf_create_bytes(ctx, slice.to_bytes(meta_init[:])) or_return
+	defer buf_destroy(ctx, &mb)
+
+	push := Push_Data{f16_wo = 2, f16_rw = 3, meta = mb.addr}
+	push_bytes := slice.bytes_from_ptr(&push, size_of(push))
+
+	record_begin(ctx) or_return
+	barrier_img_init(ctx.cmd, &f16_wo)
+	vk.CmdBindPipeline(ctx.cmd, .COMPUTE, pipe)
+	push_bytes_cmd(ctx, push_bytes)
+	vk.CmdDispatch(ctx.cmd, 2, 2, 1)
+	barrier_all(ctx.cmd)
+	submit_wait(ctx) or_return
+
+	gpu_f16_wo := make([][4]f16, W * H)
+	defer delete(gpu_f16_wo)
+	gpu_f16_rw := make([][4]f16, W * H)
+	defer delete(gpu_f16_rw)
+	readback_img(ctx, &f16_wo, slice.to_bytes(gpu_f16_wo)) or_return
+	readback_img(ctx, &f16_rw, slice.to_bytes(gpu_f16_rw)) or_return
+	gpu_meta := ([^][4]i32)(mb.cpu)[:1]
+
+	cpu_f16_wo := make([][4]f16, W * H)
+	defer delete(cpu_f16_wo)
+	cpu_f16_rw := slice.clone(f16_rw_init)
+	defer delete(cpu_f16_rw)
+	cpu_meta: [1][4]i32
+	scratch: oksl.Scratch
+	defer oksl.scratch_destroy(&scratch)
+
+	oksl.run_compute(&m.program, push_bytes, {2, 2, 1}, &scratch, {
+		spans  = {{base = mb.addr, bytes = slice.to_bytes(cpu_meta[:])}},
+		images = {
+			2 = {data = slice.to_bytes(cpu_f16_wo), width = W, height = H, format = .Rgba16f},
+			3 = {data = slice.to_bytes(cpu_f16_rw), width = W, height = H, format = .Rgba16f},
+		},
+	})
+
+	max_f16 := f32(0)
+	for i in 0 ..< len(cpu_f16_wo) {
+		for ch in 0 ..< 4 {
+			max_f16 = max(max_f16, math.abs(f32(gpu_f16_wo[i][ch]) - f32(cpu_f16_wo[i][ch])))
+			max_f16 = max(max_f16, math.abs(f32(gpu_f16_rw[i][ch]) - f32(cpu_f16_rw[i][ch])))
+		}
+	}
+	meta_ok := gpu_meta[0] == cpu_meta[0]
+
+	// Second & third dispatches: 2-level RGBA16F mip chain matching oplat's level views,
+	// with slot S1 holding both the sampled and storage entries for mip level 1, compared against oksl.run_compute.
+	mip_src := `#version 310 es
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+push Mip_2D {
+	texture2D src_tex;
+	layout(rgba16f) writeonly image2D dst_mip;
+} m;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 sz = imageSize(m.dst_mip);
+	if (p.x >= sz.x || p.y >= sz.y) {
+		return;
+	}
+	ivec2 s0 = p * 2;
+	vec4 sum = texelFetch(m.src_tex, s0 + ivec2(0, 0), 0)
+	         + texelFetch(m.src_tex, s0 + ivec2(1, 0), 0)
+	         + texelFetch(m.src_tex, s0 + ivec2(0, 1), 0)
+	         + texelFetch(m.src_tex, s0 + ivec2(1, 1), 0);
+	imageStore(m.dst_mip, p, sum * 0.25);
+}`
+	read_mip_src := `#version 310 es
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+push Read_Mip {
+	texture2D src_tex;
+	layout(rgba16f) writeonly image2D dst;
+} r;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 sz = imageSize(r.dst);
+	if (p.x >= sz.x || p.y >= sz.y) {
+		return;
+	}
+	imageStore(r.dst, p, texelFetch(r.src_tex, p, 0) * 2.0);
+}`
+	mm, merrs, mok := oksl.compile(mip_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	defer oksl.destroy(mm)
+	if !mok {
+		fmt.eprint(oksl.format_errors(merrs))
+		return false
+	}
+	rm, rerrs, rok := oksl.compile(read_mip_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	defer oksl.destroy(rm)
+	if !rok {
+		fmt.eprint(oksl.format_errors(rerrs))
+		return false
+	}
+	mpipe := create_comp_pipe(ctx, mm.spirv) or_return
+	defer vk.DestroyPipeline(ctx.device, mpipe, nil)
+	rpipe := create_comp_pipe(ctx, rm.spirv) or_return
+	defer vk.DestroyPipeline(ctx.device, rpipe, nil)
+
+	MW, MH :: 8, 8
+	MW1, MH1 :: 4, 4
+	mip_img := img_create(ctx, MW, MH, .R16G16B16A16_SFLOAT, {.COLOR}, {.SAMPLED, .STORAGE, .TRANSFER_SRC, .TRANSFER_DST}, 2, 0) or_return
+	defer img_destroy(ctx, &mip_img)
+	mip_out := img_create(ctx, MW1, MH1, .R16G16B16A16_SFLOAT, {.COLOR}, {.STORAGE, .TRANSFER_SRC}, 1, 0) or_return
+	defer img_destroy(ctx, &mip_out)
+
+	vci0 := vk.ImageViewCreateInfo {
+		sType            = .IMAGE_VIEW_CREATE_INFO,
+		image            = mip_img.image,
+		viewType         = .D2,
+		format           = .R16G16B16A16_SFLOAT,
+		subresourceRange = {aspectMask = {.COLOR}, baseMipLevel = 0, levelCount = 1, layerCount = 1},
+	}
+	mip0_view: vk.ImageView
+	vk_must(vk.CreateImageView(ctx.device, &vci0, nil, &mip0_view), "CreateImageView mip0") or_return
+	defer vk.DestroyImageView(ctx.device, mip0_view, nil)
+
+	vci1 := vk.ImageViewCreateInfo {
+		sType            = .IMAGE_VIEW_CREATE_INFO,
+		image            = mip_img.image,
+		viewType         = .D2,
+		format           = .R16G16B16A16_SFLOAT,
+		subresourceRange = {aspectMask = {.COLOR}, baseMipLevel = 1, levelCount = 1, layerCount = 1},
+	}
+	mip1_view: vk.ImageView
+	vk_must(vk.CreateImageView(ctx.device, &vci1, nil, &mip1_view), "CreateImageView mip1") or_return
+	defer vk.DestroyImageView(ctx.device, mip1_view, nil)
+
+	mip0_data := make([][4]f16, MW * MH)
+	defer delete(mip0_data)
+	for y in 0 ..< MH {
+		for x in 0 ..< MW {
+			mip0_data[y * MW + x] = {f16(x), f16(y * 2), f16(0.5 * f32((x + y) & 3)), f16(1.0)}
+		}
+	}
+	upload_img_data(ctx, &mip_img, slice.to_bytes(mip0_data), 0) or_return
+
+	S0, S1, S2 :: 8, 9, 10
+	mip0_wrap := Vk_Img{view = mip0_view}
+	mip1_wrap := Vk_Img{view = mip1_view}
+	set_sampled_slot(ctx, S0, &mip0_wrap)
+	defer clear_sampled_slot(ctx, S0)
+	set_sampled_slot(ctx, S1, &mip1_wrap)
+	defer clear_sampled_slot(ctx, S1)
+	set_storage_slot(ctx, S1, &mip1_wrap)
+	set_storage_slot(ctx, S2, &mip_out)
+
+	Mip_Push :: struct {
+		src_tex, dst_mip: u32,
+	}
+	mp := Mip_Push{src_tex = S0, dst_mip = S1}
+	mp_bytes := slice.bytes_from_ptr(&mp, size_of(mp))
+	rp := Mip_Push{src_tex = S1, dst_mip = S2}
+	rp_bytes := slice.bytes_from_ptr(&rp, size_of(rp))
+
+	record_begin(ctx) or_return
+	barrier_img_init(ctx.cmd, &mip_out)
+	vk.CmdBindPipeline(ctx.cmd, .COMPUTE, mpipe)
+	push_bytes_cmd(ctx, mp_bytes)
+	vk.CmdDispatch(ctx.cmd, 1, 1, 1)
+	barrier_all(ctx.cmd)
+	vk.CmdBindPipeline(ctx.cmd, .COMPUTE, rpipe)
+	push_bytes_cmd(ctx, rp_bytes)
+	vk.CmdDispatch(ctx.cmd, 1, 1, 1)
+	barrier_all(ctx.cmd)
+	submit_wait(ctx) or_return
+
+	gpu_mip1 := make([][4]f16, MW1 * MH1)
+	defer delete(gpu_mip1)
+	readback_img(ctx, &mip_img, slice.to_bytes(gpu_mip1), 1) or_return
+	gpu_mip_out := make([][4]f16, MW1 * MH1)
+	defer delete(gpu_mip_out)
+	readback_img(ctx, &mip_out, slice.to_bytes(gpu_mip_out), 0) or_return
+
+	cpu_mip1 := make([][4]f16, MW1 * MH1)
+	defer delete(cpu_mip1)
+	cpu_mip_out := make([][4]f16, MW1 * MH1)
+	defer delete(cpu_mip_out)
+	cpu_textures := [11]oksl.Channel_Image{}
+	cpu_textures[S0] = {format = .Rgba16f, pixels = slice.to_bytes(mip0_data), width = MW, height = MH, stride = MW * 8}
+	cpu_textures[S1] = {format = .Rgba16f, pixels = slice.to_bytes(cpu_mip1), width = MW1, height = MH1, stride = MW1 * 8}
+	cpu_images := [11]oksl.Storage_Image{}
+	cpu_images[S1] = {data = slice.to_bytes(cpu_mip1), width = MW1, height = MH1, format = .Rgba16f}
+	cpu_images[S2] = {data = slice.to_bytes(cpu_mip_out), width = MW1, height = MH1, format = .Rgba16f}
+
+	oksl.run_compute(&mm.program, mp_bytes, {1, 1, 1}, &scratch, {textures = cpu_textures[:], images = cpu_images[:]})
+	oksl.run_compute(&rm.program, rp_bytes, {1, 1, 1}, &scratch, {textures = cpu_textures[:], images = cpu_images[:]})
+
+	max_mip_diff := f32(0)
+	for i in 0 ..< len(cpu_mip1) {
+		for ch in 0 ..< 4 {
+			max_mip_diff = max(max_mip_diff, math.abs(f32(gpu_mip1[i][ch]) - f32(cpu_mip1[i][ch])))
+			max_mip_diff = max(max_mip_diff, math.abs(f32(gpu_mip_out[i][ch]) - f32(cpu_mip_out[i][ch])))
+		}
+	}
+
+	// Fourth check: dual-format (rgba8 + rgba16f) binding-1 alias shader with the same handle in both fields.
+	dual_src := `#version 310 es
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+push Dual_Fmt {
+	layout(rgba8) writeonly image2D dst8;
+	layout(rgba16f) writeonly image2D dst16;
+	uint mode;
+} d;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 sz = d.mode == 0u ? imageSize(d.dst8) : imageSize(d.dst16);
+	if (p.x >= sz.x || p.y >= sz.y) {
+		return;
+	}
+	if (d.mode == 0u) {
+		imageStore(d.dst8, p, vec4(float(p.x) * 0.25, float(p.y) * 0.25, 0.5, 1.0));
+	} else {
+		imageStore(d.dst16, p, vec4(-2.0 + float(p.x) * 0.5, 4.5 - float(p.y) * 0.25, 0.25, 1.0));
+	}
+}`
+	dm, derrs, dok := oksl.compile(dual_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	defer oksl.destroy(dm)
+	if !dok {
+		fmt.eprint(oksl.format_errors(derrs))
+		return false
+	}
+	dpipe := create_comp_pipe(ctx, dm.spirv) or_return
+	defer vk.DestroyPipeline(ctx.device, dpipe, nil)
+
+	DW, DH :: 4, 4
+	d8_img := img_create(ctx, DW, DH, .R8G8B8A8_UNORM, {.COLOR}, {.STORAGE, .TRANSFER_SRC}) or_return
+	defer img_destroy(ctx, &d8_img)
+	d16_img := img_create(ctx, DW, DH, .R16G16B16A16_SFLOAT, {.COLOR}, {.STORAGE, .TRANSFER_SRC}) or_return
+	defer img_destroy(ctx, &d16_img)
+	set_storage_slot(ctx, 11, &d8_img)
+	set_storage_slot(ctx, 12, &d16_img)
+
+	Dual_Push :: struct {
+		dst8, dst16, mode: u32,
+	}
+	dp0 := Dual_Push{dst8 = 11, dst16 = 11, mode = 0}
+	dp1 := Dual_Push{dst8 = 12, dst16 = 12, mode = 1}
+	dp0_bytes := slice.bytes_from_ptr(&dp0, size_of(dp0))
+	dp1_bytes := slice.bytes_from_ptr(&dp1, size_of(dp1))
+
+	record_begin(ctx) or_return
+	barrier_img_init(ctx.cmd, &d8_img)
+	barrier_img_init(ctx.cmd, &d16_img)
+	vk.CmdBindPipeline(ctx.cmd, .COMPUTE, dpipe)
+	push_bytes_cmd(ctx, dp0_bytes)
+	vk.CmdDispatch(ctx.cmd, 1, 1, 1)
+	push_bytes_cmd(ctx, dp1_bytes)
+	vk.CmdDispatch(ctx.cmd, 1, 1, 1)
+	barrier_all(ctx.cmd)
+	submit_wait(ctx) or_return
+
+	gpu_d8 := make([]u8, DW * DH * 4)
+	defer delete(gpu_d8)
+	gpu_d16 := make([][4]f16, DW * DH)
+	defer delete(gpu_d16)
+	readback_img(ctx, &d8_img, gpu_d8) or_return
+	readback_img(ctx, &d16_img, slice.to_bytes(gpu_d16)) or_return
+
+	cpu_d8 := make([]u8, DW * DH * 4)
+	defer delete(cpu_d8)
+	cpu_d16 := make([][4]f16, DW * DH)
+	defer delete(cpu_d16)
+	d_imgs := [13]oksl.Storage_Image{}
+	d_imgs[11] = {data = cpu_d8, width = DW, height = DH, format = .Rgba8}
+	d_imgs[12] = {data = slice.to_bytes(cpu_d16), width = DW, height = DH, format = .Rgba16f}
+	oksl.run_compute(&dm.program, dp0_bytes, {1, 1, 1}, &scratch, {images = d_imgs[:]})
+	oksl.run_compute(&dm.program, dp1_bytes, {1, 1, 1}, &scratch, {images = d_imgs[:]})
+
+	dual_u8 := 0
+	for i in 0 ..< len(cpu_d8) {
+		dual_u8 = max(dual_u8, abs(int(gpu_d8[i]) - int(cpu_d8[i])))
+	}
+	dual_f16 := f32(0)
+	for i in 0 ..< len(cpu_d16) {
+		for ch in 0 ..< 4 {
+			dual_f16 = max(dual_f16, math.abs(f32(gpu_d16[i][ch]) - f32(cpu_d16[i][ch])))
+		}
+	}
+
+	fmt.printfln("[%s] compute storage_rgba16f parity: f16=%.6f (==0), mip=%.6f (==0), dual_u8=%d (<=1), dual_f16=%.6f (==0), meta_exact=%v",
+		ctx.device_name, max_f16, max_mip_diff, dual_u8, dual_f16, meta_ok)
+	return max_f16 == 0 && max_mip_diff == 0 && dual_u8 <= 1 && dual_f16 == 0 && meta_ok
+}
+
 main :: proc() {
 	icd := ""
 	device_filter := ""
@@ -3168,6 +3514,7 @@ main :: proc() {
 	ok = check_pointee_handle_arrays(&ctx) && ok
 	ok = check_ptr_neg_index(&ctx) && ok
 	ok = check_inlined_pointee_handle(&ctx) && ok
+	ok = check_compute_storage_rgba16f(&ctx) && ok
 	if !ok {
 		os.exit(1)
 	}

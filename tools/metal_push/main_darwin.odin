@@ -8,6 +8,7 @@
 package metal_push
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -568,6 +569,9 @@ main :: proc() {
 		os.exit(1)
 	}
 	if !render_and_check_inlined_pointee_handle(device, queue) {
+		os.exit(1)
+	}
+	if !render_and_check_compute_storage_rgba16f(device, queue) {
 		os.exit(1)
 	}
 	fmt.println("metal_push: all checks passed")
@@ -3327,4 +3331,420 @@ void main() {
 	}
 	fmt.printfln("pa inlined_pointee_handle parity: max channel diff = %d (expected <= 2)", max_diff)
 	return max_diff <= 2
+}
+
+render_and_check_compute_storage_rgba16f :: proc(device: ^MTL.Device, queue: ^MTL.CommandQueue) -> bool {
+	src := `#version 310 es
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+push Storage_F16 {
+	layout(rgba16f) writeonly image2D f16_wo;
+	layout(rgba16f) image2D f16_rw;
+	ivec4* meta;
+} c;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 sz_wo = imageSize(c.f16_wo);
+	ivec2 sz_rw = imageSize(c.f16_rw);
+	if (p == ivec2(0)) {
+		c.meta[0] = ivec4(sz_wo, sz_rw);
+	}
+	if (p.x < sz_rw.x && p.y < sz_rw.y) {
+		vec4 prev = imageLoad(c.f16_rw, p);
+		vec4 next = prev * 1.5 + vec4(float(p.x) * 0.25, -float(p.y) * 0.5, 3.5, -0.25);
+		imageStore(c.f16_rw, p, next);
+		imageStore(c.f16_wo, p, next + vec4(1.0));
+	}
+}`
+	Push_Data :: struct {
+		f16_wo, f16_rw: u32,
+		meta:           u64,
+	}
+	m, errs, ok := oksl.compile(src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	defer oksl.destroy(m)
+	if !ok {
+		fmt.eprint(oksl.format_errors(errs))
+		return false
+	}
+	lib, lok := compile_msl_lib(device, "storage_rgba16f.comp", m.msl)
+	if !lok {
+		return false
+	}
+	defer lib->release()
+	entry_ns := NS.to_ns_string(oksl.MSL_ENTRY)
+	defer entry_ns->release()
+	fn := lib->newFunctionWithName(entry_ns)
+	if fn == nil {
+		fmt.eprintln("storage_rgba16f: missing oksl_main")
+		return false
+	}
+	defer fn->release()
+	pso, perr := device->newComputePipelineStateWithFunction(fn)
+	if pso == nil {
+		msg := NS.to_odin_string(perr->localizedDescription(), context.temp_allocator) if perr != nil else "unknown PSO error"
+		fmt.eprintfln("storage_rgba16f: PSO failed: %s", msg)
+		return false
+	}
+	defer pso->release()
+
+	W, H :: 8, 8
+	make_tex :: proc(device: ^MTL.Device, rw: bool) -> ^MTL.Texture {
+		td := MTL.TextureDescriptor.texture2DDescriptorWithPixelFormat(.RGBA16Float, W, H, false)
+		td->setUsage({.ShaderRead, .ShaderWrite} if rw else {.ShaderWrite})
+		td->setStorageMode(.Shared)
+		return device->newTextureWithDescriptor(td)
+	}
+
+	tex_f16_wo := make_tex(device, false)
+	if tex_f16_wo == nil { return false }
+	defer tex_f16_wo->release()
+	tex_f16_rw := make_tex(device, true)
+	if tex_f16_rw == nil { return false }
+	defer tex_f16_rw->release()
+
+	f16_rw_init := make([][4]f16, W * H)
+	defer delete(f16_rw_init)
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			f16_rw_init[y * W + x] = {f16(-0.5 + f32(x) * 0.25), f16(1.5 - f32(y) * 0.125), f16(0.5), f16(2.0)}
+		}
+	}
+	tex_f16_rw->replaceRegion(MTL.Region{origin = {0, 0, 0}, size = {W, H, 1}}, 0, 0, raw_data(f16_rw_init), W * 8, 0)
+
+	meta_init: [1][4]i32
+	meta_buf := device->newBufferWithBytes(slice.bytes_from_ptr(&meta_init[0], size_of(meta_init)), {})
+	if meta_buf == nil { return false }
+	defer meta_buf->release()
+
+	tex_ids := [2]MTL.ResourceID{tex_f16_wo->gpuResourceID(), tex_f16_rw->gpuResourceID()}
+	id_buf := device->newBufferWithBytes(slice.bytes_from_ptr(&tex_ids[0], size_of(tex_ids)), {})
+	defer id_buf->release()
+	tables_buf := make_metal_tables(device, id_buf)
+	defer tables_buf->release()
+
+	push := Push_Data{
+		f16_wo = 0,
+		f16_rw = 1,
+		meta   = u64(meta_buf->gpuAddress()),
+	}
+	push_bytes := slice.bytes_from_ptr(&push, size_of(push))
+
+	cb := queue->commandBuffer()
+	enc := cb->computeCommandEncoder()
+	enc->setComputePipelineState(pso)
+	enc->useResource(cast(^MTL.Resource)tex_f16_wo, {.Write})
+	enc->useResource(cast(^MTL.Resource)tex_f16_rw, {.Read, .Write})
+	enc->useResource(cast(^MTL.Resource)meta_buf, {.Read, .Write})
+	enc->useResource(cast(^MTL.Resource)id_buf, {.Read})
+	enc->setBytes(push_bytes, 0)
+	enc->setBuffer(tables_buf, 0, 1)
+	enc->dispatchThreadgroups(MTL.Size{2, 2, 1}, MTL.Size{4, 4, 1})
+	enc->endEncoding()
+	cb->commit()
+	cb->waitUntilCompleted()
+
+	gpu_f16_wo := make([][4]f16, W * H)
+	defer delete(gpu_f16_wo)
+	gpu_f16_rw := make([][4]f16, W * H)
+	defer delete(gpu_f16_rw)
+	tex_f16_wo->getBytes(raw_data(gpu_f16_wo), W * 8, MTL.Region{origin = {0, 0, 0}, size = {W, H, 1}}, 0)
+	tex_f16_rw->getBytes(raw_data(gpu_f16_rw), W * 8, MTL.Region{origin = {0, 0, 0}, size = {W, H, 1}}, 0)
+	gpu_meta := ([^][4]i32)(meta_buf->contents())[:1]
+
+	cpu_f16_wo := make([][4]f16, W * H)
+	defer delete(cpu_f16_wo)
+	cpu_f16_rw := slice.clone(f16_rw_init)
+	defer delete(cpu_f16_rw)
+	cpu_meta: [1][4]i32
+	scratch: oksl.Scratch
+	defer oksl.scratch_destroy(&scratch)
+
+	oksl.run_compute(&m.program, push_bytes, {2, 2, 1}, &scratch, {
+		spans  = {{base = push.meta, bytes = slice.to_bytes(cpu_meta[:])}},
+		images = {
+			0 = {data = slice.to_bytes(cpu_f16_wo), width = W, height = H, format = .Rgba16f},
+			1 = {data = slice.to_bytes(cpu_f16_rw), width = W, height = H, format = .Rgba16f},
+		},
+	})
+
+	max_f16 := f32(0)
+	for i in 0 ..< len(cpu_f16_wo) {
+		for ch in 0 ..< 4 {
+			max_f16 = max(max_f16, math.abs(f32(gpu_f16_wo[i][ch]) - f32(cpu_f16_wo[i][ch])))
+			max_f16 = max(max_f16, math.abs(f32(gpu_f16_rw[i][ch]) - f32(cpu_f16_rw[i][ch])))
+		}
+	}
+	meta_ok := gpu_meta[0] == cpu_meta[0]
+
+	// Second & third dispatches: 2-level RGBA16Float mip chain matching oplat's level views,
+	// with slot 1 holding both sampled and storage entries for mip level 1, compared against oksl.run_compute.
+	mip_src := `#version 310 es
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+push Mip_2D {
+	texture2D src_tex;
+	layout(rgba16f) writeonly image2D dst_mip;
+} m;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 sz = imageSize(m.dst_mip);
+	if (p.x >= sz.x || p.y >= sz.y) {
+		return;
+	}
+	ivec2 s0 = p * 2;
+	vec4 sum = texelFetch(m.src_tex, s0 + ivec2(0, 0), 0)
+	         + texelFetch(m.src_tex, s0 + ivec2(1, 0), 0)
+	         + texelFetch(m.src_tex, s0 + ivec2(0, 1), 0)
+	         + texelFetch(m.src_tex, s0 + ivec2(1, 1), 0);
+	imageStore(m.dst_mip, p, sum * 0.25);
+}`
+	read_mip_src := `#version 310 es
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+push Read_Mip {
+	texture2D src_tex;
+	layout(rgba16f) writeonly image2D dst;
+} r;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 sz = imageSize(r.dst);
+	if (p.x >= sz.x || p.y >= sz.y) {
+		return;
+	}
+	imageStore(r.dst, p, texelFetch(r.src_tex, p, 0) * 2.0);
+}`
+	mm, merrs, mok := oksl.compile(mip_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	defer oksl.destroy(mm)
+	if !mok {
+		fmt.eprint(oksl.format_errors(merrs))
+		return false
+	}
+	rm, rerrs, rok := oksl.compile(read_mip_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	defer oksl.destroy(rm)
+	if !rok {
+		fmt.eprint(oksl.format_errors(rerrs))
+		return false
+	}
+	mlib, mlok := compile_msl_lib(device, "mip1_2d.comp", mm.msl)
+	if !mlok { return false }
+	defer mlib->release()
+	mfn := mlib->newFunctionWithName(entry_ns)
+	if mfn == nil { return false }
+	defer mfn->release()
+	mpso, _ := device->newComputePipelineStateWithFunction(mfn)
+	if mpso == nil { return false }
+	defer mpso->release()
+
+	rlib, rlok := compile_msl_lib(device, "read_mip1_2d.comp", rm.msl)
+	if !rlok { return false }
+	defer rlib->release()
+	rfn := rlib->newFunctionWithName(entry_ns)
+	if rfn == nil { return false }
+	defer rfn->release()
+	rpso, _ := device->newComputePipelineStateWithFunction(rfn)
+	if rpso == nil { return false }
+	defer rpso->release()
+
+	MW, MH :: 8, 8
+	MW1, MH1 :: 4, 4
+	mtd := MTL.TextureDescriptor.texture2DDescriptorWithPixelFormat(.RGBA16Float, MW, MH, false)
+	mtd->setMipmapLevelCount(2)
+	mtd->setUsage({.ShaderRead, .ShaderWrite})
+	mtd->setStorageMode(.Shared)
+	mip_tex := device->newTextureWithDescriptor(mtd)
+	if mip_tex == nil { return false }
+	defer mip_tex->release()
+
+	mip1_view := mip_tex->newTextureViewWithPixelFormat(.RGBA16Float, ._2D, NS._NSRange{location = 1, length = 1}, NS._NSRange{location = 0, length = 1})
+	if mip1_view == nil { return false }
+	defer mip1_view->release()
+
+	out_td := MTL.TextureDescriptor.texture2DDescriptorWithPixelFormat(.RGBA16Float, MW1, MH1, false)
+	out_td->setUsage({.ShaderWrite})
+	out_td->setStorageMode(.Shared)
+	mip_out := device->newTextureWithDescriptor(out_td)
+	if mip_out == nil { return false }
+	defer mip_out->release()
+
+	mip0_data := make([][4]f16, MW * MH)
+	defer delete(mip0_data)
+	for y in 0 ..< MH {
+		for x in 0 ..< MW {
+			mip0_data[y * MW + x] = {f16(x), f16(y * 2), f16(0.5 * f32((x + y) & 3)), f16(1.0)}
+		}
+	}
+	mip_tex->replaceRegion(MTL.Region{origin = {0, 0, 0}, size = {MW, MH, 1}}, 0, 0, raw_data(mip0_data), MW * 8, 0)
+
+	m_ids := [3]MTL.ResourceID{mip_tex->gpuResourceID(), mip1_view->gpuResourceID(), mip_out->gpuResourceID()}
+	m_id_buf := device->newBufferWithBytes(slice.bytes_from_ptr(&m_ids[0], size_of(m_ids)), {})
+	defer m_id_buf->release()
+	m_tables := make_metal_tables(device, m_id_buf)
+	defer m_tables->release()
+
+	Mip_Push :: struct {
+		src_tex, dst_mip: u32,
+	}
+	mp := Mip_Push{src_tex = 0, dst_mip = 1}
+	mp_bytes := slice.bytes_from_ptr(&mp, size_of(mp))
+	rp := Mip_Push{src_tex = 1, dst_mip = 2}
+	rp_bytes := slice.bytes_from_ptr(&rp, size_of(rp))
+
+	mcb := queue->commandBuffer()
+	menc := mcb->computeCommandEncoder()
+	menc->setComputePipelineState(mpso)
+	menc->useResource(cast(^MTL.Resource)mip_tex, {.Read})
+	menc->useResource(cast(^MTL.Resource)mip1_view, {.Read, .Write})
+	menc->useResource(cast(^MTL.Resource)mip_out, {.Write})
+	menc->useResource(cast(^MTL.Resource)m_id_buf, {.Read})
+	menc->setBytes(mp_bytes, 0)
+	menc->setBuffer(m_tables, 0, 1)
+	menc->dispatchThreadgroups(MTL.Size{1, 1, 1}, MTL.Size{4, 4, 1})
+	menc->memoryBarrierWithScope({.Textures})
+	menc->setComputePipelineState(rpso)
+	menc->setBytes(rp_bytes, 0)
+	menc->setBuffer(m_tables, 0, 1)
+	menc->dispatchThreadgroups(MTL.Size{1, 1, 1}, MTL.Size{4, 4, 1})
+	menc->endEncoding()
+	mcb->commit()
+	mcb->waitUntilCompleted()
+
+	gpu_mip1 := make([][4]f16, MW1 * MH1)
+	defer delete(gpu_mip1)
+	mip_tex->getBytes(raw_data(gpu_mip1), MW1 * 8, MTL.Region{origin = {0, 0, 0}, size = {MW1, MH1, 1}}, 1)
+	gpu_mip_out := make([][4]f16, MW1 * MH1)
+	defer delete(gpu_mip_out)
+	mip_out->getBytes(raw_data(gpu_mip_out), MW1 * 8, MTL.Region{origin = {0, 0, 0}, size = {MW1, MH1, 1}}, 0)
+
+	cpu_mip1 := make([][4]f16, MW1 * MH1)
+	defer delete(cpu_mip1)
+	cpu_mip_out := make([][4]f16, MW1 * MH1)
+	defer delete(cpu_mip_out)
+	cpu_textures := [2]oksl.Channel_Image{
+		0 = {format = .Rgba16f, pixels = slice.to_bytes(mip0_data), width = MW, height = MH, stride = MW * 8},
+		1 = {format = .Rgba16f, pixels = slice.to_bytes(cpu_mip1), width = MW1, height = MH1, stride = MW1 * 8},
+	}
+	cpu_images := [3]oksl.Storage_Image{
+		1 = {data = slice.to_bytes(cpu_mip1), width = MW1, height = MH1, format = .Rgba16f},
+		2 = {data = slice.to_bytes(cpu_mip_out), width = MW1, height = MH1, format = .Rgba16f},
+	}
+	oksl.run_compute(&mm.program, mp_bytes, {1, 1, 1}, &scratch, {textures = cpu_textures[:], images = cpu_images[:]})
+	oksl.run_compute(&rm.program, rp_bytes, {1, 1, 1}, &scratch, {textures = cpu_textures[:], images = cpu_images[:]})
+
+	max_mip_diff := f32(0)
+	for i in 0 ..< len(cpu_mip1) {
+		for ch in 0 ..< 4 {
+			max_mip_diff = max(max_mip_diff, math.abs(f32(gpu_mip1[i][ch]) - f32(cpu_mip1[i][ch])))
+			max_mip_diff = max(max_mip_diff, math.abs(f32(gpu_mip_out[i][ch]) - f32(cpu_mip_out[i][ch])))
+		}
+	}
+
+	// Fourth check: dual-format (rgba8 + rgba16f) shader with the same handle in both fields.
+	dual_src := `#version 310 es
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+push Dual_Fmt {
+	layout(rgba8) writeonly image2D dst8;
+	layout(rgba16f) writeonly image2D dst16;
+	uint mode;
+} d;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 sz = d.mode == 0u ? imageSize(d.dst8) : imageSize(d.dst16);
+	if (p.x >= sz.x || p.y >= sz.y) {
+		return;
+	}
+	if (d.mode == 0u) {
+		imageStore(d.dst8, p, vec4(float(p.x) * 0.25, float(p.y) * 0.25, 0.5, 1.0));
+	} else {
+		imageStore(d.dst16, p, vec4(-2.0 + float(p.x) * 0.5, 4.5 - float(p.y) * 0.25, 0.25, 1.0));
+	}
+}`
+	dm, derrs, dok := oksl.compile(dual_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	defer oksl.destroy(dm)
+	if !dok {
+		fmt.eprint(oksl.format_errors(derrs))
+		return false
+	}
+	dlib, dlok := compile_msl_lib(device, "dual_fmt.comp", dm.msl)
+	if !dlok { return false }
+	defer dlib->release()
+	dfn := dlib->newFunctionWithName(entry_ns)
+	if dfn == nil { return false }
+	defer dfn->release()
+	dpso, _ := device->newComputePipelineStateWithFunction(dfn)
+	if dpso == nil { return false }
+	defer dpso->release()
+
+	DW, DH :: 4, 4
+	d8_td := MTL.TextureDescriptor.texture2DDescriptorWithPixelFormat(.RGBA8Unorm, DW, DH, false)
+	d8_td->setUsage({.ShaderWrite})
+	d8_td->setStorageMode(.Shared)
+	d8_tex := device->newTextureWithDescriptor(d8_td)
+	if d8_tex == nil { return false }
+	defer d8_tex->release()
+
+	d16_td := MTL.TextureDescriptor.texture2DDescriptorWithPixelFormat(.RGBA16Float, DW, DH, false)
+	d16_td->setUsage({.ShaderWrite})
+	d16_td->setStorageMode(.Shared)
+	d16_tex := device->newTextureWithDescriptor(d16_td)
+	if d16_tex == nil { return false }
+	defer d16_tex->release()
+
+	d_ids := [2]MTL.ResourceID{d8_tex->gpuResourceID(), d16_tex->gpuResourceID()}
+	d_id_buf := device->newBufferWithBytes(slice.bytes_from_ptr(&d_ids[0], size_of(d_ids)), {})
+	defer d_id_buf->release()
+	d_tables := make_metal_tables(device, d_id_buf)
+	defer d_tables->release()
+
+	Dual_Push :: struct {
+		dst8, dst16, mode: u32,
+	}
+	dp0 := Dual_Push{dst8 = 0, dst16 = 0, mode = 0}
+	dp1 := Dual_Push{dst8 = 1, dst16 = 1, mode = 1}
+	dp0_bytes := slice.bytes_from_ptr(&dp0, size_of(dp0))
+	dp1_bytes := slice.bytes_from_ptr(&dp1, size_of(dp1))
+
+	dcb := queue->commandBuffer()
+	denc := dcb->computeCommandEncoder()
+	denc->setComputePipelineState(dpso)
+	denc->useResource(cast(^MTL.Resource)d8_tex, {.Write})
+	denc->useResource(cast(^MTL.Resource)d16_tex, {.Write})
+	denc->useResource(cast(^MTL.Resource)d_id_buf, {.Read})
+	denc->setBuffer(d_tables, 0, 1)
+	denc->setBytes(dp0_bytes, 0)
+	denc->dispatchThreadgroups(MTL.Size{1, 1, 1}, MTL.Size{4, 4, 1})
+	denc->setBytes(dp1_bytes, 0)
+	denc->dispatchThreadgroups(MTL.Size{1, 1, 1}, MTL.Size{4, 4, 1})
+	denc->endEncoding()
+	dcb->commit()
+	dcb->waitUntilCompleted()
+
+	gpu_d8 := make([]u8, DW * DH * 4)
+	defer delete(gpu_d8)
+	gpu_d16 := make([][4]f16, DW * DH)
+	defer delete(gpu_d16)
+	d8_tex->getBytes(raw_data(gpu_d8), DW * 4, MTL.Region{origin = {0, 0, 0}, size = {DW, DH, 1}}, 0)
+	d16_tex->getBytes(raw_data(gpu_d16), DW * 8, MTL.Region{origin = {0, 0, 0}, size = {DW, DH, 1}}, 0)
+
+	cpu_d8 := make([]u8, DW * DH * 4)
+	defer delete(cpu_d8)
+	cpu_d16 := make([][4]f16, DW * DH)
+	defer delete(cpu_d16)
+	d_imgs := [2]oksl.Storage_Image{
+		0 = {data = cpu_d8, width = DW, height = DH, format = .Rgba8},
+		1 = {data = slice.to_bytes(cpu_d16), width = DW, height = DH, format = .Rgba16f},
+	}
+	oksl.run_compute(&dm.program, dp0_bytes, {1, 1, 1}, &scratch, {images = d_imgs[:]})
+	oksl.run_compute(&dm.program, dp1_bytes, {1, 1, 1}, &scratch, {images = d_imgs[:]})
+
+	dual_u8 := 0
+	for i in 0 ..< len(cpu_d8) {
+		dual_u8 = max(dual_u8, abs(int(gpu_d8[i]) - int(cpu_d8[i])))
+	}
+	dual_f16 := f32(0)
+	for i in 0 ..< len(cpu_d16) {
+		for ch in 0 ..< 4 {
+			dual_f16 = max(dual_f16, math.abs(f32(gpu_d16[i][ch]) - f32(cpu_d16[i][ch])))
+		}
+	}
+
+	fmt.printfln("storage_rgba16f parity: f16=%.6f (==0), mip=%.6f (==0), dual_u8=%d (<=1), dual_f16=%.6f (==0), meta_exact=%v",
+		max_f16, max_mip_diff, dual_u8, dual_f16, meta_ok)
+	return max_f16 == 0 && max_mip_diff == 0 && dual_u8 <= 1 && dual_f16 == 0 && meta_ok
 }
