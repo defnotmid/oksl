@@ -1,7 +1,7 @@
 #version 310 es
 // Evaluation order of atomics: the address is taken before later arguments run.
 layout(local_size_x = 4) in;
-buffer B { uint d[]; } b;
+push P { uint* d; } b;
 shared uint s[8];
 void main() {
     uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;

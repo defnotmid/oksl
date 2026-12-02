@@ -3,11 +3,10 @@
 // Shadertoy code, `.frag`/`.vert`/`.comp` GLSL ES 3.0 / 3.1; anything else
 // is SkSL.
 //
-//     odin run tools/okslc -- [--oplat] [--odin-asserts] [-o out_prefix] shader.sksl ...
+//     odin run tools/okslc -- [--odin-asserts] [-o out_prefix] shader.sksl ...
 //
-// `--oplat` selects Layout.Oplat (Vulkan 1.3 SPIR-V 1.6 + Metal 3.0 MSL).
-// `--odin-asserts` implies `--oplat` and prints `#assert(offset_of(...))`
-// and `#assert(size_of(...))` lines for the push block and its structs.
+// `--odin-asserts` prints `#assert(offset_of(...))` and `#assert(size_of(...))`
+// lines for the push block and its structs.
 // `-o` writes out_prefix.spv and out_prefix.metal (one shader).
 package okslc
 
@@ -18,17 +17,13 @@ import oksl "../.."
 main :: proc() {
 	args := os.args[1:]
 	prefix := ""
-	oplat := false
 	odin_asserts := false
 	files := make([dynamic]string, context.temp_allocator)
 	for i := 0; i < len(args); i += 1 {
 		a := args[i]
 		switch {
-		case a == "--oplat":
-			oplat = true
 		case a == "--odin-asserts":
 			odin_asserts = true
-			oplat = true
 		case a == "-o":
 			if i + 1 >= len(args) {
 				fmt.eprintln("-o requires an output prefix")
@@ -41,7 +36,7 @@ main :: proc() {
 		}
 	}
 	if len(files) == 0 {
-		fmt.eprintln("usage: okslc [--oplat] [--odin-asserts] [-o out_prefix] shader.sksl|shader.glsl|shader.frag ...")
+		fmt.eprintln("usage: okslc [--odin-asserts] [-o out_prefix] shader.sksl|shader.glsl|shader.frag ...")
 		os.exit(1)
 	}
 	failed := 0
@@ -55,9 +50,6 @@ main :: proc() {
 		errors: []oksl.Error
 		ok: bool
 		options, _ := oksl.options_of_path(path)
-		if oplat {
-			options.layout = .Oplat
-		}
 		m, errors, ok = oksl.compile(string(data), options)
 		if !ok {
 			failed += 1

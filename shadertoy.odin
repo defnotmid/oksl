@@ -28,9 +28,10 @@ compile_shadertoy :: proc(source: string, options := Options{}) -> (m: ^Module, 
 	return compile(source, o)
 }
 
-// Checks the user's mainImage and synthesizes the `main` that calls it.
+// Checks the user's mainImage exists with the right signature and body, and
+// returns its Func_Id (0 on error).
 @(private)
-shadertoy_entry :: proc(c: ^Checker) -> Func_Id {
+find_main_image :: proc(c: ^Checker) -> Func_Id {
 	u := c.u
 	if mains, has_main := c.by_name["main"]; has_main {
 		for f in mains {
@@ -60,7 +61,15 @@ shadertoy_entry :: proc(c: ^Checker) -> Func_Id {
 		add_error(c, pos, .Entry_No_Body, "mainImage")
 		return 0
 	}
+	return image
+}
 
+// Synthesizes and checks the `main` wrapper that calls `image` (`mainImage`).
+// Called after unreachable-code pruning so `c.gl_frag_coord` reflects only
+// reachable uses.
+@(private)
+shadertoy_synthesize_main :: proc(c: ^Checker, image: Func_Id) -> Func_Id {
+	u := c.u
 	b := Node_Builder{u, u.func_decls[u.funcs[image].decl].pos}
 	body := make([dynamic]u32, context.temp_allocator)
 	res_y := node_field(&b, node_ident(&b, "iResolution"), "y")

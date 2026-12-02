@@ -10,6 +10,7 @@ package cpu_render
 import "core:c"
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:time"
@@ -19,25 +20,26 @@ import stbi "vendor:stb/image"
 // A 64x64 colour checker for the channels, sampled bilinear with repeat.
 TEX :: 64
 
-texel :: proc(x, y: int) -> [4]f32 {
-	xx := ((x % TEX) + TEX) % TEX
-	yy := ((y % TEX) + TEX) % TEX
-	on := ((xx / 8) + (yy / 8)) % 2 == 0
-	return {f32(xx) / TEX, f32(yy) / TEX, 0.9 if on else 0.2, 1}
-}
-
-sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-	fx := uv.x * TEX - 0.5
-	fy := uv.y * TEX - 0.5
-	x0 := int(fx) if fx >= 0 else int(fx) - 1
-	y0 := int(fy) if fy >= 0 else int(fy) - 1
-	tx := fx - f32(x0)
-	ty := fy - f32(y0)
-	a := texel(x0, y0)
-	b := texel(x0 + 1, y0)
-	c := texel(x0, y0 + 1)
-	d := texel(x0 + 1, y0 + 1)
-	return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty
+make_checker_channel :: proc(allocator := context.allocator) -> oksl.Channel_Image {
+	px := make([]u8, TEX * TEX * 4, allocator)
+	for y in 0 ..< TEX {
+		for x in 0 ..< TEX {
+			on := ((x / 8) + (y / 8)) % 2 == 0
+			off := (y * TEX + x) * 4
+			px[off + 0] = u8(f32(x) / TEX * 255 + 0.5)
+			px[off + 1] = u8(f32(y) / TEX * 255 + 0.5)
+			px[off + 2] = u8((f32(0.9) if on else f32(0.2)) * 255 + 0.5)
+			px[off + 3] = 255
+		}
+	}
+	return oksl.Channel_Image{
+		format = .Rgba8,
+		pixels = px,
+		width  = TEX,
+		height = TEX,
+		wrap   = {.Repeat, .Repeat},
+		filter = .Linear,
+	}
 }
 
 main :: proc() {
@@ -67,7 +69,7 @@ main :: proc() {
 		fmt.eprint(oksl.format_errors(errors, context.temp_allocator))
 		os.exit(1)
 	}
-	block := make([]u8, m.block_size)
+	block := slice.to_bytes(make([]u32, (m.block_size + 3) / 4))[:m.block_size]
 	oksl.write_builtins(block, {resolution = {f32(w), f32(h), 1}, time = t, frame = 90, frame_rate = 60, channel_resolution = {{TEX, TEX, 1}, {TEX, TEX, 1}, {TEX, TEX, 1}, {TEX, TEX, 1}}})
 	oksl.set_uniform(m, block, "uSpeed", {0.5})
 	oksl.set_uniform(m, block, "uScale", {1.5})
@@ -85,9 +87,11 @@ main :: proc() {
 	scratch: oksl.Scratch
 	defer oksl.scratch_destroy(&scratch)
 	start := time.tick_now()
-	// The checker's size, for texture()'s level and texelFetch's range.
-	sizes := [oksl.SAMPLER_COUNT][3]i32{0 ..< oksl.SAMPLER_COUNT = {TEX, TEX, 1}}
-	oksl.run(&m.program, block, w, h, pixels, w * 4, &scratch, {sampler = sampler, channel_sizes = sizes[:]})
+	checker := make_checker_channel(context.temp_allocator)
+	chans := [oksl.SAMPLER_COUNT]oksl.Channel_Image{0 ..< oksl.SAMPLER_COUNT = checker}
+	fp: oksl.Fixed_Push
+	push, run_opts := oksl.fixed_push(&fp, m, block, chans[:])
+	oksl.run(&m.program, push, w, h, pixels, w * 4, &scratch, run_opts)
 	fmt.printfln("%s: %d instructions, %d slots, %.1f ms", os.args[1], len(m.program.code), m.program.num_slots, time.duration_milliseconds(time.tick_since(start)))
 	stbi.write_png(strings.clone_to_cstring(os.args[2]), i32(w), i32(h), 4, raw_data(pixels), c.ptrdiff_t(w * 4))
 }

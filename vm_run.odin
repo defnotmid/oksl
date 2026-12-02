@@ -9,16 +9,7 @@ import "core:math/linalg"
 // neighbours like a GPU's fine derivatives, and a block of neighbouring
 // pixels diverges little.
 
-// Samples channel `channel` at normalized `uv` (origin top-left) and mip
-// level `lod`; returns RGBA. The level texture() picks is fractional and
-// may be below 0 (magnified, -inf where uv is constant): clamp it to the
-// levels the channel has. `layer` is a sampler2DArray's, its coordinate
-// rounded to nearest even (0 for a sampler2D): clamp it to the layers.
-Sampler_Proc :: #type proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32
-
 Run_Options :: struct {
-	sampler:  Sampler_Proc,
-	user:     rawptr,
 	// Region to shade in layer pixels, clipped to the layer; zero means
 	// the whole layer. Its pixels come out as a whole-layer run's do.
 	x, y:           int,
@@ -30,41 +21,13 @@ Run_Options :: struct {
 	// still sees full-layer coordinates, uv, varyings and derivatives.
 	region_targets: bool,
 	// The stage inputs by location. Absent ones are zero, except location
-	// 0, which is the layer's uv (what the layer vertex shader writes).
+	// 0, which is the layer's uv.
 	varyings: []Varying,
-	// Each channel's size in texels (level 0) and its layers (a
-	// sampler2DArray's; ignored for a sampler2D): textureSize's in GLSL
-	// shaders (Shadertoy's is iChannelResolution), the level texture() and
-	// textureGrad pick, and in every profile, Shadertoy's too, the texels
-	// texelFetch reads: the sampler is called only for a texel, level and
-	// layer inside them (a full mip chain of w x h, level l max(w >> l, 1)
-	// x max(h >> l, 1) while max(w, h) >> l is not 0, or channel_levels'
-	// levels of it), and (0, 0, 0, 0) is read anywhere else. A channel
-	// without one is 0x0: texture() samples it at its bias, and texelFetch
-	// reads 0. Ignored under Layout.Oplat (sizes come from `textures[handle]`).
-	channel_sizes: [][3]i32,
-	// Each channel's mip levels for texelFetch: n > 0 means levels 0 ..< n
-	// of channel_sizes' chain (n at most 16, as a Channel_Image's levels,
-	// ensured once per run), so
-	// texelFetch reads 0 at a level from n on without calling the sampler;
-	// 0, or a channel past the end, the full chain. Set it to the GPU
-	// texture's num_levels for the CPU to match the GPU: a texture of one
-	// level reads 0 there at every lod above 0, where the full chain calls
-	// the sampler. texture(), textureLod and textureGrad pass the sampler
-	// their level whatever it is, and a bound image has its own levels.
-	// Ignored under Layout.Oplat (mip levels come from `textures[handle]`).
-	channel_levels: []i32,
 	// run_vertex: gl_VertexID of its first vertex (vertex i's is
 	// first_vertex + i), as a draw's first vertex counts on the GPU.
 	first_vertex: int,
 	// run_vertex: gl_InstanceID for every vertex in this call.
 	instance: int,
-	// The storage buffers' words, in SDL_GPU binding order
-	// (Module.storage_buffers: read-only first, then read-write/writeonly).
-	// A read past a buffer's words gives 0 here and a write past them is
-	// dropped; on the GPU out-of-bounds access is undefined (Metal reads past
-	// the buffer).
-	buffers: [][]u32,
 	// Memory spans for resolving 64-bit GPU pointers in the push block:
 	// - each non-empty span must have a non-zero `base` (a pointer of 0 is null);
 	// - pointers and each non-empty span's `bytes` slice must be 4-byte aligned
@@ -75,26 +38,26 @@ Run_Options :: struct {
 	//   its span's bytes give 0, and writes past them are dropped;
 	// - `fixed_push`'s single span is not to be mixed with a host's own spans.
 	spans:   []Gpu_Span,
-	// The storage images for run_compute, in SDL_GPU binding order
-	// (Module.storage_images: read-only first, then read-write/writeonly), or
-	// the storage-image table indexed by (handle & 0xFFFF) under Layout.Oplat.
-	// Under Layout.Oplat, an out-of-range handle index, empty image
-	// (`width == 0 && height == 0 && len(data) == 0`), or entry whose format
-	// differs from the field's declared format resolves as unbound (`imageLoad`
-	// reads 0, `imageStore` is dropped, `imageSize` gives `0x0`).
+	// Storage-image table for run_compute indexed by (handle & 0xFFFF).
+	// An out-of-range handle index, empty image (`width == 0 && height == 0 && len(data) == 0`),
+	// or entry whose format differs from the field's declared format resolves as
+	// unbound (`imageLoad` reads 0, `imageStore` is dropped, `imageSize` gives `0x0`).
 	// Out-of-bounds loads read 0 and out-of-bounds stores are dropped.
 	images:         []Storage_Image,
-	// Optional 2D images bound to sampled channels, indexed by channel
-	// (Channel_Image); the others, and entries without texels, call
-	// `sampler`.
-	channel_images: []Channel_Image,
-	// Texture and sampler tables under Layout.Oplat (indexed by handle & 0xFFFF).
+	// Texture and sampler tables indexed by (handle & 0xFFFF).
 	// A texture entry's own filter and wrap are ignored; the sampler entry sets them.
 	textures:       []Channel_Image,
 	samplers:       []Gpu_Sampler,
 }
 
-// Sampler state entry in Run_Options.samplers under Layout.Oplat.
+@(private)
+Run_Resources :: struct {
+	buffers:        [][]u32,
+	channel_images: []Channel_Image,
+	images:         []Storage_Image,
+}
+
+// Sampler state entry in Run_Options.samplers.
 Gpu_Sampler :: struct {
 	filter: Channel_Filter,
 	wrap:   [2]Channel_Wrap,
@@ -166,7 +129,6 @@ fixed_push :: proc "contextless" (
 	opts:     Run_Options = {},
 ) -> (push: []u8, run_opts: Run_Options) {
 	ensure_contextless(fp != nil && m != nil, "oksl: fixed_push requires non-nil fp and module")
-	ensure_contextless(m.layout == .Oplat, "oksl: fixed_push requires Layout.Oplat")
 	ensure_contextless(len(opts.spans) == 0, "oksl: fixed_push manages Run_Options.spans; do not pass host spans")
 	ensure_contextless(len(uniforms) == 0 || uintptr(raw_data(uniforms)) & 3 == 0, "oksl: fixed_push uniforms must be 4-byte aligned")
 	if m.push.size == 0 {
@@ -280,8 +242,7 @@ Channel_Level :: struct {
 // texels (level 0) of `format`, rows `stride` bytes apart (0: tightly
 // packed), each axis addressed by `wrap` ({u, v}), filtered by `filter`,
 // with the mip levels above level 0 in `levels`. An entry with neither
-// `data` nor `pixels` leaves the channel unbound so `Run_Options.sampler`
-// is used. Coordinates address it as the GPU addresses a texture: uv (0, 0)
+// `data` nor `pixels` leaves the channel unbound (reads zero). Coordinates address it as the GPU addresses a texture: uv (0, 0)
 // is the first texel of the first row.
 //
 // The level: texture() takes the bias plus the level the quad's
@@ -386,9 +347,10 @@ channel_levels_layout :: proc(levels: []Channel_Level, texels: []$T, format: Cha
 
 // Fills `im.levels` (caller-owned, sized as Channel_Image requires, e.g.
 // by channel_levels_layout) from level 0, each level from the one above
-// and each layer on its own, as SDL_GPU's GenerateMipmapsForGPUTexture's
-// linear blit does (measured against RADV, tools/gpu_parity's
-// built_levels): texel (x, y) of a `w x h` level reads its `sw x sh`
+// and each layer on its own, matching a GPU linear mip blit (originally
+// measured against RADV's Vulkan mipmap blit; exercised against Vulkan and
+// Metal in tools/vk_push and tools/metal_push, and in
+// test_channel_build_levels): texel (x, y) of a `w x h` level reads its `sw x sh`
 // parent at the centre's coordinate `(x + 0.5) * sw / w - 0.5` (exactly;
 // likewise y), the four texels around it clamped to the edge, blended by
 // each axis's fraction rounded to 1/256 (to nearest even, as the
@@ -676,14 +638,10 @@ validate_channel_level :: proc(texels: int, w, h, stride, tb: int, format: Chann
 	}
 }
 
-// The channels' options, once per run: channel_levels and each bound
-// image.
+// Validated once per run: each bound channel image.
 @(private)
-validate_channels :: proc(p: ^Program, opts: Run_Options) {
-	for n in opts.channel_levels {
-		ensure(n >= 0 && n <= CHANNEL_MAX_LEVELS, "oksl: Run_Options.channel_levels must be 0 to 16")
-	}
-	for im, ch in opts.channel_images {
+validate_channels :: proc(p: ^Program, res: Run_Resources) {
+	for im, ch in res.channel_images {
 		if !channel_bound(im) {
 			continue
 		}
@@ -756,16 +714,12 @@ fill_chan_level :: proc "contextless" (dst: ^Chan_Level, texels: rawptr, w, h, s
 	return
 }
 
-// Channels past `images` and unbound entries get ptr = nil; the rest
-// their levels (validated by validate_channels).
+// Channels past `images` and unbound entries get the 1x1 zero RGBA8 fallback;
+// bound entries get their levels (validated by validate_channels).
 @(private)
 fill_chan_imgs :: proc "contextless" (dst: []Chan_Img, images: []Channel_Image) {
 	for i in 0 ..< len(dst) {
-		if i >= len(images) || !channel_bound(images[i]) {
-			dst[i].ptr = nil
-			continue
-		}
-		im := images[i]
+		im := images[i] if i < len(images) && channel_bound(images[i]) else oplat_empty_channel()
 		d := &dst[i]
 		comps := im.components
 		switch im.format {
@@ -809,9 +763,14 @@ fill_chan_imgs :: proc "contextless" (dst: []Chan_Img, images: []Channel_Image) 
 	}
 }
 
-// No channel bound: what runs without channel_images reads.
-@(private, rodata)
-CHAN_IMGS_NONE: [SAMPLER_COUNT]Chan_Img
+// No channel bound: pre-filled with 1x1 zero RGBA8 entries.
+@(private)
+chan_imgs_empty: [SAMPLER_COUNT]Chan_Img
+
+@(init, private)
+init_chan_imgs_empty :: proc "contextless" () {
+	fill_chan_imgs(chan_imgs_empty[:], nil)
+}
 
 // A 2D storage image for run_compute: `width x height` texels in `data`,
 // `stride` bytes per row (0 means tightly packed: width * texel bytes).
@@ -924,16 +883,11 @@ read_oplat_handle :: proc(uniforms: []u8, spans: []Gpu_Span, h: Oplat_Handle_Bin
 	return 0, true
 }
 
-// Resolves 64-bit push-block pointer fields from `opts.spans` and texture/sampler
-// handle pairs from `opts.textures`/`opts.samplers` into `scratch` once per run.
+// Resolves 64-bit push-block pointer fields from `opts.spans`, texture/sampler
+// handle pairs from `opts.textures`/`opts.samplers`, and storage images from
+// `opts.images` into `scratch` once per run.
 @(private)
-resolve_run_buffers :: proc(p: ^Program, uniforms: []u8, scratch: ^Scratch, opts: ^Run_Options) {
-	if p.layout != .Oplat {
-		return
-	}
-	ensure(len(opts.buffers) == 0, "oksl: do not pass Run_Options.buffers under Layout.Oplat; use Run_Options.spans")
-	ensure(len(opts.channel_images) == 0, "oksl: do not pass Run_Options.channel_images under Layout.Oplat; use Run_Options.textures and Run_Options.samplers")
-	ensure(opts.sampler == nil, "oksl: do not pass Run_Options.sampler under Layout.Oplat; use Run_Options.textures and Run_Options.samplers")
+resolve_run_resources :: proc(p: ^Program, uniforms: []u8, scratch: ^Scratch, opts: Run_Options) -> (res: Run_Resources) {
 	if len(p.ptr_offsets) > 0 {
 		if len(scratch.resolved_bufs) < len(p.ptr_offsets) {
 			resize(&scratch.resolved_bufs, len(p.ptr_offsets))
@@ -966,7 +920,7 @@ resolve_run_buffers :: proc(p: ^Program, uniforms: []u8, scratch: ^Scratch, opts
 				}
 			}
 		}
-		opts.buffers = scratch.resolved_bufs[:len(p.ptr_offsets)]
+		res.buffers = scratch.resolved_bufs[:len(p.ptr_offsets)]
 	}
 	if len(p.oplat_channels) > 0 {
 		if len(scratch.resolved_chans) < len(p.oplat_channels) {
@@ -996,7 +950,7 @@ resolve_run_buffers :: proc(p: ^Program, uniforms: []u8, scratch: ^Scratch, opts
 			}
 			scratch.resolved_chans[i] = im
 		}
-		opts.channel_images = scratch.resolved_chans[:len(p.oplat_channels)]
+		res.channel_images = scratch.resolved_chans[:len(p.oplat_channels)]
 	}
 	if len(p.oplat_images) > 0 {
 		if len(scratch.resolved_imgs) < len(p.oplat_images) {
@@ -1016,8 +970,9 @@ resolve_run_buffers :: proc(p: ^Program, uniforms: []u8, scratch: ^Scratch, opts
 			}
 			scratch.resolved_imgs[i] = resolved
 		}
-		opts.images = scratch.resolved_imgs[:len(p.oplat_images)]
+		res.images = scratch.resolved_imgs[:len(p.oplat_images)]
 	}
+	return res
 }
 
 @(private)
@@ -1028,6 +983,7 @@ Runner :: struct {
 	shared:        []u32,
 	uniforms:      []u8,
 	opts:          Run_Options,
+	res:           Run_Resources,
 	chan_imgs:     ^[SAMPLER_COUNT]Chan_Img,
 	// The batch's lanes: the exec mask it starts with.
 	lanes:         Lane_Mask,
@@ -1037,20 +993,20 @@ Runner :: struct {
 // A runner over `scratch` with the program's constants and uniforms loaded,
 // and what follows from them alone computed.
 @(private)
-runner_begin :: proc(p: ^Program, scratch: ^Scratch, uniforms: []u8, opts: Run_Options) -> Runner {
+runner_begin :: proc(p: ^Program, scratch: ^Scratch, uniforms: []u8, opts: Run_Options, res: Run_Resources) -> Runner {
 	if len(scratch.regs) < max(p.num_slots, 1) {
 		resize(&scratch.regs, max(p.num_slots, 1))
 	}
 	if len(scratch.masks) < max(p.num_masks, 2) {
 		resize(&scratch.masks, max(p.num_masks, 2))
 	}
-	r := Runner{p = p, regs = scratch.regs[:], masks = scratch.masks[:], uniforms = uniforms, opts = opts, chan_imgs = &CHAN_IMGS_NONE}
-	if len(opts.channel_images) > 0 {
+	r := Runner{p = p, regs = scratch.regs[:], masks = scratch.masks[:], uniforms = uniforms, opts = opts, res = res, chan_imgs = &chan_imgs_empty}
+	if len(res.channel_images) > 0 {
 		if len(scratch.chans) < SAMPLER_COUNT {
 			resize(&scratch.chans, SAMPLER_COUNT)
 		}
 		r.chan_imgs = (^[SAMPLER_COUNT]Chan_Img)(raw_data(scratch.chans))
-		fill_chan_imgs(r.chan_imgs[:], opts.channel_images)
+		fill_chan_imgs(r.chan_imgs[:], res.channel_images)
 	}
 	for c in p.consts {
 		r.regs[c[0]] = c[1]
@@ -1145,14 +1101,13 @@ validate_region_targets :: proc(width, height: int, opts: Run_Options, targets: 
 @(private)
 runner_run :: proc(p: ^Program, uniforms: []u8, width, height: int, opts: Run_Options, out: []u8, stride: int, targets: [][][4]f32, scratch: ^Scratch) {
 	ensure(p.stage == .Fragment, "oksl: run requires a fragment program")
-	opts := opts
-	resolve_run_buffers(p, uniforms, scratch, &opts)
-	validate_channels(p, opts)
+	res := resolve_run_resources(p, uniforms, scratch, opts)
+	validate_channels(p, res)
 	if opts.region_targets {
 		validate_region_targets(width, height, opts, targets)
 	}
 	if p.jit_body != nil {
-		jit_runner_run(p, uniforms, width, height, opts, out, stride, targets, scratch)
+		jit_runner_run(p, uniforms, width, height, opts, res, out, stride, targets, scratch)
 		return
 	}
 	x0, y0 := opts.x, opts.y
@@ -1173,7 +1128,7 @@ runner_run :: proc(p: ^Program, uniforms: []u8, width, height: int, opts: Run_Op
 	if opts.region_targets {
 		out_x, out_y, out_stride = start_x, start_y, w
 	}
-	r := runner_begin(p, scratch, uniforms, opts)
+	r := runner_begin(p, scratch, uniforms, opts, res)
 	// Each lane's pixel in the batch.
 	lx, ly: [LANES]int
 	lxf, lyf: F_Lanes
@@ -1288,60 +1243,27 @@ runner_run :: proc(p: ^Program, uniforms: []u8, width, height: int, opts: Run_Op
 
 // ---- vertices and quads: for hosts that rasterize ----------------------------------------
 
-// What an attribute's data holds per vertex: 1 to 4 components of f32, i32
-// or u32, or four packed ones as SDL_GPU's formats of the name have them.
-Vertex_Format :: enum u8 {
-	Float,
-	Float2,
-	Float3,
-	Float4,
-	Int,
-	Int2,
-	Int3,
-	Int4,
-	Uint,
-	Uint2,
-	Uint3,
-	Uint4,
-	// Four u8, each / 255, as floats.
-	Ubyte4_Norm,
-	// Four u16, as uints.
-	Ushort4,
-}
-
-@(private, rodata)
-FORMAT_BASES := [3]Base{.Float, .Int, .Uint}
-
-// A vertex attribute: vertex i's value at `data + i * stride` bytes.
-Attribute :: struct {
-	data:   rawptr,
-	stride: int,
-	format: Vertex_Format,
-}
-
-// Runs a vertex program over `count` vertices. `attributes[n]` feeds the
-// input at location n (absent or nil data: (0, 0, 0, 1)); `position[i]`
-// receives vertex i's gl_Position and `varyings[i * p.varying_floats:]`
-// its outputs at their offsets (Stage_Var_Info.offset), integers (flat) as
-// their bits, so every 32-bit value is exact. Threads may run one program
-// at once, each with its own scratch.
-run_vertex :: proc(p: ^Program, uniforms: []u8, attributes: []Attribute, count: int, position: [][4]f32, varyings: []f32, scratch: ^Scratch, opts := Run_Options{}) {
+// Runs a vertex program over `count` vertices (`gl_VertexID` /
+// `gl_InstanceID` / push block inputs). `position[i]` receives vertex i's
+// gl_Position and `varyings[i * p.varying_floats:]` its outputs at their
+// offsets (Stage_Var_Info.offset), integers (flat) as their bits, so every
+// 32-bit value is exact. Threads may run one program at once, each with its
+// own scratch.
+run_vertex :: proc(p: ^Program, uniforms: []u8, count: int, position: [][4]f32, varyings: []f32, scratch: ^Scratch, opts := Run_Options{}) {
 	ensure(p.stage == .Vertex, "oksl: run_vertex requires a vertex program")
-	opts := opts
-	resolve_run_buffers(p, uniforms, scratch, &opts)
-	validate_channels(p, opts)
+	res := resolve_run_resources(p, uniforms, scratch, opts)
+	validate_channels(p, res)
 	if count <= 0 {
 		return
 	}
 	if p.jit_body != nil {
-		jit_run_vertex(p, uniforms, attributes, count, position, varyings, scratch, opts)
+		jit_run_vertex(p, uniforms, count, position, varyings, scratch, opts, res)
 		return
 	}
-	r := runner_begin(p, scratch, uniforms, opts)
+	r := runner_begin(p, scratch, uniforms, opts, res)
 	n := p.varying_floats
 	for first := 0; first < count; first += LANES {
 		lanes := min(count - first, LANES)
-		// Per component, one of: absent (0, 0, 0, 1), as stored, converted.
 		for v in p.inputs {
 			if v.kind == .Vertex_ID {
 				reg := &r.regs[v.slot]
@@ -1350,34 +1272,6 @@ run_vertex :: proc(p: ^Program, uniforms: []u8, attributes: []Attribute, count: 
 			}
 			if v.kind == .Instance_ID {
 				continue
-			}
-			a := attributes[v.location] if int(v.location) < len(attributes) else Attribute{}
-			comps := 4
-			if a.format <= .Uint4 {
-				comps = int(a.format) % 4 + 1
-			}
-			for k in 0 ..< int(v.n) {
-				reg := &r.regs[v.slot + i32(k)]
-				if a.data == nil || k >= comps {
-					fill := convert_bits(1 if k == 3 else 0, .Int, v.base)
-					for l in 0 ..< lanes {reg[l] = fill}
-					continue
-				}
-				vertex := uintptr(a.data) + uintptr(first * a.stride)
-				#partial switch a.format {
-				case .Ubyte4_Norm:
-					for l in 0 ..< lanes {reg[l] = convert_bits(fbits(f32((^u8)(vertex + uintptr(l * a.stride + k))^) / 255), .Float, v.base)}
-				case .Ushort4:
-					for l in 0 ..< lanes {reg[l] = convert_bits(u32((^u16)(vertex + uintptr(l * a.stride + k * 2))^), .Uint, v.base)}
-				case:
-					from := FORMAT_BASES[int(a.format) / 4]
-					words := vertex + uintptr(k * 4)
-					if from == v.base {
-						for l in 0 ..< lanes {reg[l] = (^u32)(words + uintptr(l * a.stride))^}
-					} else {
-						for l in 0 ..< lanes {reg[l] = convert_bits((^u32)(words + uintptr(l * a.stride))^, from, v.base)}
-					}
-				}
 			}
 		}
 		r.masks[MASK_EXEC] = transmute(Lane_Mask)Lane_Bits((1 << uint(lanes)) - 1)
@@ -1437,17 +1331,16 @@ Fragment_Quads :: struct {
 // own scratch.
 run_fragment :: proc(p: ^Program, uniforms: []u8, quads: Fragment_Quads, targets: [][][4]f32, shaded: []Quad_Lanes, scratch: ^Scratch, opts := Run_Options{}, sample_masks: []u32 = nil) {
 	ensure(p.stage == .Fragment, "oksl: run_fragment requires a fragment program")
-	opts := opts
-	resolve_run_buffers(p, uniforms, scratch, &opts)
-	validate_channels(p, opts)
+	res := resolve_run_resources(p, uniforms, scratch, opts)
+	validate_channels(p, res)
 	if quads.count <= 0 {
 		return
 	}
 	if p.jit_body != nil {
-		jit_run_fragment(p, uniforms, quads, targets, shaded, scratch, opts, sample_masks)
+		jit_run_fragment(p, uniforms, quads, targets, shaded, scratch, opts, res, sample_masks)
 		return
 	}
-	r := runner_begin(p, scratch, uniforms, opts)
+	r := runner_begin(p, scratch, uniforms, opts, res)
 	total := quads.count * 4
 	// The output at each location (n == 0: none).
 	outs: [FRAGMENT_OUTPUTS]Program_Var
@@ -1542,18 +1435,17 @@ run_fragment :: proc(p: ^Program, uniforms: []u8, quads: Fragment_Quads, targets
 // `gl_WorkGroupID = (g % groups.x, (g / groups.x) % groups.y, g / (groups.x * groups.y))`.
 // Local sizes below 64 leave the rest of a batch's lanes idle; threads may
 // run disjoint workgroup ranges at once, each with its own scratch. Panics
-// when `opts.buffers` or `opts.images` is missing declared resources or a
-// `Storage_Image` has a mismatched format, negative dimensions, or an
+// when resolved push resources or `opts.images` are missing declared images
+// or a `Storage_Image` has a mismatched format, negative dimensions, or an
 // undersized `stride` / `data` slice.
 run_compute :: proc(p: ^Program, uniforms: []u8, groups: [3]int, scratch: ^Scratch, opts := Run_Options{}, first_group := 0, group_count := -1) {
 	ensure(p.stage == .Compute, "oksl: run_compute requires a compute program")
-	opts := opts
-	resolve_run_buffers(p, uniforms, scratch, &opts)
-	ensure(len(opts.buffers) >= p.num_buffers, "oksl: Run_Options.buffers has fewer buffers than declared")
-	ensure(len(opts.images) >= len(p.image_formats), "oksl: Run_Options.images has fewer images than declared")
-	validate_channels(p, opts)
+	res := resolve_run_resources(p, uniforms, scratch, opts)
+	ensure(len(res.buffers) >= p.num_buffers, "oksl: Run_Options.buffers has fewer buffers than declared")
+	ensure(len(res.images) >= len(p.image_formats), "oksl: Run_Options.images has fewer images than declared")
+	validate_channels(p, res)
 	for want_fmt, i in p.image_formats {
-		im := opts.images[i]
+		im := res.images[i]
 		ensure(im.format == want_fmt, "oksl: Storage_Image.format does not match shader declaration")
 		ensure(im.width >= 0 && im.height >= 0 && im.width <= int(max(i32)) && im.height <= int(max(i32)), "oksl: Storage_Image dimensions out of range")
 		tb := image_texel_bytes(want_fmt)
@@ -1584,8 +1476,8 @@ run_compute :: proc(p: ^Program, uniforms: []u8, groups: [3]int, scratch: ^Scrat
 			return
 		}
 	}
-	if p.jit_body != nil && images_fit_i32(opts.images[:len(p.image_formats)]) {
-		jit_run_compute(p, uniforms, groups, start, end, scratch, opts)
+	if p.jit_body != nil && images_fit_i32(res.images[:len(p.image_formats)]) {
+		jit_run_compute(p, uniforms, groups, start, end, scratch, opts, res)
 		return
 	}
 	ls := [3]int{max(int(p.local_size[0]), 1), max(int(p.local_size[1]), 1), max(int(p.local_size[2]), 1)}
@@ -1600,7 +1492,7 @@ run_compute :: proc(p: ^Program, uniforms: []u8, groups: [3]int, scratch: ^Scrat
 			}
 		}
 	}
-	r := runner_begin(p, scratch, uniforms, opts)
+	r := runner_begin(p, scratch, uniforms, opts, res)
 	if p.shared_words > 0 {
 		if len(scratch.shared) < p.shared_words {
 			resize(&scratch.shared, p.shared_words)
@@ -2796,7 +2688,7 @@ execute :: proc(r: ^Runner, code: []Instr, start_pc := 0) -> int #no_bounds_chec
 		case .Load_Buf:
 			// The word index in 32 bits, wrapping as SPIR-V's and Metal's
 			// do; past the host's words, 0.
-			words := r.opts.buffers[in_.k] if int(in_.k) < len(r.opts.buffers) else nil
+			words := r.res.buffers[in_.k] if int(in_.k) < len(r.res.buffers) else nil
 			idx := &regs[in_.a]
 			for i in 0 ..< i32(in_.n) {
 				d := &regs[in_.dst + i]
@@ -2806,39 +2698,26 @@ execute :: proc(r: ^Runner, code: []Instr, start_pc := 0) -> int #no_bounds_chec
 				}
 			}
 		case .Store_Buf:
-			if exec == {} || int(in_.k) >= len(r.opts.buffers) {
+			if exec == {} || int(in_.k) >= len(r.res.buffers) {
 				break
 			}
-			store_buf_lanes(raw_data(regs), r.opts.buffers[in_.k], in_, transmute(Lane_Bits)exec)
+			store_buf_lanes(raw_data(regs), r.res.buffers[in_.k], in_, transmute(Lane_Bits)exec)
 		case .Image_Load:
 			load_image(r, in_, exec)
 		case .Image_Store:
 			store_image(r, in_, exec)
 		case .Image_Size:
 			w, h: i32
-			if int(in_.k) < len(r.opts.images) {
-				im := r.opts.images[in_.k]
+			if int(in_.k) < len(r.res.images) {
+				im := r.res.images[in_.k]
 				w, h = i32(max(im.width, 0)), i32(max(im.height, 0))
 			}
 			regs[dst] = u32(w)
 			regs[dst + 1] = u32(h)
 		case .Texture_Size:
 			ch := int(in_.k)
-			if im := &r.chan_imgs[ch]; im.ptr != nil {
-				bound_size_lanes(im, in_.d != 0, raw_data(&regs[a]), raw_data(&regs[dst]), raw_data(&regs[dst + 1]), raw_data(&regs[dst + 2]) if in_.n == 3 else nil, LANES)
-				break
-			}
-			size := channel_size(r, ch)
-			for l in 0 ..< LANES {
-				// Negative lods shift everything out.
-				lod := regs[a][l]
-				for i in 0 ..< i32(2) {
-					regs[dst + i][l] = u32(max(size[i] >> lod, 1) if size[i] > 0 else 0)
-				}
-				if in_.n == 3 {
-					regs[dst + 2][l] = u32(size.z)
-				}
-			}
+			im := &r.chan_imgs[ch]
+			bound_size_lanes(im, in_.d != 0, raw_data(&regs[a]), raw_data(&regs[dst]), raw_data(&regs[dst + 1]), raw_data(&regs[dst + 2]) if in_.n == 3 else nil, LANES)
 		case .Mask_Copy:
 			masks[dst] = masks[a]
 		case .Mask_Cond:
@@ -2909,7 +2788,7 @@ execute :: proc(r: ^Runner, code: []Instr, start_pc := 0) -> int #no_bounds_chec
 		case .Atomic_Shared:
 			atomic_shared_lanes(raw_data(regs), raw_data(r.shared), in_, transmute(Lane_Bits)exec)
 		case .Atomic_Buf:
-			words := r.opts.buffers[in_.d] if int(in_.d) < len(r.opts.buffers) else nil
+			words := r.res.buffers[in_.d] if int(in_.d) < len(r.res.buffers) else nil
 			atomic_buf_lanes(raw_data(regs), words, in_, transmute(Lane_Bits)exec)
 		case .Barrier:
 			if r.split_barrier {
@@ -3533,191 +3412,27 @@ bound_size_lod_lanes :: proc "contextless" (im: ^Chan_Img, lods: [^]u32, dx, dy:
 	}
 }
 
-// Of eight lanes (two 2x2 quads) with `run` running, the ones a fragment
-// shader's texelFetch of a channel without an image fetches for (of those
-// the batch has): every lane of a quad with a running lane, as a GPU's
-// helper invocations fetch for the quad's derivatives.
-@(private)
-fetch_quad_lanes8 :: #force_inline proc "contextless" (run: u32) -> u32 {
-	return u32(0xf if run & 0xf != 0 else 0) | u32(0xf0 if run & 0xf0 != 0 else 0)
-}
-
-// texelFetch of a channel without an image, eight lanes of texel (x, y),
-// layer z (a sampler2DArray's) and lod L: what the sampler callback
-// receives (uv, lod), and in `ok` bit l whether lane l is inside a full
-// mip chain of the channel's size w x h (levels max(w >> l, 1) x max(h >>
-// l, 1) while max(w, h) >> l is not 0), or its first `levels` levels when
-// that is not 0 (Run_Options.channel_levels), its level and `size.z`
-// layers; outside, texelFetch reads (0, 0, 0, 0) without a call, as GPUs
-// and bound images do. Inside, uv is the texel's centre in its level
-// (flipped: 1 - v), never NaN, and lod L. The interpreter and the JIT's
-// helper both.
-@(private)
-texel_fetch_args8 :: #force_inline proc "contextless" (px, py, pz, pl: ^u32, size: [3]i32, levels: i32, arr, flip: bool, cu, cv, cl: ^f32) -> (ok: u32) {
-	U :: #simd[8]u32
-	I :: #simd[8]i32
-	x, y, z, L := intrinsics.unaligned_load((^U)(px)), intrinsics.unaligned_load((^U)(py)), intrinsics.unaligned_load((^U)(pz)), intrinsics.unaligned_load((^U)(pl))
-	w, h := u32(max(size.x, 0)), u32(max(size.y, 0))
-	if w == 0 || h == 0 {
-		return 0
-	}
-	// Shifts of 32 or more give 0.
-	lw := intrinsics.simd_max(intrinsics.simd_shr(U(w), L), U(1))
-	lh := intrinsics.simd_max(intrinsics.simd_shr(U(h), L), U(1))
-	in_ := intrinsics.simd_lanes_ne(intrinsics.simd_shr(U(max(w, h)), L), U(0)) & intrinsics.simd_lanes_lt(x, lw) & intrinsics.simd_lanes_lt(y, lh)
-	if levels > 0 {
-		in_ &= intrinsics.simd_lanes_lt(L, U(u32(levels)))
-	}
-	if arr {
-		in_ &= intrinsics.simd_lanes_lt(z, U(u32(max(size.z, 0))))
-	}
-	// Inside, x, y, L and the level's sides are below 2^31: converted as
-	// ints.
-	u := (cast(F8)transmute(I)x + 0.5) / cast(F8)transmute(I)lw
-	v := (cast(F8)transmute(I)y + 0.5) / cast(F8)transmute(I)lh
-	if flip {
-		v = v * -1 + 1
-	}
-	intrinsics.unaligned_store((^F8)(cu), u)
-	intrinsics.unaligned_store((^F8)(cv), v)
-	intrinsics.unaligned_store((^F8)(cl), cast(F8)transmute(I)L)
-	return intrinsics.simd_reduce_or(in_ & U{1, 2, 4, 8, 16, 32, 64, 128})
-}
-
 // A sample: dst = channel k at uv a, lod b (Texture_Bias: b plus the
 // level the uv derivatives pick in the channel's texels, one per quad from
-// its top row and left column, as GPUs' texture units pick it). Quads
-// with a running lane (`exec`) are sampled; the others read 0.
+// its top row and left column, as GPUs' texture units pick it).
 @(private)
 sample_texture :: proc(r: ^Runner, in_: Instr, exec: Lane_Mask) #no_bounds_check {
 	regs := r.regs
-	ch := int(in_.k)
-	dst := in_.dst
-	if im := &r.chan_imgs[ch]; im.ptr != nil {
-		if in_.op == .Texel_Fetch {
-			fetch_bound(im, regs, in_.a, in_.b, in_.dst, (in_.d & 1) != 0, in_.n == 3)
-		} else {
-			// Fields, not the Instr: an Instr passed by reference out of
-			// line would make execute keep every instruction in memory.
-			sample_bound(r, im, in_.op == .Texture_Bias, in_.a, in_.b, in_.dst)
-		}
-		return
-	}
-	for i in 0 ..< i32(4) {
-		regs[dst + i] = {}
-	}
-	if r.opts.sampler == nil {
-		return
-	}
-	size := channel_size(r, ch)
-	running, have := transmute(Lane_Bits)exec, transmute(Lane_Bits)r.lanes
+	im := &r.chan_imgs[in_.k]
 	if in_.op == .Texel_Fetch {
-		px, py, pz, lb := &regs[in_.a], &regs[in_.a + 1], &regs[in_.a + 2 if in_.n == 3 else in_.a], &regs[in_.b]
-		arr, flip := in_.n == 3, (in_.d & 1) != 0
-		levels := r.opts.channel_levels[ch] if ch < len(r.opts.channel_levels) else 0
-		for g := 0; g < LANES; g += 8 {
-			// Compute has no quads: its running lanes fetch.
-			run8 := u32(running >> uint(g)) & 0xff
-			calls := run8
-			if r.p.stage != .Compute {
-				calls = fetch_quad_lanes8(run8) & u32(have >> uint(g))
-			}
-			if calls == 0 {
-				continue
-			}
-			u, v, lod: [8]f32
-			calls &= texel_fetch_args8(&px[g], &py[g], &pz[g], &lb[g], size, levels, arr, flip, &u[0], &v[0], &lod[0])
-			for ; calls != 0; calls &= calls - 1 {
-				k := int(intrinsics.count_trailing_zeros(calls))
-				l := g + k
-				c := r.opts.sampler(r.opts.user, ch, {u[k], v[k]}, lod[k], int(pz[l]) if arr else 0)
-				for i in 0 ..< i32(4) {
-					regs[dst + i][l] = fbits(c[i])
-				}
-			}
-		}
-		return
+		fetch_bound(im, regs, in_.a, in_.b, in_.dst, (in_.d & 1) != 0, in_.n == 3)
+	} else {
+		// Fields, not the Instr: an Instr passed by reference out of
+		// line would make execute keep every instruction in memory.
+		sample_bound(r, im, in_.op == .Texture_Bias, in_.a, in_.b, in_.dst)
 	}
-	a, b := in_.a, in_.b
-	// What the callback receives: canonical, with texture()'s level.
-	u, v, lod: F_Lanes
-	implicit := in_.op == .Texture_Bias && size.xy != {} && r.p.stage != .Compute
-	for g := 0; g < LANES; g += 8 {
-		sampler_args8(&regs[a][g], &regs[a + 1][g], &regs[b][g], size, implicit, &u[g], &v[g], &lod[g])
-	}
-	if r.p.stage == .Compute {
-		if in_.n == 3 {
-			z := &regs[a + 2]
-			for l in 0 ..< LANES {
-				if (running >> uint(l)) & 1 == 0 {
-					continue
-				}
-				layer := int(f_to_i(fval(fn1(fval(z[l]), .Round_Even))))
-				c := r.opts.sampler(r.opts.user, ch, {u[l], v[l]}, lod[l], layer)
-				for i in 0 ..< i32(4) {
-					regs[dst + i][l] = fbits(c[i])
-				}
-			}
-		} else {
-			for l in 0 ..< LANES {
-				if (running >> uint(l)) & 1 == 0 {
-					continue
-				}
-				c := r.opts.sampler(r.opts.user, ch, {u[l], v[l]}, lod[l], 0)
-				for i in 0 ..< i32(4) {
-					regs[dst + i][l] = fbits(c[i])
-				}
-			}
-		}
-		return
-	}
-	for o := 0; o < LANES; o += 4 {
-		// A quad with a running lane samples all four lanes the batch has,
-		// as a GPU quad's helpers do, so derivatives of the result are the
-		// quad's like any temporary's; an idle quad samples nothing.
-		if (running >> uint(o)) & 0xf == 0 {
-			continue
-		}
-		for l in o ..< o + 4 {
-			if (have >> uint(l)) & 1 == 0 {
-				continue
-			}
-			// The layer as GPUs take it, rounded to nearest even (NaN and
-			// out-of-range values as F_To_I takes them).
-			layer := int(f_to_i(fval(fn1(fval(regs[a + 2][l]), .Round_Even)))) if in_.n == 3 else 0
-			c := r.opts.sampler(r.opts.user, ch, {u[l], v[l]}, lod[l], layer)
-			for i in 0 ..< i32(4) {
-				regs[dst + i][l] = fbits(c[i])
-			}
-		}
-	}
-}
-
-// What a sampler callback receives for eight lanes (two quads) of uv and
-// lod: each lane's u, v and lod, plus, with `level` (texture() in a
-// fragment shader, of a sized channel), the level its quad picks: 0.5 *
-// log2 of the larger squared length, in texels, of the uv derivatives along
-// the quad's top row and left column. Every NaN is 0x7fc00000
-// (`canonical`). The interpreter and the JIT's helpers both.
-@(private)
-sampler_args8 :: #force_inline proc "contextless" (pu, pv, plod: ^u32, size: [3]i32, level: bool, cu, cv, cl: ^f32) {
-	u, v, lod := intrinsics.unaligned_load((^F8)(pu)), intrinsics.unaligned_load((^F8)(pv)), intrinsics.unaligned_load((^F8)(plod))
-	l := lod
-	if level {
-		l = lod + quad_levels8(u, v, f32(size.x), f32(size.y))
-	}
-	intrinsics.unaligned_store((^F8)(cu), canon8(u))
-	intrinsics.unaligned_store((^F8)(cv), canon8(v))
-	intrinsics.unaligned_store((^F8)(cl), canon8(l))
 }
 
 // 0.5 * log2(m), to within 2e-6 plus the result's own rounding to f32
 // (half an ulp, 3.8e-6 from |level| 64; checked for every m), exact where
 // m is a power of 4: m = 2^k * (1 + f) with 1 + f in [sqrt(2)/2, sqrt(2))
-// and log2(1 + f) as f times a degree-5 minimax polynomial q, in f32 (a
-// level needs neither f64 nor a correctly rounded log2, and is waited for
-// by every callback): 0.5 * f * q(f) on [sqrt(2)/2 - 1, sqrt(2) - 1],
-// minimax absolute error 1.85e-6.
+// and log2(1 + f) as f times a degree-5 minimax polynomial q, in f32:
+// 0.5 * f * q(f) on [sqrt(2)/2 - 1, sqrt(2) - 1], minimax absolute error 1.85e-6.
 // log2(+-0) = -inf, of +inf +inf, of NaN or m < 0 NaN.
 @(private)
 quad_level8 :: #force_inline proc "contextless" (m: F8) -> F8 {
@@ -3737,12 +3452,6 @@ quad_level8 :: #force_inline proc "contextless" (m: F8) -> F8 {
 	l = intrinsics.simd_select(intrinsics.simd_lanes_eq(m, F8(0)), F8(fval(0xff80_0000)), l)
 	l = intrinsics.simd_select(intrinsics.simd_lanes_eq(m, F8(fval(0x7f80_0000))), m, l)
 	return intrinsics.simd_select(intrinsics.simd_lanes_ge(m, F8(0)), l, F8(fval(0x7fc0_0000)))
-}
-
-// Channel ch's size from the host (0x0 without one).
-@(private)
-channel_size :: #force_inline proc "contextless" (r: ^Runner, ch: int) -> [3]i32 {
-	return r.opts.channel_sizes[ch] if ch >= 0 && ch < len(r.opts.channel_sizes) else {}
 }
 
 // The determinant or the inverse of each lane's N x N matrix, read from
@@ -3883,12 +3592,12 @@ UNORM8_TO_F32 := [256]f32 {
 // with the same rules.
 @(private)
 load_image :: proc "contextless" (r: ^Runner, in_: Instr, exec: Lane_Mask) #no_bounds_check {
-	image_load_lanes(raw_data(r.regs), &r.opts.images[in_.k], in_, transmute(Lane_Bits)exec)
+	image_load_lanes(raw_data(r.regs), &r.res.images[in_.k], in_, transmute(Lane_Bits)exec)
 }
 
 @(private)
 store_image :: proc "contextless" (r: ^Runner, in_: Instr, exec: Lane_Mask) #no_bounds_check {
-	image_store_lanes(raw_data(r.regs), &r.opts.images[in_.k], in_, transmute(Lane_Bits)exec)
+	image_store_lanes(raw_data(r.regs), &r.res.images[in_.k], in_, transmute(Lane_Bits)exec)
 }
 
 // dst (4 registers) = image texels at the lanes' (a, a + 1) in `ebits`, 0 in

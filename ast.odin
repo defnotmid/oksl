@@ -289,20 +289,14 @@ Storage :: enum u8 {
 	Builtin_Uniform,
 	// A `uniform shader` child or a sampler (index: its channel).
 	Channel,
-	// A storage buffer's runtime-sized array, typed as its element (index:
-	// the buffer's place among Module.storage_buffers).
-	Buffer,
 	// The stage's inputs and outputs (Checked.interface).
 	Stage_In,
 	Stage_Out,
-	// A `uniform image2D` / `uimage2D` / `iimage2D` (index: place among
-	// Module.storage_images).
-	Storage_Image,
 	// Compute's `gl_WorkGroupSize` (`const uvec3`).
 	Work_Group_Size,
 	// Compute workgroup `shared` variable.
 	Shared,
-	// Layout.Oplat push block instance (`push Name { ... } inst;`) and its fields.
+	// Oplat push block instance (`push Name { ... } inst;`) and its fields.
 	Push_Block,
 	Push_Field,
 	Push_Ptr,
@@ -361,17 +355,11 @@ Unit :: struct {
 	allocator:    Allocator,
 	profile:      Profile,
 	stage:        Stage,
-	layout:       Layout,
 	// The profile's dialect and the features its source can use.
 	dialect:      Dialect,
 	features:     Features,
 	// A Shadertoy buffer pass: the entry adapter keeps mainImage's colour.
 	buffer_pass:  bool,
-	// Options.num_work_groups_uniform.
-	num_groups_uniform: bool,
-	// A vertex shader's taps (Options.taps): the entry runs a copy of main
-	// for each.
-	taps:         []Tap,
 	errors:       [dynamic]Error,
 	// Syntax.
 	exprs:        [dynamic]Expr,
@@ -399,17 +387,14 @@ Unit :: struct {
 	calls:        [dynamic][2]Func_Id,
 }
 
-unit_init :: proc(u: ^Unit, profile: Profile, allocator: Allocator, buffer_pass := false, stage := Stage.Fragment, taps: []Tap = nil, num_groups_uniform := false, layout := Layout.Sdl_Gpu) {
+unit_init :: proc(u: ^Unit, profile: Profile, allocator: Allocator, buffer_pass := false, stage := Stage.Fragment) {
 	context.allocator = allocator
 	u.allocator = allocator
 	u.profile = profile
 	u.dialect = PROFILE_RULES[profile].dialect
 	u.stage = stage
-	u.layout = layout
 	u.features = profile_features(profile, stage)
 	u.buffer_pass = buffer_pass
-	u.num_groups_uniform = num_groups_uniform
-	u.taps = taps
 	u.errors = make([dynamic]Error)
 	u.exprs = make([dynamic]Expr)
 	u.stmts = make([dynamic]Stmt)
@@ -541,7 +526,7 @@ target_buffer :: proc "contextless" (u: ^Unit, id: Expr_Id) -> (Expr_Id, Sym_Id)
 	return 0, 0
 }
 
-// `u.layout == .Oplat`: location of a handle expression (in push block or pointee).
+// Location of a handle expression (in push block or pointee).
 Oplat_Handle_Ref :: struct {
 	ptr_sym: Sym_Id,
 	sym:     Sym_Id, // Push_Texture/Push_Sampler or .Param symbol when ptr_sym == 0

@@ -32,9 +32,9 @@ texture_pixels: [(TEX * TEX * 4 * 4 - 4) / 3]u8
 
 // Sampler2D channel WIDE_CHANNEL's image: WIDE_W x WIDE_H RGBA8 texels and
 // WIDE_LEVELS levels above them, each its own pseudo-random texels, of the
-// 6 of its full chain, so the CPU takes them as Run_Options.channel_levels
-// (st_texel_fetch_levels.glsl: texelFetch's Shadertoy flip at each level
-// of a non-square image, and the levels past the GPU texture's).
+// 6 of its full chain (st_texel_fetch_levels.glsl: texelFetch's Shadertoy
+// flip at each level of a non-square image, and the levels past the GPU
+// texture's).
 WIDE_CHANNEL :: 3
 WIDE_W :: 48
 WIDE_H :: 20
@@ -60,8 +60,8 @@ bound_fmt_texels: [4][BOUND_FMT_LEVELS][]u8
 bound_fmt_queries: [W * H][4]f32
 
 // The layer quad: position in target pixels, uv; counter-clockwise on
-// screen, so front-facing under SDL_GPU's default front face (as the CPU's
-// gl_FrontFacing is).
+// screen, so front-facing under oplat:gpu's Counter_Clockwise front face
+// (as the CPU's gl_FrontFacing is).
 Vertex :: struct {
 	pos, uv: [2]f32,
 }

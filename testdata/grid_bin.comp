@@ -4,13 +4,10 @@
 
 layout(local_size_x = 32, local_size_y = 4) in;
 
-readonly buffer Pieces {
-    uvec2 items[];
-} pieces;
-
-buffer Grid {
-    uint words[];
-} grid;
+push GridPush {
+    readonly uvec2* items;
+    uint* words;
+} p;
 
 shared uint sh_counts[16];
 shared uint sh_offsets[16];
@@ -26,7 +23,7 @@ void main() {
     }
     barrier();
 
-    uvec2 item = pieces.items[(wg * 128u + tid) & 2047u];
+    uvec2 item = p.items[(wg * 128u + tid) & 2047u];
     uint cell = (item.x ^ (item.y >> 4u) ^ tid) & 15u;
     sh_cell[tid] = cell;
     atomicAdd(sh_counts[cell], 1u);
@@ -63,9 +60,9 @@ void main() {
 
     uint base = (wg & 23u) * 160u;
     if (tid < 16u) {
-        grid.words[base + tid] = sh_offsets[tid];
-        grid.words[base + 16u + tid] = sh_counts[tid];
+        p.words[base + tid] = sh_offsets[tid];
+        p.words[base + 16u + tid] = sh_counts[tid];
     }
     uint dst = sh_offsets[cell] + rank;
-    grid.words[base + 32u + dst] = (tid << 8u) | cell;
+    p.words[base + 32u + dst] = (tid << 8u) | cell;
 }

@@ -105,7 +105,7 @@ is_type_name :: proc(p: ^Parser, off := 0) -> bool {
 	if t.kind != .Ident {
 		return false
 	}
-	if _, ok := builtin_type(t.text, p.u.dialect, p.u.layout == .Oplat && p.u.profile == .Glsl); ok {
+	if _, ok := builtin_type(t.text, p.u.dialect, p.u.profile == .Glsl); ok {
 		return true
 	}
 	return t.text == "struct" || p.struct_names[t.text]

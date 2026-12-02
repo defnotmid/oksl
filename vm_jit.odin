@@ -38,16 +38,16 @@ jit_destroy :: proc(p: ^Program) {}
 jit_compile :: proc(p: ^Program, fma := true, f16c := true) {}
 
 @(private)
-jit_runner_run :: proc(p: ^Program, uniforms: []u8, width, height: int, opts: Run_Options, out: []u8, stride: int, targets: [][][4]f32, scratch: ^Scratch) {}
+jit_runner_run :: proc(p: ^Program, uniforms: []u8, width, height: int, opts: Run_Options, res: Run_Resources, out: []u8, stride: int, targets: [][][4]f32, scratch: ^Scratch) {}
 
 @(private)
-jit_run_vertex :: proc(p: ^Program, uniforms: []u8, attributes: []Attribute, count: int, position: [][4]f32, varyings: []f32, scratch: ^Scratch, opts: Run_Options) {}
+jit_run_vertex :: proc(p: ^Program, uniforms: []u8, count: int, position: [][4]f32, varyings: []f32, scratch: ^Scratch, opts: Run_Options, res: Run_Resources) {}
 
 @(private)
-jit_run_fragment :: proc(p: ^Program, uniforms: []u8, quads: Fragment_Quads, targets: [][][4]f32, shaded: []Quad_Lanes, scratch: ^Scratch, opts: Run_Options, sample_masks: []u32) {}
+jit_run_fragment :: proc(p: ^Program, uniforms: []u8, quads: Fragment_Quads, targets: [][][4]f32, shaded: []Quad_Lanes, scratch: ^Scratch, opts: Run_Options, res: Run_Resources, sample_masks: []u32) {}
 
 @(private)
-jit_run_compute :: proc(p: ^Program, uniforms: []u8, groups: [3]int, start, end: int, scratch: ^Scratch, opts: Run_Options) {}
+jit_run_compute :: proc(p: ^Program, uniforms: []u8, groups: [3]int, start, end: int, scratch: ^Scratch, opts: Run_Options, res: Run_Resources) {}
 
 } else {
 
@@ -62,17 +62,19 @@ Jit_Slot :: [JIT_LANES]u32
 Jit_Floats :: [JIT_LANES]f32
 
 @(private)
+JIT_IMAGE_MAX :: PUSH_MAX_BYTES / HANDLE_SIZE
+
+@(private)
 Jit_Ctx :: struct #align(16) {
 	slots:    [^]Jit_Slot,
 	masks:    [^]u8,
-	opts:     ^Run_Options,
+	res:      ^Run_Resources,
 	lanes:    u8,
 	bufs:     [^]Jit_Buf, // one per binding the program reads (Jit_Meta.num_buf_binds)
-	host_ctx: runtime.Context,
 	// Compute: the workgroup's shared memory (Program.shared_words) and the
-	// storage images (Run_Options.images).
+	// storage images (Run_Resources.images).
 	shared:   [^]u32,
-	imgs:     [IMAGE_COUNT]Jit_Img,
+	imgs:     [JIT_IMAGE_MAX]Jit_Img,
 	// In-block math helper's result (jit_help_math), read back into the
 	// destination register (x86-64 vmovups, arm64 ldp of two q registers).
 	math_out: Jit_Floats_Q,
@@ -190,6 +192,8 @@ OFF_CTX_LANES :: i32(offset_of(Jit_Ctx, lanes))
 OFF_CTX_IMGS :: i32(offset_of(Jit_Ctx, imgs))
 @(private)
 OFF_CTX_MATH_OUT :: i32(offset_of(Jit_Ctx, math_out))
+// ARM64 ldp immediate offset is a scaled signed 7-bit multiple of 16 bytes (max +1008).
+#assert(OFF_CTX_MATH_OUT <= 1008)
 @(private)
 OFF_IMG_PTR :: i32(offset_of(Jit_Img, ptr))
 @(private)
@@ -669,109 +673,11 @@ jit_help_mat :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_bounds_chec
 }
 
 @(private)
-jit_help_texture :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_bounds_check {
-	slots := ctx.slots
-	dst, a, b := in_.dst, in_.a, in_.b
-	for i in 0 ..< i32(4) {
-		slots[dst + i] = {}
-	}
-	opts := ctx.opts
-	if opts.sampler == nil {
-		return
-	}
-	ch := int(in_.k)
-	context = ctx.host_ctx
-	size := opts.channel_sizes[ch] if ch < len(opts.channel_sizes) else [3]i32{}
-	u, v, lod: [8]f32
-	sampler_args8(&slots[a][0], &slots[a + 1][0], &slots[b][0], size, in_.op == .Texture_Bias && size.xy != {}, &u[0], &v[0], &lod[0])
-	have := u32(ctx.lanes)
-	for o := 0; o < JIT_LANES; o += 4 {
-		if (exec >> uint(o)) & 0xf == 0 {
-			continue
-		}
-		for l in o ..< o + 4 {
-			if (have >> uint(l)) & 1 == 0 {
-				continue
-			}
-			layer := int(f_to_i(fval(fn1(fval(slots[a + 2][l]), .Round_Even)))) if in_.n == 3 else 0
-			c := opts.sampler(opts.user, ch, {u[l], v[l]}, lod[l], layer)
-			for i in 0 ..< i32(4) {
-				slots[dst + i][l] = fbits(c[i])
-			}
-		}
-	}
-}
-
-// texelFetch of a channel without an image: the interpreter's lanes
-// (texel_fetch_args8, which takes its vectors by pointer: see math_8).
-// In compute ctx.lanes is the running lanes, which then call alone.
-@(private, enable_target_feature = JIT_FEATURE)
-jit_help_texel_fetch :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_bounds_check {
-	slots := ctx.slots
-	dst := in_.dst
-	for i in 0 ..< i32(4) {
-		slots[dst + i] = {}
-	}
-	opts := ctx.opts
-	if opts.sampler == nil {
-		return
-	}
-	ch := int(in_.k)
-	context = ctx.host_ctx
-	size := opts.channel_sizes[ch] if ch < len(opts.channel_sizes) else [3]i32{}
-	levels := opts.channel_levels[ch] if ch < len(opts.channel_levels) else 0
-	pz := &slots[in_.a + 2 if in_.n == 3 else in_.a]
-	arr := in_.n == 3
-	calls := fetch_quad_lanes8(exec) & u32(ctx.lanes)
-	if calls == 0 {
-		return
-	}
-	u, v, lod: [8]f32
-	calls &= texel_fetch_args8(&slots[in_.a][0], &slots[in_.a + 1][0], &pz[0], &slots[in_.b][0], size, levels, arr, (in_.d & 1) != 0, &u[0], &v[0], &lod[0])
-	for ; calls != 0; calls &= calls - 1 {
-		l := int(intrinsics.count_trailing_zeros(calls))
-		c := opts.sampler(opts.user, ch, {u[l], v[l]}, lod[l], int(pz[l]) if arr else 0)
-		for i in 0 ..< i32(4) {
-			slots[dst + i][l] = fbits(c[i])
-		}
-	}
-}
-
-@(private)
 jit_help_texture_size :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_bounds_check {
 	slots := ctx.slots
 	ch := int(in_.k)
 	chan_imgs := ([^]Chan_Img)(uintptr(slots) - JIT_CHAN_BYTES)
-	if im := &chan_imgs[ch]; im.ptr != nil {
-		bound_size_lanes(im, in_.d != 0, raw_data(&slots[in_.a]), raw_data(&slots[in_.dst]), raw_data(&slots[in_.dst + 1]), raw_data(&slots[in_.dst + 2]) if in_.n == 3 else nil, JIT_LANES)
-		return
-	}
-	opts := ctx.opts
-	size := opts.channel_sizes[ch] if ch < len(opts.channel_sizes) else [3]i32{}
-	for l in 0 ..< JIT_LANES {
-		lod := slots[in_.a][l]
-		for i in 0 ..< i32(2) {
-			slots[in_.dst + i][l] = u32(max(size[i] >> lod, 1) if size[i] > 0 else 0)
-		}
-		if in_.n == 3 {
-			slots[in_.dst + 2][l] = u32(size.z)
-		}
-	}
-}
-
-@(private)
-jit_help_load_buf :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_bounds_check {
-	slots := ctx.slots
-	opts := ctx.opts
-	words := opts.buffers[in_.k] if int(in_.k) < len(opts.buffers) else nil
-	idx := &slots[in_.a]
-	for i in 0 ..< i32(in_.n) {
-		d := &slots[in_.dst + i]
-		for l in 0 ..< JIT_LANES {
-			w := idx[l] * u32(in_.b) + u32(in_.c + i)
-			d[l] = words[w] if int(w) < len(words) else 0
-		}
-	}
+	bound_size_lanes(&chan_imgs[ch], in_.d != 0, raw_data(&slots[in_.a]), raw_data(&slots[in_.dst]), raw_data(&slots[in_.dst + 1]), raw_data(&slots[in_.dst + 2]) if in_.n == 3 else nil, JIT_LANES)
 }
 
 // Compute memory ops: the interpreter's lane kernels (vm_run.odin) over 8 lanes,
@@ -779,27 +685,27 @@ jit_help_load_buf :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_bounds
 
 @(private)
 jit_help_store_buf :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_bounds_check {
-	if exec == 0 || int(in_.k) >= len(ctx.opts.buffers) {
+	if exec == 0 || int(in_.k) >= len(ctx.res.buffers) {
 		return
 	}
-	store_buf_lanes(ctx.slots, ctx.opts.buffers[in_.k], in_^, exec)
+	store_buf_lanes(ctx.slots, ctx.res.buffers[in_.k], in_^, exec)
 }
 
 @(private)
 jit_help_image_load :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_bounds_check {
-	image_load_lanes(ctx.slots, &ctx.opts.images[in_.k], in_^, exec)
+	image_load_lanes(ctx.slots, &ctx.res.images[in_.k], in_^, exec)
 }
 
 @(private)
 jit_help_image_store :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_bounds_check {
-	image_store_lanes(ctx.slots, &ctx.opts.images[in_.k], in_^, exec)
+	image_store_lanes(ctx.slots, &ctx.res.images[in_.k], in_^, exec)
 }
 
 @(private)
 jit_help_image_size :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_bounds_check {
 	w, h: i32
-	if int(in_.k) < len(ctx.opts.images) {
-		im := ctx.opts.images[in_.k]
+	if int(in_.k) < len(ctx.res.images) {
+		im := ctx.res.images[in_.k]
 		w, h = i32(max(im.width, 0)), i32(max(im.height, 0))
 	}
 	ctx.slots[in_.dst] = u32(w)
@@ -837,7 +743,7 @@ jit_help_atomic_shared :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_b
 
 @(private)
 jit_help_atomic_buf :: proc "c" (ctx: ^Jit_Ctx, in_: ^Instr, exec: u32) #no_bounds_check {
-	words := ctx.opts.buffers[in_.d] if int(in_.d) < len(ctx.opts.buffers) else nil
+	words := ctx.res.buffers[in_.d] if int(in_.d) < len(ctx.res.buffers) else nil
 	atomic_buf_lanes(ctx.slots, words, in_^, exec)
 }
 
@@ -1463,7 +1369,7 @@ jit_compile :: proc(p: ^Program, fma := true, f16c := true) {
 // ---- 8-lane runners ---------------------------------------------------------------------
 
 @(private, enable_target_feature = JIT_FEATURE)
-jit_begin :: proc(p: ^Program, scratch: ^Scratch, uniforms: []u8, opts: ^Run_Options) -> Jit_Ctx #no_bounds_check {
+jit_begin :: proc(p: ^Program, scratch: ^Scratch, uniforms: []u8, opts: Run_Options, res: ^Run_Resources) -> Jit_Ctx #no_bounds_check {
 	needed_regs := (max(p.num_slots, 1) * size_of(Jit_Slot) + JIT_CHAN_BYTES + size_of(Reg) - 1) / size_of(Reg) + 1
 	if len(scratch.regs) < needed_regs {
 		resize(&scratch.regs, needed_regs)
@@ -1476,7 +1382,7 @@ jit_begin :: proc(p: ^Program, scratch: ^Scratch, uniforms: []u8, opts: ^Run_Opt
 	aligned := (uintptr(raw_data(scratch.regs)) + 31) &~ uintptr(31)
 	if meta.num_chans > 0 {
 		chan_imgs := (^[SAMPLER_COUNT]Chan_Img)(aligned)
-		fill_chan_imgs(chan_imgs[:meta.num_chans], opts.channel_images)
+		fill_chan_imgs(chan_imgs[:meta.num_chans], res.channel_images)
 	}
 	slots := ([^]Jit_Slot)(aligned + JIT_CHAN_BYTES)
 	assert(uintptr(slots) % 32 == 0)
@@ -1485,11 +1391,8 @@ jit_begin :: proc(p: ^Program, scratch: ^Scratch, uniforms: []u8, opts: ^Run_Opt
 	ctx := Jit_Ctx {
 		slots = slots,
 		masks = masks,
-		opts  = opts,
+		res   = res,
 		lanes = 0xFF,
-	}
-	if meta.num_chans > 0 && opts.sampler != nil {
-		ctx.host_ctx = context
 	}
 	if meta.num_buf_binds > 0 {
 		nb := int(meta.num_buf_binds)
@@ -1497,7 +1400,7 @@ jit_begin :: proc(p: ^Program, scratch: ^Scratch, uniforms: []u8, opts: ^Run_Opt
 			resize(&scratch.jit_bufs, nb)
 		}
 		for i in 0 ..< nb {
-			b := opts.buffers[i] if i < len(opts.buffers) else nil
+			b := res.buffers[i] if i < len(res.buffers) else nil
 			// Word indices wrap in 32 bits, so clamping len at 2^32 is exact for all u32 indices.
 			scratch.jit_bufs[i] = {raw_data(b), min(uint(len(b)), uint(1) << 32)}
 		}
@@ -1732,7 +1635,7 @@ jit_run_plan_inputs :: proc(ins: ^Jit_Run_Inputs, p: ^Program, slots: [^]Jit_Slo
 // pixel's [4]f32 (32-byte pair stores measured slower: on Zen 5 the next
 // tile's body stalls on a full retire queue), and RGBA8 a row at a time.
 @(private, enable_target_feature = JIT_FEATURE)
-jit_runner_run :: proc(p: ^Program, uniforms: []u8, width, height: int, opts: Run_Options, out: []u8, stride: int, targets: [][][4]f32, scratch: ^Scratch) #no_bounds_check {
+jit_runner_run :: proc(p: ^Program, uniforms: []u8, width, height: int, opts: Run_Options, res: Run_Resources, out: []u8, stride: int, targets: [][][4]f32, scratch: ^Scratch) #no_bounds_check {
 	x0, y0 := opts.x, opts.y
 	w, h := opts.w, opts.h
 	if w <= 0 || h <= 0 {
@@ -1749,8 +1652,8 @@ jit_runner_run :: proc(p: ^Program, uniforms: []u8, width, height: int, opts: Ru
 		out_x, out_y, out_stride = start_x, start_y, w
 	}
 	jit_validate_run(p, out_x, out_y, out_stride, start_x, start_y, end_x, end_y, out, stride, targets)
-	opts_local := opts
-	ctx := jit_begin(p, scratch, uniforms, &opts_local)
+	res_local := res
+	ctx := jit_begin(p, scratch, uniforms, opts, &res_local)
 	assert(uintptr(&ctx.math_out) % 16 == 0)
 	slots := ctx.slots
 	masks := ctx.masks
@@ -1877,10 +1780,10 @@ jit_runner_run :: proc(p: ^Program, uniforms: []u8, width, height: int, opts: Ru
 }
 
 @(private, enable_target_feature = JIT_FEATURE)
-jit_run_vertex :: proc(p: ^Program, uniforms: []u8, attributes: []Attribute, count: int, position: [][4]f32, varyings: []f32, scratch: ^Scratch, opts: Run_Options) #no_bounds_check {
+jit_run_vertex :: proc(p: ^Program, uniforms: []u8, count: int, position: [][4]f32, varyings: []f32, scratch: ^Scratch, opts: Run_Options, res: Run_Resources) #no_bounds_check {
 	jit_validate_vertex(p, count, position, varyings)
-	opts_local := opts
-	ctx := jit_begin(p, scratch, uniforms, &opts_local)
+	res_local := res
+	ctx := jit_begin(p, scratch, uniforms, opts, &res_local)
 	assert(uintptr(&ctx.math_out) % 16 == 0)
 	slots := ctx.slots
 	masks := ctx.masks
@@ -1892,39 +1795,11 @@ jit_run_vertex :: proc(p: ^Program, uniforms: []u8, attributes: []Attribute, cou
 		for v in p.inputs {
 			if v.kind == .Vertex_ID {
 				reg := &slots[v.slot]
-				for l in 0 ..< lanes {reg[l] = u32(i32(opts_local.first_vertex + first + l))}
+				for l in 0 ..< lanes {reg[l] = u32(i32(opts.first_vertex + first + l))}
 				continue
 			}
 			if v.kind == .Instance_ID {
 				continue
-			}
-			a := attributes[v.location] if int(v.location) < len(attributes) else Attribute{}
-			comps := 4
-			if a.format <= .Uint4 {
-				comps = int(a.format) % 4 + 1
-			}
-			for k in 0 ..< int(v.n) {
-				reg := &slots[v.slot + i32(k)]
-				if a.data == nil || k >= comps {
-					fill := convert_bits(1 if k == 3 else 0, .Int, v.base)
-					for l in 0 ..< lanes {reg[l] = fill}
-					continue
-				}
-				vertex := uintptr(a.data) + uintptr(first * a.stride)
-				#partial switch a.format {
-				case .Ubyte4_Norm:
-					for l in 0 ..< lanes {reg[l] = convert_bits(fbits(f32((^u8)(vertex + uintptr(l * a.stride + k))^) / 255), .Float, v.base)}
-				case .Ushort4:
-					for l in 0 ..< lanes {reg[l] = convert_bits(u32((^u16)(vertex + uintptr(l * a.stride + k * 2))^), .Uint, v.base)}
-				case:
-					from := FORMAT_BASES[int(a.format) / 4]
-					words := vertex + uintptr(k * 4)
-					if from == v.base {
-						for l in 0 ..< lanes {reg[l] = (^u32)(words + uintptr(l * a.stride))^}
-					} else {
-						for l in 0 ..< lanes {reg[l] = convert_bits((^u32)(words + uintptr(l * a.stride))^, from, v.base)}
-					}
-				}
 			}
 		}
 		ctx.lanes = u8((u32(1) << uint(lanes)) - 1)
@@ -2095,11 +1970,11 @@ jit_write_fragment_slow :: proc(meta: ^Jit_Meta, slots: [^]Jit_Slot, quads: Frag
 }
 
 @(private, enable_target_feature = JIT_FEATURE)
-jit_run_fragment :: proc(p: ^Program, uniforms: []u8, quads: Fragment_Quads, targets: [][][4]f32, shaded: []Quad_Lanes, scratch: ^Scratch, opts: Run_Options, sample_masks: []u32) #no_bounds_check {
+jit_run_fragment :: proc(p: ^Program, uniforms: []u8, quads: Fragment_Quads, targets: [][][4]f32, shaded: []Quad_Lanes, scratch: ^Scratch, opts: Run_Options, res: Run_Resources, sample_masks: []u32) #no_bounds_check {
 	meta := (^Jit_Meta)(p.jit_meta)
 	jit_validate_fragment(p, meta, quads, targets, shaded, sample_masks)
-	opts_local := opts
-	ctx := jit_begin(p, scratch, uniforms, &opts_local)
+	res_local := res
+	ctx := jit_begin(p, scratch, uniforms, opts, &res_local)
 	assert(uintptr(&ctx.math_out) % 16 == 0)
 	slots := ctx.slots
 	masks := ctx.masks
@@ -2302,9 +2177,9 @@ jit_run_fragment :: proc(p: ^Program, uniforms: []u8, quads: Fragment_Quads, tar
 // options and the range): each workgroup's invocations in 8-lane batches of
 // consecutive gl_LocalInvocationIndex, the last batch partial.
 @(private, enable_target_feature = JIT_FEATURE)
-jit_run_compute :: proc(p: ^Program, uniforms: []u8, groups: [3]int, start, end: int, scratch: ^Scratch, opts: Run_Options) #no_bounds_check {
-	opts_local := opts
-	ctx := jit_begin(p, scratch, uniforms, &opts_local)
+jit_run_compute :: proc(p: ^Program, uniforms: []u8, groups: [3]int, start, end: int, scratch: ^Scratch, opts: Run_Options, res: Run_Resources) #no_bounds_check {
+	res_local := res
+	ctx := jit_begin(p, scratch, uniforms, opts, &res_local)
 	assert(uintptr(&ctx.math_out) % 16 == 0)
 	slots := ctx.slots
 	masks := ctx.masks
@@ -2317,7 +2192,7 @@ jit_run_compute :: proc(p: ^Program, uniforms: []u8, groups: [3]int, start, end:
 		shared = scratch.shared[:p.shared_words]
 		ctx.shared = raw_data(shared)
 	}
-	for im, i in opts.images[:len(p.image_formats)] {
+	for im, i in res.images[:len(p.image_formats)] {
 		tb := image_texel_bytes(im.format)
 		ctx.imgs[i] = {
 			ptr    = raw_data(im.data),

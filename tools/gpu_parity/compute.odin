@@ -82,7 +82,7 @@ oplat_elem_bytes :: proc(m: ^oksl.Module, t: oksl.Type) -> int {
 }
 
 compute_oplat_check :: proc(g: ^Gpu, name, src: string, shape: parity.Compute_Shape) -> (string, bool) {
-	m, errs, ok := oksl.compile(src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	m, errs, ok := oksl.compile(src, {profile = .Glsl, stage = .Compute})
 	defer oksl.destroy(m)
 	if !ok {
 		return strings.trim_space(oksl.format_errors(errs, context.temp_allocator)), false

@@ -25,6 +25,11 @@ errors_of :: proc(src: string) -> string {
 	return strings.clone(format_errors(errs, context.temp_allocator), context.temp_allocator)
 }
 
+@(private = "file")
+alloc_block :: proc(n: int, allocator := context.temp_allocator) -> []u8 {
+	return slice.to_bytes(make([]u32, max((n + 3) / 4, 1), allocator))[:max(n, 0)]
+}
+
 // Runs `body` (statements that set `fragColor`, Shadertoy style with
 // `fragCoord` growing upwards) in an SkSL main for one pixel of a 4x2 layer
 // and returns pixel (x, y)'s colour.
@@ -41,10 +46,10 @@ eval_at :: proc(t: ^testing.T, body: string, x := 0, y := 0, prelude := "", loc 
 		testing.expectf(t, false, "compile failed:\n%s", format_errors(errs, context.temp_allocator), loc = loc)
 		return {}
 	}
-	block := make([]u8, m.block_size, context.temp_allocator)
+	block := alloc_block(m.block_size)
 	write_builtins(block, {resolution = {4, 2, 1}, time = 2})
 	out := make([][4]f32, 8, context.temp_allocator)
-	run_f32(&m.program, block, 4, 2, out, temp_scratch())
+	run_f32_fixed(m, block, 4, 2, out)
 	return out[y * 4 + x]
 }
 
@@ -157,8 +162,135 @@ test_preprocessor_conditionals :: proc(t: ^testing.T) {
 
 // ---- Shadertoy (the GLSL dialect) ---------------------------------------------------
 
-// Compiles `src` as Shadertoy code and runs it on a 4x2 layer; the sampler
-// reports the uv it was given (and the channel in alpha).
+// Builds a .F32 Channel_Image whose texels encode {(x+0.5)/w, (y+0.5)/h, level, ch}
+// so sampled outputs can verify texture coordinates, mip levels and channel index.
+@(private = "file")
+make_uv_channel :: proc(w, h, ch: int, mip_count := 1, filter := Channel_Filter.Linear, allocator := context.temp_allocator) -> Channel_Image {
+	fill_level :: proc(lw, lh, level, ch: int, allocator: mem.Allocator) -> []f32 {
+		px := make([]f32, lw * lh * 4, allocator)
+		for y in 0 ..< lh {
+			for x in 0 ..< lw {
+				i := (y * lw + x) * 4
+				px[i + 0] = (f32(x) + 0.5) / f32(lw)
+				px[i + 1] = (f32(y) + 0.5) / f32(lh)
+				px[i + 2] = f32(level)
+				px[i + 3] = f32(ch)
+			}
+		}
+		return px
+	}
+	img := Channel_Image {
+		format     = .F32,
+		data       = fill_level(w, h, 0, ch, allocator),
+		width      = w,
+		height     = h,
+		components = 4,
+		filter     = filter,
+	}
+	if mip_count > 1 {
+		mips := make([]Channel_Level, mip_count - 1, allocator)
+		for l in 1 ..< mip_count {
+			lw := max(w >> uint(l), 1)
+			lh := max(h >> uint(l), 1)
+			mips[l - 1] = {
+				texels = slice.to_bytes(fill_level(lw, lh, l, ch, allocator)),
+				width  = lw,
+				height = lh,
+			}
+		}
+		img.levels = mips
+	}
+	return img
+}
+
+@(private = "file")
+uv_channels_from_sizes :: proc(sizes: [][3]i32, mip_count := 1, m: ^Module = nil) -> []Channel_Image {
+	if len(sizes) > 0 {
+		ch := make([]Channel_Image, len(sizes), context.temp_allocator)
+		for s, i in sizes {
+			if s.x > 0 && s.y > 0 {
+				ch[i] = make_uv_channel(int(s.x), int(s.y), i, mip_count)
+			}
+		}
+		return ch
+	}
+	if m != nil && m.num_samplers > 0 {
+		ch := make([]Channel_Image, m.num_samplers, context.temp_allocator)
+		for i in 0 ..< m.num_samplers {
+			if i in m.channels_used {
+				ch[i] = make_uv_channel(4, 2, i, mip_count)
+			}
+		}
+		return ch
+	}
+	return nil
+}
+
+@(private = "file")
+span_of :: proc(s: []$T) -> (ptr: u64, sp: Gpu_Span) {
+	b := slice.to_bytes(s)
+	p := u64(uintptr(raw_data(b)))
+	return p, Gpu_Span{base = p, bytes = b}
+}
+
+@(private = "file")
+run_fixed :: proc(m: ^Module, uniforms: []u8, w, h: int, rgba8: []u8, stride: int, textures: []Channel_Image = nil, opts: Run_Options = {}) {
+	fp: Fixed_Push
+	push, ro := fixed_push(&fp, m, uniforms, textures, opts)
+	run(&m.program, push, w, h, rgba8, stride, temp_scratch(), ro)
+}
+
+@(private = "file")
+run_f32_fixed :: proc(m: ^Module, uniforms: []u8, w, h: int, out: [][4]f32, textures: []Channel_Image = nil, opts: Run_Options = {}) {
+	fp: Fixed_Push
+	push, ro := fixed_push(&fp, m, uniforms, textures, opts)
+	run_f32(&m.program, push, w, h, out, temp_scratch(), ro)
+}
+
+@(private = "file")
+run_targets_fixed :: proc(m: ^Module, uniforms: []u8, w, h: int, targets: [][][4]f32, textures: []Channel_Image = nil, opts: Run_Options = {}) {
+	fp: Fixed_Push
+	push, ro := fixed_push(&fp, m, uniforms, textures, opts)
+	run_targets(&m.program, push, w, h, targets, temp_scratch(), ro)
+}
+
+@(private = "file")
+run_fragment_fixed :: proc(m: ^Module, uniforms: []u8, quads: Fragment_Quads, targets: [][][4]f32, shaded: []Quad_Lanes, scratch: ^Scratch, textures: []Channel_Image = nil, opts: Run_Options = {}) {
+	fp: Fixed_Push
+	push, ro := fixed_push(&fp, m, uniforms, textures, opts)
+	run_fragment(&m.program, push, quads, targets, shaded, scratch, ro)
+}
+
+@(private = "file")
+run_vertex_fixed :: proc(m: ^Module, uniforms: []u8, count: int, positions: [][4]f32, varyings: []f32, scratch: ^Scratch, textures: []Channel_Image = nil, opts: Run_Options = {}) {
+	fp: Fixed_Push
+	push, ro := fixed_push(&fp, m, uniforms, textures, opts)
+	run_vertex(&m.program, push, count, positions, varyings, scratch, ro)
+}
+
+@(private = "file")
+find_push_field :: proc(m: ^Module, name: string) -> (Push_Field_Info, bool) {
+	for f in m.push.fields {
+		if f.name == name {
+			return f, true
+		}
+	}
+	return {}, false
+}
+
+@(private = "file")
+set_push_raw :: proc(m: ^Module, push: []u8, name: string, val: $T) -> bool {
+	f, ok := find_push_field(m, name)
+	if !ok || size_of(T) > f.size {
+		return false
+	}
+	v := val
+	mem.copy(&push[f.offset], &v, size_of(T))
+	return true
+}
+
+// Compiles `src` as Shadertoy code and runs it on a 4x2 layer; channels
+// report the uv sampled (and mip level / channel index in z / w).
 @(private = "file")
 run_shadertoy :: proc(t: ^testing.T, src: string, b: Builtins = {resolution = {4, 2, 1}}, sizes: [][3]i32 = nil, loc := #caller_location) -> (out: [][4]f32, m: ^Module) {
 	errs: []Error
@@ -169,16 +301,14 @@ run_shadertoy :: proc(t: ^testing.T, src: string, b: Builtins = {resolution = {4
 		destroy(m)
 		return nil, nil
 	}
-	block := make([]u8, m.block_size, context.temp_allocator)
+	block := alloc_block(m.block_size)
 	write_builtins(block, b)
-	sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		return {uv.x, uv.y, lod, f32(channel)}
-	}
 	out = make([][4]f32, 8, context.temp_allocator)
 	for &px in out {
 		px = {-1, -1, -1, -1}
 	}
-	run_f32(&m.program, block, 4, 2, out, temp_scratch(), {sampler = sampler, channel_sizes = sizes})
+	textures := uv_channels_from_sizes(sizes, mip_count = 3, m = m)
+	run_f32_fixed(m, block, 4, 2, out, textures)
 	return out, m
 }
 
@@ -291,12 +421,12 @@ void mainImage(out vec4 c, in vec2 p) {
 		}
 	}
 	testing.expect_value(t, g.passes[1].edges, Range{2, 1})
-	block := make([]u8, 1024, context.temp_allocator)
+	block := alloc_block(1024)
 	write_builtins(block, {resolution = {4, 2, 1}})
 	out := make([][4]f32, 8, context.temp_allocator)
-	run_f32(&g.passes[0].module.program, block, 4, 2, out, temp_scratch())
+	run_f32_fixed(g.passes[0].module, block, 4, 2, out)
 	near(t, out[0], {3, -1, 0, 0.25})
-	run_f32(&g.passes[2].module.program, block, 4, 2, out, temp_scratch())
+	run_f32_fixed(g.passes[2].module, block, 4, 2, out)
 	near(t, out[0], {1, 1, 1, 1})
 
 	program_errors :: proc(desc: Program_Desc) -> string {
@@ -391,16 +521,11 @@ void mainImage(out vec4 c, in vec2 p) {
 		defer destroy(dm)
 		testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator))
 		if ok {
-			count := 0
-			sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-				(^int)(user)^ += 1
-				return {1, 0, 0, 1}
-			}
-			block := make([]u8, dm.block_size, context.temp_allocator)
+			block := alloc_block(dm.block_size)
 			write_builtins(block, {resolution = {4, 2, 1}, time = 2})
 			px := make([][4]f32, 8, context.temp_allocator)
-			run_f32(&dm.program, block, 4, 2, px, temp_scratch(), {sampler = sampler, user = &count})
-			testing.expectf(t, px[0] == {0.5, 0.5, 0.5, 1} && count == 0, "got %v after %d samples", px[0], count)
+			run_f32_fixed(dm, block, 4, 2, px, {make_uv_channel(4, 2, 0)})
+			testing.expectf(t, px[0] == {0.5, 0.5, 0.5, 1}, "got %v", px[0])
 		}
 	}
 	cases := [?][2]string {
@@ -432,13 +557,13 @@ void mainImage(out vec4 c, in vec2 p) { clip(p.x); c = vec4(1.0); }`
 		return
 	}
 	testing.expect(t, strings.contains(m.msl, "discard_fragment();"))
-	block := make([]u8, m.block_size, context.temp_allocator)
+	block := alloc_block(m.block_size)
 	write_builtins(block, {resolution = {4, 2, 1}})
 	px := make([]u8, 4 * 2 * 4, context.temp_allocator)
 	for &b in px {
 		b = 9
 	}
-	run(&m.program, block, 4, 2, px, 16, temp_scratch())
+	run_fixed(m, block, 4, 2, px, 16)
 	testing.expect_value(t, px[1 * 4], 9)
 	testing.expect_value(t, px[2 * 4], 255)
 	testing.expect_value(t, px[(4 + 3) * 4 + 3], 255)
@@ -602,15 +727,12 @@ half4 main(float2 coord) {
 	testing.expect_value(t, m.num_samplers, 2)
 	testing.expect_value(t, m.channel_names[0], "uImage")
 	testing.expect_value(t, m.channel_names[1], "uOther")
-	block := make([]u8, m.block_size, context.temp_allocator)
+	block := alloc_block(m.block_size)
 	write_builtins(block, {resolution = {4, 2, 1}, time = 0.5, frame = 2, channel_resolution = {{16, 8, 1}, {4, 4, 1}, {}, {}}})
 	set_uniform(m, block, "uColor", {0, 0, 0.25, 1})
-	// The sampler sees uv = coord / child size: report it back.
-	sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		return {uv.x, uv.y, lod, f32(channel)}
-	}
+	// The channel sees uv = coord / child size: report it back.
 	out := make([][4]f32, 8, context.temp_allocator)
-	run_f32(&m.program, block, 4, 2, out, temp_scratch(), {sampler = sampler})
+	run_f32_fixed(m, block, 4, 2, out, {make_uv_channel(16, 8, 0), make_uv_channel(4, 4, 1)})
 	// Pixel (1, 1): coord (1.5, 1.5), uImage at (3, 3) / (16, 8); uOther at (1, 3) / (4, 4) on channel 1.
 	near(t, out[5], {3.0 / 16, 3.0 / 8, 2.75, 1})
 }
@@ -632,13 +754,10 @@ half4 main(float2 coord) {
 	if !ok {
 		return
 	}
-	block := make([]u8, m.block_size, context.temp_allocator)
+	block := alloc_block(m.block_size)
 	write_builtins(block, {resolution = {4, 2, 1}, channel_resolution = {{4, 2, 1}, {}, {}, {}}})
-	sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		return {uv.x, uv.y, lod, f32(channel)}
-	}
 	out := make([][4]f32, 8, context.temp_allocator)
-	run_f32(&m.program, block, 4, 2, out, temp_scratch(), {sampler = sampler})
+	run_f32_fixed(m, block, 4, 2, out, {make_uv_channel(4, 2, 0)})
 	// Pixel (0, 1): coord (0.5, 1.5), mirrored to (3.5, 1.5) / (4, 2).
 	near(t, out[4], {3.5 / 4, 1.5 / 2, 0, 0})
 }
@@ -665,15 +784,12 @@ half4 main(float2 coord) {
 	if !ok {
 		return
 	}
-	block := make([]u8, m.block_size, context.temp_allocator)
+	block := alloc_block(m.block_size)
 	write_builtins(block, {resolution = {4, 2, 1}, channel_resolution = {{4, 2, 1}, {}, {}, {}}})
-	sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		return {uv.x, uv.y, lod, f32(channel)}
-	}
 	out := make([][4]f32, 8, context.temp_allocator)
-	run_f32(&m.program, block, 4, 2, out, temp_scratch(), {sampler = sampler})
-	// Pixel (1, 0): a = 0.5 + 1 * eval((1.5, 0.5)).x; eval((1, 0)).xy = (1, 0) / (4, 2).
-	near(t, out[1], {0.5 + 1.5 / 4, 0.25, 1.0 / 4, 0})
+	run_f32_fixed(m, block, 4, 2, out, {make_uv_channel(4, 2, 0)})
+	// Pixel (1, 0): a = 0.5 + 1 * eval((1.5, 0.5)).x; eval((1, 0)).xy clamps y=0 to 0.5/2.
+	near(t, out[1], {0.5 + 1.5 / 4, 0.25, 1.0 / 4, 0.5 / 2})
 }
 
 // ---- builtins on the CPU ------------------------------------------------------------
@@ -732,10 +848,10 @@ test_derivatives :: proc(t: ^testing.T) {
 	m, _, ok := compile(src)
 	defer destroy(m)
 	testing.expect(t, ok)
-	block := make([]u8, m.block_size, context.temp_allocator)
+	block := alloc_block(m.block_size)
 	write_builtins(block, {resolution = {4, 2, 1}})
 	out := make([][4]f32, 8, context.temp_allocator)
-	run_f32(&m.program, block, 4, 2, out, temp_scratch())
+	run_f32_fixed(m, block, 4, 2, out)
 	near(t, out[5], {1, 1, 0, 1})
 }
 
@@ -828,18 +944,18 @@ half4 main(float2 p) {
 	if !ok {
 		return
 	}
-	// std140 offsets after the built-ins.
+	// Odin/scalar offsets after the built-ins.
 	expect_uniform :: proc(t: ^testing.T, m: ^Module, name: string, offset, stride: int) {
 		u, found := find_uniform(m, name)
 		testing.expectf(t, found && u.offset == offset && u.stride == stride, "%s: %v", name, u)
 	}
 	expect_uniform(t, m, "uA", OFFSET_USER, 0)
-	expect_uniform(t, m, "uB", OFFSET_USER + 16, 0)
-	expect_uniform(t, m, "uArr", OFFSET_USER + 32, 16)
-	expect_uniform(t, m, "uM", OFFSET_USER + 64, 0)
-	expect_uniform(t, m, "uFlag", OFFSET_USER + 96, 0)
-	testing.expect_value(t, m.block_size, OFFSET_USER + 112)
-	block := make([]u8, m.block_size, context.temp_allocator)
+	expect_uniform(t, m, "uB", OFFSET_USER + 4, 0)
+	expect_uniform(t, m, "uArr", OFFSET_USER + 16, 8)
+	expect_uniform(t, m, "uM", OFFSET_USER + 32, 0)
+	expect_uniform(t, m, "uFlag", OFFSET_USER + 48, 0)
+	testing.expect_value(t, m.block_size, OFFSET_USER + 56)
+	block := alloc_block(m.block_size)
 	write_builtins(block, {resolution = {4, 2, 1}})
 	set_uniform(m, block, "uA", {1})
 	set_uniform(m, block, "uB", {0, 0, 5})
@@ -850,18 +966,18 @@ half4 main(float2 p) {
 	for &b in px {
 		b = 9
 	}
-	run(&m.program, block, 4, 2, px, 16, temp_scratch())
+	run_fixed(m, block, 4, 2, px, 16)
 	// x = 0: (1 + 3, 5, 8, 1) clamped to bytes; x = 3: transparent.
 	testing.expect_value(t, px[0], 255)
 	testing.expect_value(t, px[3], 255)
 	testing.expect_value(t, px[3 * 4 + 3], 0)
 	f := make([][4]f32, 8, context.temp_allocator)
-	run_f32(&m.program, block, 4, 2, f, temp_scratch())
+	run_f32_fixed(m, block, 4, 2, f)
 	near(t, f[0], {4, 5, 8, 1})
 	// The MSL struct carries the same layout.
 	testing.expect(t, strings.contains(m.msl, "packed_float3 ok_uB;"))
-	testing.expect(t, strings.contains(m.msl, "float4 ok_uArr[2];"))
-	testing.expect(t, strings.contains(m.msl, "float4 ok_uM[2];"))
+	testing.expect(t, strings.contains(m.msl, "packed_float2 ok_uArr[2];"))
+	testing.expect(t, strings.contains(m.msl, "float2x2 ok_uM;"))
 }
 
 // ---- corpus -------------------------------------------------------------------------
@@ -901,7 +1017,7 @@ test_corpus :: proc(t: ^testing.T) {
 			// Internal names ($channel_resolution) are not MSL identifiers.
 			testing.expectf(t, !strings.contains(m.msl, "$"), "%s: '$' in MSL", path)
 			if m.stage == .Fragment {
-				block := make([]u8, m.block_size, context.temp_allocator)
+				block := alloc_block(m.block_size)
 				write_builtins(block, {resolution = {32, 16, 1}, time = 1, channel_resolution = {{8, 8, 1}, {8, 8, 1}, {8, 8, 1}, {8, 8, 1}}})
 				px := make([]u8, 32 * 16 * 4, context.temp_allocator)
 				run(&m.program, block, 32, 16, px, 32 * 4, temp_scratch())
@@ -927,7 +1043,7 @@ expect_valid_spirv :: proc(t: ^testing.T, name: string, words: []u32, loc := #ca
 	// Tests run in parallel: one file per validation.
 	out := fmt.tprintf("%s/oksl_test_%d_%d.spv", dir, os.get_pid(), sync.atomic_add(&spirv_files, 1))
 	_ = os.write_entire_file(out, ([^]u8)(raw_data(words))[:len(words) * 4])
-	state, stdout, stderr, err := os.process_exec({command = {"spirv-val", "--target-env", "vulkan1.0", out}}, context.temp_allocator)
+	state, stdout, stderr, err := os.process_exec({command = {"spirv-val", "--target-env", "vulkan1.3", "--scalar-block-layout", out}}, context.temp_allocator)
 	testing.expectf(t, err == nil && state.exit_code == 0, "%s: %s%s", name, stdout, stderr, loc = loc)
 	os.remove(out)
 }
@@ -997,8 +1113,8 @@ void main() {
 	targets: [3][W * H][4]f32
 	slices := [3][][4]f32{targets[0][:], targets[1][:], targets[2][:]}
 	varyings := []Varying{{a = {3, 4, 0, 0}}, {dx = {1, 0, 0, 0}, dy = {0, 2, 0, 0}}}
-	block := make([]u8, m.block_size, context.temp_allocator)
-	run_targets(&m.program, block, W, H, slices[:], temp_scratch(), {varyings = varyings})
+	block := alloc_block(m.block_size)
+	run_targets_fixed(m, block, W, H, slices[:], opts = {varyings = varyings})
 	for y in 0 ..< H {
 		for x in 0 ..< W {
 			i := y * W + x
@@ -1039,55 +1155,58 @@ void main() {
 	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	for want in ([]string{"ok_a_tex.sample(ok_a_smp, g.in_st, bias(0.0f))", "ok_b_tex.get_width(uint(2))"}) {
+	for want in ([]string{"tables.tex2d[", ".sample(oksl_smp[", ", g.in_st, bias(0.0f))", ".get_width(uint(2))"}) {
 		testing.expectf(t, strings.contains(m.msl, want), "MSL lacks %s", want)
 	}
 	if have_spirv_val() {
 		expect_valid_spirv(t, "test_glsl_texture_lod", m.spirv)
 	}
-	sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		return {uv.x, uv.y, lod, f32(channel)}
-	}
 	// st steps 1/16 across and 1/8 down a pixel: 4 x 4 texels of a
-	// (64x32, lod 2) and 1 x 2 of b (16x16, lod 1).
+	// (64x32, lod 2), 1 x 2 of b (16x16, lod 1 + bias 1 = 2), and 16x8 of c (bias 0.5).
 	W, H :: 8, 2
 	targets: [5][W * H][4]f32
 	slices := [5][][4]f32{targets[0][:], targets[1][:], targets[2][:], targets[3][:], targets[4][:]}
 	varyings := []Varying{{dx = {1.0 / 16, 0, 0, 0}, dy = {0, 1.0 / 8, 0, 0}}}
-	sizes := [][3]i32{{64, 32, 1}, {16, 16, 1}}
-	block := make([]u8, m.block_size, context.temp_allocator)
-	run_targets(&m.program, block, W, H, slices[:], temp_scratch(), {sampler = sampler, varyings = varyings, channel_sizes = sizes})
+	textures := [3]Channel_Image {
+		make_uv_channel(64, 32, 0, mip_count = 6, filter = .Nearest),
+		make_uv_channel(16, 16, 1, mip_count = 5, filter = .Nearest),
+		make_uv_channel(16, 8, 2, mip_count = 2, filter = .Nearest),
+	}
+	block := alloc_block(m.block_size)
+	run_targets_fixed(m, block, W, H, slices[:], textures[:], {varyings = varyings})
 	for i in 0 ..< W * H {
 		st := [2]f32{(f32(i % W) + 0.5) / 16, (f32(i / W) + 0.5) / 8}
 		near(t, targets[0][i], {st.x, st.y, 2, 0})
-		near(t, targets[1][i], {st.x, st.y, 2, 1})
-		near(t, targets[2][i], {st.x, st.y, 0.5, 2})
+		bx := (f32(int(st.x * 4)) + 0.5) / 4
+		by := (f32(int(st.y * 4)) + 0.5) / 4
+		near(t, targets[1][i], {bx, by, 2, 1})
+		near(t, targets[2][i], ref_bound_sample(&textures[2], st.x, st.y, 0.5))
 		near(t, targets[3][i], {64, 32, 4, 4})
 		near(t, targets[4][i], {3.5 / 4, 1.5 / 4, 2, 1})
 	}
 
-	vs := `#version 300 es
-in vec2 p;
+	vs := `#version 310 es
 uniform sampler2D t;
 out vec4 v;
-void main() { v = texture(t, p); gl_Position = vec4(p, 0.0, 1.0); }`
+void main() { vec2 p = float(gl_VertexID) == 0.0 ? vec2(0.25, 0.5) : vec2(0.75, 0.25); v = texture(t, p); gl_Position = vec4(p, 0.0, 1.0); }`
 	vm, verrs, vok := compile_glsl(vs, {stage = .Vertex})
 	defer destroy(vm)
 	if !testing.expectf(t, vok, "%s", format_errors(verrs, context.temp_allocator)) {
 		return
 	}
 	testing.expectf(t, strings.contains(vm.msl, "level(0.0f)"), "vertex MSL samples level 0")
-	points := [2][2]f32{{0.25, 0.5}, {0.75, 0}}
-	attrs := []Attribute{{&points[0], size_of([2]f32), .Float2}}
+	points := [2][2]f32{{0.25, 0.5}, {0.75, 0.25}}
 	positions: [2][4]f32
 	vary := make([]f32, 2 * vm.varying_floats, context.temp_allocator)
 	scratch: Scratch
 	defer scratch_destroy(&scratch)
-	vblock := make([]u8, max(vm.block_size, 16), context.temp_allocator)
-	run_vertex(&vm.program, vblock, attrs, 2, positions[:], vary, &scratch, {sampler = sampler, channel_sizes = sizes})
+	vblock := alloc_block(max(vm.block_size, 16))
+	run_vertex_fixed(vm, vblock, 2, positions[:], vary, &scratch, textures[:1])
 	for i in 0 ..< 2 {
 		r := vary[i * vm.varying_floats:]
-		near(t, {r[0], r[1], r[2], r[3]}, {points[i].x, points[i].y, 0, 0})
+		tx := (f32(int(points[i].x * 64)) + 0.5) / 64
+		ty := (f32(int(points[i].y * 32)) + 0.5) / 32
+		near(t, {r[0], r[1], r[2], r[3]}, {tx, ty, 0, 0})
 	}
 }
 
@@ -1141,8 +1260,7 @@ test_swizzle_overlap :: proc(t: ^testing.T) {
 // three.js's ShaderMaterial prefixes (abridged): #defines that rename
 // keywords and built-ins, and declarations the shader may not use.
 @(private = "file")
-THREE_VERTEX_PRELUDE :: `#define attribute in
-#define varying out
+THREE_VERTEX_PRELUDE :: `#define varying out
 #define texture2D texture
 precision highp float;
 uniform mat4 modelMatrix;
@@ -1150,9 +1268,6 @@ uniform mat4 modelViewMatrix;
 uniform mat4 projectionMatrix;
 uniform mat3 normalMatrix;
 uniform vec3 cameraPosition;
-attribute vec3 position;
-attribute vec3 normal;
-attribute vec2 uv;
 `
 
 @(private = "file")
@@ -1167,51 +1282,69 @@ uniform vec3 cameraPosition;
 
 @(test)
 test_pipeline :: proc(t: ^testing.T) {
+	// Pipeline with matching fixed-rule uniforms + samplers across stages, using
+	// preludes whose unused declarations are excluded from both stages.
 	vs := `varying vec2 vUv;
 varying vec3 vNormal;
+uniform vec3 color;
 uniform float time;
+uniform sampler2D map;
 void main() {
+    vec3 position = vec3(float(gl_VertexID), 0.0, 0.0);
+    vec3 normal = vec3(0.0, 0.0, 1.0);
+    vec2 uv = vec2(float(gl_VertexID), 0.0);
     vNormal = normalize(normalMatrix * normal);
     vUv = uv;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position + normal * sin(time), 1.0);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position + normal * sin(time), 1.0) + vec4(color, 1.0) * 0.0 + texture2D(map, uv) * 0.0;
 }`
-	// The fragment shader declares the varyings in the other order.
+	// The fragment shader declares the varyings in the other order, and uses
+	// matching loose uniforms in the same order with projectionMatrix/modelViewMatrix/normalMatrix unused or shared.
+	vs_shared := `varying vec2 vUv;
+varying vec3 vNormal;
+uniform vec3 color;
+uniform float time;
+uniform sampler2D map;
+void main() {
+    vec3 position = vec3(float(gl_VertexID), 0.0, 0.0);
+    vNormal = vec3(0.0, 0.0, 1.0);
+    vUv = vec2(float(gl_VertexID), 0.0);
+    gl_Position = vec4(position + color * 0.0 + vec3(0.0, 0.0, sin(time)), 1.0) + texture2D(map, vUv) * 0.0;
+}`
 	fs := `varying vec3 vNormal;
 varying vec2 vUv;
 uniform vec3 color;
+uniform float time;
 uniform sampler2D map;
 void main() {
-    gl_FragColor = vec4(color * texture2D(map, vUv).rgb * max(vNormal.z, 0.0), 1.0);
+    gl_FragColor = vec4(color * texture2D(map, vUv).rgb * max(vNormal.z, 0.0) + vec3(0.0, 0.0, time * 0.0), 1.0);
     if (!gl_FrontFacing) gl_FragColor.rgb *= 0.5;
 }`
-	p, errs, ok := compile_pipeline({vertex = vs, fragment = fs, vertex_prelude = THREE_VERTEX_PRELUDE, fragment_prelude = THREE_FRAGMENT_PRELUDE})
+	p, errs, ok := compile_pipeline({vertex = vs_shared, fragment = fs, vertex_prelude = THREE_VERTEX_PRELUDE, fragment_prelude = THREE_FRAGMENT_PRELUDE})
 	defer destroy_pipeline(p)
 	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
 	testing.expect_value(t, p.vertex.stage, Stage.Vertex)
 	testing.expect_value(t, p.fragment.stage, Stage.Fragment)
-	// Only what each stage uses, from offset 0 (std140: mat3 is three
-	// 16-byte columns).
-	want_uniforms := [?]struct {
-		name:   string,
-		offset: int,
-	}{{"modelViewMatrix", 0}, {"projectionMatrix", 64}, {"normalMatrix", 128}, {"time", 176}}
-	testing.expect_value(t, len(p.vertex.uniforms), len(want_uniforms))
-	for w in want_uniforms {
-		off, _, found := uniform_offset(p.vertex, w.name)
-		testing.expectf(t, found && off == w.offset, "%s at %d (found %v), want %d", w.name, off, found, w.offset)
-	}
-	_, _, found := uniform_offset(p.vertex, "modelMatrix")
-	testing.expect(t, !found)
-	testing.expect_value(t, p.vertex.block_size, 192)
 	off, ct, color_found := uniform_offset(p.fragment, "color")
 	testing.expect(t, color_found && off == 0 && ct == vec_type(.Float, 3))
 	testing.expect_value(t, p.fragment.num_samplers, 1)
-	// Attributes: position, normal, uv (all used), in declaration order.
-	testing.expect_value(t, len(p.vertex.stage_inputs), 3)
-	for v, i in p.vertex.stage_inputs {
-		testing.expect_value(t, v.location, i)
+	// Standalone vertex compile checks only used uniforms from prelude + source enter the record.
+	vm, verrs, vok := compile_glsl(vs, {stage = .Vertex, prelude = THREE_VERTEX_PRELUDE})
+	defer destroy(vm)
+	if testing.expectf(t, vok, "%s", format_errors(verrs, context.temp_allocator)) {
+		want_uniforms := [?]struct {
+			name:   string,
+			offset: int,
+		}{{"modelViewMatrix", 0}, {"projectionMatrix", 64}, {"normalMatrix", 128}, {"color", 164}, {"time", 176}}
+		testing.expect_value(t, len(vm.uniforms), len(want_uniforms))
+		for w in want_uniforms {
+			uoff, _, ufound := uniform_offset(vm, w.name)
+			testing.expectf(t, ufound && uoff == w.offset, "%s at %d (found %v), want %d", w.name, uoff, ufound, w.offset)
+		}
+		_, _, found := uniform_offset(vm, "modelMatrix")
+		testing.expect(t, !found)
+		testing.expect_value(t, vm.block_size, 192)
 	}
 	// Each varying has one location in both stages.
 	for fin in p.fragment.stage_inputs {
@@ -1225,7 +1358,7 @@ void main() {
 		testing.expectf(t, matched, "%s unmatched", fin.name)
 	}
 	testing.expect_value(t, len(p.fragment.stage_outputs), 1)
-	for want in ([]string{"vertex Oksl_Out oksl_main(", "[[attribute(0)]]", "[[attribute(2)]]", "[[position]]", "[[user(locn1)]]"}) {
+	for want in ([]string{"vertex Oksl_Out oksl_main(", "oksl_vertex_id [[vertex_id]]", "[[position]]", "[[user(locn1)]]"}) {
 		testing.expectf(t, strings.contains(p.vertex.msl, want), "vertex MSL lacks %s", want)
 	}
 	testing.expect(t, strings.contains(p.fragment.msl, "[[front_facing]]"))
@@ -1256,13 +1389,104 @@ test_pipeline_errors :: proc(t: ^testing.T) {
 		{"void main() { }", "out vec4 c;\nvoid main() { gl_Position = vec4(1); }", "Fragment:2:15: undeclared identifier \"gl_Position\""},
 		{"void main() { }", "out vec4 c;\nvoid main() { c = vec4(1); }", ""},
 		{"void f() { }", "out vec4 c;\nvoid main() { c = vec4(1); }", "Vertex:1:1: no entry point: define void main()"},
+		// Fixed-rule mismatch: different uniforms per stage (Finding 1).
+		{
+			"uniform mat4 m;\nvoid main() { gl_Position = m[0]; }",
+			"uniform vec3 c;\nout vec4 o;\nvoid main() { o = vec4(c, 1); }",
+			"Vertex:1:14: uniform m is used in the vertex shader but not in the fragment shader; use a shared push block\nFragment:1:14: uniform c is used in the fragment shader but not in the vertex shader; use a shared push block",
+		},
+		// Case (a): both declare color + time, vertex reads only time while fragment reads both.
+		{
+			"uniform vec4 color;\nuniform float time;\nvoid main() { gl_Position = vec4(time); }",
+			"uniform vec4 color;\nuniform float time;\nout vec4 o;\nvoid main() { o = color + vec4(time); }",
+			"Fragment:1:14: uniform color is used in the fragment shader but not in the vertex shader; use a shared push block",
+		},
+		// Case (b): both use color + time, declared in opposite order.
+		{
+			"uniform float time;\nuniform vec4 color;\nvoid main() { gl_Position = color + vec4(time); }",
+			"uniform vec4 color;\nuniform float time;\nout vec4 o;\nvoid main() { o = color + vec4(time); }",
+			"Fragment:1:14: uniform color is at offset 0 in the fragment shader, where the vertex shader has time; declare uniforms in the same order or use a shared push block",
+		},
+		// Case (d): vertex uses a uniform, fragment uses none.
+		{
+			"uniform float time;\nvoid main() { gl_Position = vec4(time); }",
+			"out vec4 o;\nvoid main() { o = vec4(1); }",
+			"Vertex:1:15: fixed-rule uniform time creates a push block in the vertex shader, but the fragment shader has none; use a shared push block",
+		},
+		// Fixed-rule uniform type mismatch across stages.
+		{
+			"uniform float k;\nvoid main() { gl_Position = vec4(k); }",
+			"uniform int k;\nout vec4 o;\nvoid main() { o = vec4(float(k)); }",
+			"Fragment:1:13: uniform k is float in the vertex shader and int in the fragment shader",
+		},
+		// Fixed-rule sampler in one stage only (with and without shared uniforms).
+		{
+			"void main() { gl_Position = vec4(0); }",
+			"uniform sampler2D s;\nout vec4 o;\nvoid main() { o = texture(s, vec2(0.5)); }",
+			"Fragment:1:19: fixed-rule sampler s creates a push block in the fragment shader, but the vertex shader has none; use a shared push block",
+		},
+		// Both use time; only the fragment declares s.
+		{
+			"uniform float time;\nvoid main() { gl_Position = vec4(time); }",
+			"uniform float time;\nuniform sampler2D s;\nout vec4 o;\nvoid main() { o = texture(s, vec2(time)); }",
+			"Fragment:2:19: sampler s is declared in the fragment shader but not in the vertex shader; declare it in both or use a shared push block",
+		},
+		// Both use time; the vertex declares s and the fragment t.
+		{
+			"uniform float time;\nuniform sampler2D s;\nvoid main() { gl_Position = textureLod(s, vec2(time), 0.0); }",
+			"uniform float time;\nuniform sampler2D t;\nout vec4 o;\nvoid main() { o = texture(t, vec2(time)); }",
+			"Vertex:2:19: sampler s is declared in the vertex shader but not in the fragment shader; declare it in both or use a shared push block\nFragment:2:19: sampler t is declared in the fragment shader but not in the vertex shader; declare it in both or use a shared push block",
+		},
+		// Both use time and s; only the fragment also declares t.
+		{
+			"uniform float time;\nuniform sampler2D s;\nvoid main() { gl_Position = textureLod(s, vec2(time), 0.0); }",
+			"uniform float time;\nuniform sampler2D s;\nuniform sampler2D t;\nout vec4 o;\nvoid main() { o = texture(s, vec2(time)) + texture(t, vec2(time)); }",
+			"Fragment:3:19: sampler t is declared in the fragment shader but not in the vertex shader; declare it in both or use a shared push block",
+		},
+		// A declared sampler takes a channel whether used or not: an unused t
+		// ahead of s in the fragment moves s to channel 1.
+		{
+			"uniform sampler2D s;\nvoid main() { gl_Position = textureLod(s, vec2(0), 0.0); }",
+			"uniform sampler2D t;\nuniform sampler2D s;\nout vec4 o;\nvoid main() { o = texture(s, vec2(0.5)); }",
+			"Fragment:1:19: sampler t is declared in the fragment shader but not in the vertex shader; declare it in both or use a shared push block",
+		},
+		// s and t declared in opposite orders: one message.
+		{
+			"uniform sampler2D s;\nuniform sampler2D t;\nvoid main() { gl_Position = textureLod(s, vec2(0), 0.0) + textureLod(t, vec2(0), 0.0); }",
+			"uniform sampler2D t;\nuniform sampler2D s;\nout vec4 o;\nvoid main() { o = texture(s, vec2(0.5)) + texture(t, vec2(0.5)); }",
+			"Fragment:1:19: sampler t is channel 0 in the fragment shader, where the vertex shader has s; declare samplers in the same order or use a shared push block",
+		},
+		// Both sample s: links.
+		{
+			"uniform sampler2D s;\nvoid main() { gl_Position = textureLod(s, vec2(0), 0.0); }",
+			"uniform sampler2D s;\nout vec4 o;\nvoid main() { o = texture(s, vec2(0.5)); }",
+			"",
+		},
+		// The vertex samples s and the fragment declares it unused: links.
+		{
+			"uniform float time;\nuniform sampler2D s;\nvoid main() { gl_Position = textureLod(s, vec2(time), 0.0); }",
+			"uniform float time;\nuniform sampler2D s;\nout vec4 o;\nvoid main() { o = vec4(time); }",
+			"",
+		},
+		// Fixed-rule sampler type mismatch across stages.
+		{
+			"uniform sampler2D s;\nvoid main() { gl_Position = textureLod(s, vec2(0), 0.0); }",
+			"uniform sampler2DArray s;\nout vec4 o;\nvoid main() { o = texture(s, vec3(0.5, 0.5, 0.0)); }",
+			"Fragment:1:24: sampler s is sampler2D in the vertex shader and sampler2DArray in the fragment shader",
+		},
+		// Explicit push struct with the same name but different layout across stages.
+		{
+			"struct Data { float a; vec4 b; };\npush P { readonly Data* d; } p;\nvoid main() { gl_Position = p.d[0].b; }",
+			"struct Data { vec4 b; float a; };\npush P { readonly Data* d; } p;\nout vec4 o;\nvoid main() { o = p.d[0].b; }",
+			"Fragment:2:25: push block field d: struct Data has different layouts in the vertex and fragment shaders",
+		},
 	}
 	for c in cases {
 		got := pipeline_errors(c[0], c[1])
 		if c[2] == "" {
 			testing.expectf(t, got == "", "expected no errors, got %q", got)
 		} else {
-			testing.expectf(t, strings.contains(got, c[2]), "%q: got errors %q", c[2], got)
+			testing.expectf(t, got == strings.concatenate({c[2], "\n"}, context.temp_allocator), "%q: got errors %q", c[2], got)
 		}
 	}
 	// Prelude errors name the prelude; its macros apply to the source.
@@ -1283,22 +1507,29 @@ test_pipeline_errors :: proc(t: ^testing.T) {
 // ---- the CPU's vertices and quads ---------------------------------------------------
 
 @(private = "file")
-CPU_VS :: `in vec3 position;
-in vec3 normal;
-in vec2 uv;
+CPU_VS :: `struct Cpu_Vertex { vec3 position; vec3 normal; vec2 uv; };
+push Cpu_Vs_Push {
+    readonly Cpu_Vertex* verts;
+    mat4 mvp;
+} p;
 out vec2 vUv;
 out vec3 vNormal;
 flat out ivec2 id;
-uniform mat4 mvp;
 void main() {
-    vUv = uv * 2.0;
-    vNormal = normal;
+    Cpu_Vertex v = p.verts[gl_VertexID];
+    vUv = v.uv * 2.0;
+    vNormal = v.normal;
     id = ivec2(7, -3);
-    gl_Position = mvp * vec4(position, 1.0);
+    gl_Position = p.mvp * vec4(v.position, 1.0);
 }`
 
 @(private = "file")
-CPU_FS :: `in vec2 vUv;
+CPU_FS :: `struct Cpu_Vertex { vec3 position; vec3 normal; vec2 uv; };
+push Cpu_Vs_Push {
+    readonly Cpu_Vertex* verts;
+    mat4 mvp;
+} p;
+in vec2 vUv;
 in vec3 vNormal;
 out vec4 c;
 void main() {
@@ -1306,41 +1537,35 @@ void main() {
     c = vec4(vUv.x, gl_FragCoord.y, dFdx(vUv.x), gl_FrontFacing ? 1.0 : 0.5);
 }`
 
-// The layer vertex shader hosts compile (LAYER_VERTEX_GLSL): position and
-// uv at locations 0 and 1, uv out at location 0, the target size alone in
-// the block, and target pixels (y down) to clip space.
+// The layer vertex shader hosts compile (testdata/layer.vert): pulls vertices
+// from LayerPush via gl_VertexID, outputs uv at location 0, and maps target
+// pixels (y down) to clip space.
 @(test)
 test_layer_vertex :: proc(t: ^testing.T) {
+	LAYER_VERTEX_GLSL :: string(#load("testdata/layer.vert"))
 	m, errs, ok := compile(LAYER_VERTEX_GLSL, {profile = .Glsl, stage = .Vertex})
 	defer destroy(m)
 	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	locations := [2]int{-1, -1}
-	for a in m.stage_inputs {
-		switch a.name {
-		case "position":
-			locations[0] = a.location
-		case "uv":
-			locations[1] = a.location
-		}
-	}
-	testing.expect_value(t, locations, [2]int{0, 1})
+	testing.expect(t, len(m.stage_inputs) == 0)
 	testing.expect(t, len(m.stage_outputs) == 1 && m.stage_outputs[0].location == 0)
-	size, found := find_uniform(m, "size")
-	testing.expect(t, found && size.offset == 0 && m.block_size == 16)
+	testing.expect_value(t, m.push.name, "LayerPush")
 	Layer_Vertex :: struct {
 		position, uv: [2]f32,
 	}
+	Layer_Push :: struct {
+		verts: u64,
+		size:  [2]f32,
+	}
 	verts := [2]Layer_Vertex{{{0, 0}, {0, 0}}, {{320, 180}, {1, 1}}}
-	attrs := [2]Attribute{{&verts[0].position, size_of(Layer_Vertex), .Float2}, {&verts[0].uv, size_of(Layer_Vertex), .Float2}}
-	block := make([]u8, m.block_size, context.temp_allocator)
-	set_uniform(m, block, "size", {320, 180, 0, 0})
+	vptr, vspan := span_of(verts[:])
+	push := Layer_Push{verts = vptr, size = {320, 180}}
 	positions: [2][4]f32
 	varyings := make([]f32, 2 * m.varying_floats, context.temp_allocator)
 	scratch: Scratch
 	defer scratch_destroy(&scratch)
-	run_vertex(&m.program, block, attrs[:], 2, positions[:], varyings, &scratch)
+	run_vertex(&m.program, slice.to_bytes([]Layer_Push{push}), 2, positions[:], varyings, &scratch, {spans = {vspan}})
 	testing.expectf(t, positions == {{-1, 1, 0, 1}, {1, -1, 0, 1}}, "positions %v", positions)
 	uv := varyings[m.varying_floats + m.stage_outputs[0].offset:][:2]
 	testing.expectf(t, uv[0] == 1 && uv[1] == 1, "second vertex's uv %v", uv)
@@ -1375,29 +1600,19 @@ test_run_vertex :: proc(t: ^testing.T) {
 		0, 0, 0.5, 0.25,
 		0, 0, -1, 0,
 	}
-	block := make([]u8, vm.block_size, context.temp_allocator)
-	off, _, found := uniform_offset(vm, "mvp")
-	testing.expect(t, found)
-	m := transmute([16]f32)mvp // column-major, as std140 stores it
-	copy(block[off:], ([^]u8)(&m)[:64])
-	// Attributes by reflected location; o3d's offsets in the vertex.
-	attrs: [3]Attribute
-	for a in vm.stage_inputs {
-		switch a.name {
-		case "position":
-			attrs[a.location] = {&verts[0].position, size_of(Test_Vertex), .Float3}
-		case "normal":
-			attrs[a.location] = {&verts[0].normal, size_of(Test_Vertex), .Float3}
-		case "uv":
-			attrs[a.location] = {&verts[0].uv, size_of(Test_Vertex), .Float2}
-		}
+	Cpu_Vs_Push :: struct {
+		verts: u64,
+		_pad:  u64,
+		mvp:   [16]f32,
 	}
+	vptr, vspan := span_of(verts[:])
+	push := Cpu_Vs_Push{verts = vptr, mvp = transmute([16]f32)mvp}
 	positions: [N][4]f32
 	record := vm.varying_floats
 	varyings := make([]f32, N * record, context.temp_allocator)
 	scratch: Scratch
 	defer scratch_destroy(&scratch)
-	run_vertex(&vm.program, block, attrs[:], N, positions[:], varyings, &scratch)
+	run_vertex(&vm.program, slice.to_bytes([]Cpu_Vs_Push{push}), N, positions[:], varyings, &scratch, {spans = {vspan}})
 	offsets: map[string]int
 	defer delete(offsets)
 	for o in vm.stage_outputs {
@@ -1418,316 +1633,6 @@ test_run_vertex :: proc(t: ^testing.T) {
 	for fin in p.fragment.stage_inputs {
 		testing.expect_value(t, fin.offset, offsets[fin.name])
 	}
-}
-
-// A vertex shader for a tap: a helper that counts its calls in a global,
-// a global with an initializer, and an output.
-@(private = "file")
-TAP_VS :: `in vec3 position;
-in vec3 normal;
-out vec3 vNormal;
-uniform mat4 mvp;
-uniform float scale;
-float calls = 0.0;
-float base = 2.0;
-float bump(float x) {
-    calls += 1.0;
-    return x * scale;
-}
-void main() {
-    base += 1.0;
-    float s = bump(1.0);
-    vNormal = normal * s + vec3(calls, base, 0.0);
-    float b = bump(1.0);
-    gl_Position = mvp * vec4(position * b * calls, 1.0);
-}`
-
-@(private = "file")
-TAP_PRELUDE :: "in vec3 openPosition;\nin vec3 openNormal;\nout vec4 openClip;\n"
-
-@(private = "file")
-TAP_FS :: "in vec3 vNormal;\nout vec4 c;\nvoid main() { c = vec4(vNormal, 1.0); }"
-
-// A tap runs what main does toward the position again with the next
-// environment's uniforms and its twins, into its position, and leaves
-// main's own run alone; given the first environment and the same
-// attributes it writes gl_Position bit for bit, and it equals a run of the
-// untapped shader in its environment.
-@(test)
-test_vertex_taps :: proc(t: ^testing.T) {
-	taps := []Tap{{position = "openClip", attributes = {{"position", "openPosition"}, {"normal", "openNormal"}}}}
-	p, errs, ok := compile_pipeline({vertex = TAP_VS, fragment = TAP_FS, vertex_prelude = TAP_PRELUDE}, {taps = taps})
-	defer destroy_pipeline(p)
-	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
-		return
-	}
-	vm := p.vertex
-	testing.expect_value(t, vm.taps, 1)
-	testing.expect_value(t, vm.block_size, 2 * vm.block_stride)
-	testing.expect_value(t, len(vm.uniforms), 2)
-	// bump's call counts for the position, the normal does not: its twin
-	// is no input.
-	for want in ([]string{"ok_1_main(", "ok_1_bump(", "ok_1_mvp", "g.ok_1_calls"}) {
-		testing.expectf(t, strings.contains(vm.msl, want), "tapped MSL lacks %s", want)
-	}
-	for dead in ([]string{"ok_1_vNormal", "ok_1_base", "openNormal"}) {
-		testing.expectf(t, !strings.contains(vm.msl, dead), "tapped MSL has %s", dead)
-	}
-	if have_spirv_val() {
-		expect_valid_spirv(t, "tapped vertex", vm.spirv)
-	}
-
-	N :: LANES + 3
-	verts: [N]Test_Vertex
-	open: [N][3]f32
-	for &v, i in verts {
-		f := f32(i)
-		v = {{f, f * 0.5, -f}, {0.1 * f, 0.2, 0.3}, {}}
-		open[i] = {f - 1, f * 0.25, 2 - f}
-	}
-	mvps := [2]matrix[4, 4]f32 {
-		{2, 0, 0, 1, 0, 3, 0, -1, 0, 0, 0.5, 0.25, 0, 0, -1, 0},
-		{1, 0, 0, 0.5, 0, 2, 0, 0, 0, 0, 1, -0.5, 0, 0, -1, 1},
-	}
-	scales := [2]f32{1.5, 0.75}
-	block := make([]u8, vm.block_size, context.temp_allocator)
-	for e in 0 ..< 2 {
-		env := block[e * vm.block_stride:]
-		m := transmute([16]f32)mvps[e]
-		testing.expect(t, set_uniform(vm, env, "mvp", m[:]))
-		testing.expect(t, set_uniform(vm, env, "scale", {scales[e]}))
-	}
-	attrs: [3]Attribute
-	twin := -1
-	for a in vm.stage_inputs {
-		switch a.name {
-		case "position":
-			attrs[a.location] = {&verts[0].position, size_of(Test_Vertex), .Float3}
-		case "normal":
-			attrs[a.location] = {&verts[0].normal, size_of(Test_Vertex), .Float3}
-		case "openPosition":
-			attrs[a.location] = {&open[0], size_of([3]f32), .Float3}
-			twin = a.location
-		}
-	}
-	testing.expect(t, twin >= 0)
-	offsets: map[string]int
-	defer delete(offsets)
-	for o in vm.stage_outputs {
-		offsets[o.name] = o.offset
-	}
-	clip_at :: proc(varyings: []f32, record, at, i: int) -> [4]f32 {
-		r := varyings[i * record + at:]
-		return {r[0], r[1], r[2], r[3]}
-	}
-	record := vm.varying_floats
-	positions: [N][4]f32
-	varyings := make([]f32, N * record, context.temp_allocator)
-	scratch: Scratch
-	defer scratch_destroy(&scratch)
-	run_vertex(&vm.program, block, attrs[:], N, positions[:], varyings, &scratch)
-	for v, i in verts {
-		// Two calls of bump when the position is made.
-		p := v.position * scales[0] * 2
-		near(t, positions[i], mvps[0] * [4]f32{p.x, p.y, p.z, 1})
-		o := open[i] * scales[1] * 2
-		near(t, clip_at(varyings, record, offsets["openClip"], i), mvps[1] * [4]f32{o.x, o.y, o.z, 1})
-		// The tap's globals are its own: main sees one call of bump and base 3.
-		n := varyings[i * record + offsets["vNormal"]:]
-		near(t, {n[0], n[1], n[2], 0}, {v.normal.x * scales[0] + 1, v.normal.y * scales[0] + 3, v.normal.z * scales[0], 0})
-	}
-
-	// The untapped shader in the second environment, on the twins.
-	plain, plain_errs, plain_ok := compile_pipeline({vertex = TAP_VS, fragment = TAP_FS, vertex_prelude = TAP_PRELUDE})
-	defer destroy_pipeline(plain)
-	if !testing.expectf(t, plain_ok, "%s", format_errors(plain_errs, context.temp_allocator)) {
-		return
-	}
-	pv := plain.vertex
-	testing.expect_value(t, pv.block_size, vm.block_stride)
-	plain_attrs: [2]Attribute
-	for a in pv.stage_inputs {
-		switch a.name {
-		case "position":
-			plain_attrs[a.location] = {&open[0], size_of([3]f32), .Float3}
-		case "normal":
-			plain_attrs[a.location] = {&verts[0].normal, size_of(Test_Vertex), .Float3}
-		}
-	}
-	plain_positions: [N][4]f32
-	plain_varyings := make([]f32, N * pv.varying_floats, context.temp_allocator)
-	run_vertex(&pv.program, block[vm.block_stride:], plain_attrs[:], N, plain_positions[:], plain_varyings, &scratch)
-	for i in 0 ..< N {
-		got := clip_at(varyings, record, offsets["openClip"], i)
-		testing.expectf(t, transmute([4]u32)got == transmute([4]u32)plain_positions[i], "vertex %d: tap %v, untapped %v", i, got, plain_positions[i])
-	}
-
-	// The first environment twice, the twins the attributes themselves.
-	copy(block[vm.block_stride:], block[:vm.block_stride])
-	attrs[twin] = {&verts[0].position, size_of(Test_Vertex), .Float3}
-	run_vertex(&vm.program, block, attrs[:], N, positions[:], varyings, &scratch)
-	for i in 0 ..< N {
-		got := clip_at(varyings, record, offsets["openClip"], i)
-		testing.expectf(t, transmute([4]u32)got == transmute([4]u32)positions[i], "vertex %d: tap %v, gl_Position %v", i, got, positions[i])
-	}
-}
-
-// Every tap, given the first environment and the attributes themselves as
-// twins, writes gl_Position bit for bit: over loops whose breaks and
-// continues the position depends on, early returns, inout and out
-// parameters, a switch and initializers that call functions.
-@(test)
-test_taps_match :: proc(t: ^testing.T) {
-	LOOPS :: `in vec3 position;
-in vec3 normal;
-out float vDead;
-uniform float limit;
-float acc = 0.0;
-void grow(inout float h, out float d) {
-    h += 0.5;
-    d = h * 3.0;
-}
-float shape(float x) {
-    if (x < 0.0) return -x;
-    vDead = x;
-    return x * 2.0;
-}
-void place(vec3 p) {
-    if (p.x < 0.0) {
-        gl_Position = vec4(-p, 1.0);
-        return;
-    }
-    gl_Position = vec4(p, 1.0);
-}
-void main() {
-    float h = 0.0;
-    float dead;
-    for (int i = 0; i < 8; i++) {
-        if (h > limit * 8.0) break;
-        if (i == 2) continue;
-        grow(h, dead);
-        h += float(i);
-        acc += dead;
-    }
-    switch (int(limit)) {
-    case 0: h += 1.0; break;
-    case 1: h += 2.0; break;
-    default: vDead = 1.0;
-    }
-    place(position * shape(h - 20.0));
-}`
-	INIT :: `in vec3 position;
-in vec3 normal;
-out vec4 vColor;
-uniform float u;
-float k = 2.0;
-float helper(float x) {
-    vColor = vec4(x);
-    return x * k + u;
-}
-float g = helper(1.0);
-void main() {
-    gl_Position = vec4(position * g, 1.0);
-}`
-	PRELUDE :: "in vec3 open0;\nin vec3 open1;\nin vec3 openNormal;\nout vec4 tap0;\nout vec4 tap1;\n"
-	taps := []Tap {
-		{position = "tap0", attributes = {{"position", "open0"}}},
-		{position = "tap1", attributes = {{"position", "open1"}, {"normal", "openNormal"}}},
-	}
-	// No position at all: the taps' stay zero too.
-	SILENT :: "in vec3 position;\nin vec3 normal;\nout vec3 vNormal;\nvoid main() { vNormal = normal; }"
-	for src in ([]string{TAP_VS, LOOPS, INIT, SILENT}) {
-		m, errs, ok := compile(src, {profile = .Glsl, stage = .Vertex, prelude = PRELUDE, taps = taps})
-		defer destroy(m)
-		if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
-			continue
-		}
-		// One copy per tap of what the position needs.
-		testing.expectf(t, !strings.contains(m.msl, "2_1_") && !strings.contains(m.msl, "ok_1_vDead"), "copies of copies or dead outputs:\n%s", m.msl)
-		block := make([]u8, m.block_size, context.temp_allocator)
-		for u, k in m.uniforms {
-			values := [16]f32{}
-			for &v, i in values {
-				v = 0.75 + f32(k) * 0.5 + f32(i) * 0.125
-			}
-			set_uniform(m, block, u.name, values[:min(u.size / 4, 16)])
-		}
-		for e in 1 ..= m.taps {
-			copy(block[e * m.block_stride:], block[:m.block_stride])
-		}
-		N :: LANES + 3
-		verts: [N]Test_Vertex
-		for &v, i in verts {
-			f := f32(i)
-			v = {{f * 0.25 - 4, 1 - f * 0.125, f * 0.5}, {0.1 * f, 0.2, 0.3}, {}}
-		}
-		attrs: [8]Attribute
-		for a in m.stage_inputs {
-			testing.expectf(t, a.name != "openNormal", "the twin of an unused attribute is an input")
-			field := &verts[0].normal if a.name == "normal" else &verts[0].position
-			attrs[a.location] = {field, size_of(Test_Vertex), .Float3}
-		}
-		positions: [N][4]f32
-		varyings := make([]f32, N * m.varying_floats, context.temp_allocator)
-		scratch: Scratch
-		defer scratch_destroy(&scratch)
-		run_vertex(&m.program, block, attrs[:], N, positions[:], varyings, &scratch)
-		for o in m.stage_outputs {
-			if o.name != "tap0" && o.name != "tap1" {
-				continue
-			}
-			for i in 0 ..< N {
-				r := varyings[i * m.varying_floats + o.offset:]
-				got := [4]f32{r[0], r[1], r[2], r[3]}
-				if got != positions[i] {
-					testing.expectf(t, false, "%s, vertex %d: %v, gl_Position %v", o.name, i, got, positions[i])
-					break
-				}
-			}
-		}
-	}
-}
-
-@(test)
-test_tap_errors :: proc(t: ^testing.T) {
-	VS :: "in vec3 position;\nvoid main() { gl_Position = vec4(position, 1.0); }"
-	Case :: struct {
-		prelude: string,
-		tap:     Tap,
-		want:    string,
-	}
-	cases := [?]Case {
-		{"", {position = "openClip"}, "a tap's position openClip must be declared `out vec4`"},
-		{"out vec3 openClip;\n", {position = "openClip"}, "Prelude:1:10: a tap's position openClip must be declared `out vec4`"},
-		{"out vec4 openClip;\n", {position = "openClip", attributes = {{"normal", "openNormal"}}}, "a tap's attribute normal must be an `in` variable"},
-		{"out vec4 openClip;\nin vec2 openPosition;\n", {position = "openClip", attributes = {{"position", "openPosition"}}}, "the tap twin openPosition must be declared `in vec3`, like position"},
-		{"out vec4 openClip;\nvoid touch() { openClip = vec4(0.0); }\n", {position = "openClip"}, "the shader uses openClip, a tap's position"},
-	}
-	for c in cases {
-		m, errs, ok := compile(VS, {profile = .Glsl, stage = .Vertex, prelude = c.prelude, taps = []Tap{c.tap}})
-		got := format_errors(errs, context.temp_allocator)
-		testing.expectf(t, !ok && strings.contains(got, c.want), "%q: got errors %q", c.want, got)
-		destroy(m)
-	}
-	{
-		twice := []Tap{{position = "openClip"}, {position = "openClip"}}
-		m, errs, ok := compile(VS, {profile = .Glsl, stage = .Vertex, prelude = "out vec4 openClip;\n", taps = twice})
-		got := format_errors(errs, context.temp_allocator)
-		testing.expectf(t, !ok && strings.contains(got, "two taps write openClip"), "got errors %q", got)
-		destroy(m)
-	}
-	{
-		// Recursion is the source's error, once, about the source's names.
-		src := "in vec3 position;\nfloat f(float x) { return f(x); }\nfloat g = f(1.0);\nvoid main() { gl_Position = vec4(position * g, 1.0); }"
-		m, errs, ok := compile(src, {profile = .Glsl, stage = .Vertex, prelude = "out vec4 openClip;\n", taps = []Tap{{position = "openClip"}}})
-		got := format_errors(errs, context.temp_allocator)
-		testing.expectf(t, !ok && strings.count(got, "recursion") == 1 && !strings.contains(got, "1_f"), "got errors %q", got)
-		destroy(m)
-	}
-	m, errs, ok := compile("out vec4 c;\nvoid main() { c = vec4(1.0); }", {profile = .Glsl, taps = []Tap{{position = "c"}}})
-	defer destroy(m)
-	got := format_errors(errs, context.temp_allocator)
-	testing.expectf(t, !ok && strings.contains(got, "taps are for vertex shaders, not fragment shaders"), "got errors %q", got)
 }
 
 @(test)
@@ -1766,7 +1671,7 @@ test_run_fragment :: proc(t: ^testing.T) {
 	shaded: [Q]Quad_Lanes
 	scratch: Scratch
 	defer scratch_destroy(&scratch)
-	block := make([]u8, max(fm.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(fm.block_size, 16))
 	targets := [1][][4]f32{out[:]}
 	run_fragment(&fm.program, block, {count = Q, origin = origin[:], front_facing = facing[:], helpers = helpers[:], varyings = varyings}, targets[:], shaded[:], &scratch)
 	for q in 0 ..< Q {
@@ -1796,16 +1701,16 @@ test_run_regions :: proc(t: ^testing.T) {
 		return
 	}
 	W, H :: 16, 16
-	block := make([]u8, m.block_size, context.temp_allocator)
+	block := alloc_block(m.block_size)
 	write_builtins(block, {resolution = {W, H, 1}})
 	whole := make([][4]f32, W * H, context.temp_allocator)
-	run_f32(&m.program, block, W, H, whole, temp_scratch())
+	run_f32_fixed(m, block, W, H, whole)
 	parts := make([][4]f32, W * H, context.temp_allocator)
 	UNSET :: [4]f32{-1, -1, -1, -1}
 	for &px in parts {
 		px = UNSET
 	}
-	run_f32(&m.program, block, W, H, parts, temp_scratch(), {x = 3, y = 5, w = 9, h = 7})
+	run_f32_fixed(m, block, W, H, parts, opts = {x = 3, y = 5, w = 9, h = 7})
 	for y in 0 ..< H {
 		for x in 0 ..< W {
 			want := whole[y * W + x] if x >= 3 && x < 12 && y >= 5 && y < 12 else UNSET
@@ -1817,7 +1722,7 @@ test_run_regions :: proc(t: ^testing.T) {
 	}
 	regions := [?]Run_Options{{x = -3, y = -1, w = W + 6, h = 6}, {x = -1, y = 5, w = 4, h = 7}, {x = 12, y = 5, w = 9, h = 7}, {x = 0, y = 12, w = W, h = 9}}
 	for r in regions {
-		run_f32(&m.program, block, W, H, parts, temp_scratch(), r)
+		run_f32_fixed(m, block, W, H, parts, opts = r)
 	}
 	for i in 0 ..< W * H {
 		if parts[i] != whole[i] {
@@ -1876,11 +1781,11 @@ half4 main(float2 p) {
 	testing.expectf(t, early == 3 && late == 0, "sin and cos: %d run once, %d per batch", early, late)
 	W, H :: 16, 16
 	T :: 0.7
-	block := make([]u8, m.block_size, context.temp_allocator)
+	block := alloc_block(m.block_size)
 	write_builtins(block, {resolution = {W, H, 1}})
 	set_uniform(m, block, "uT", {T})
 	out := make([][4]f32, W * H, context.temp_allocator)
-	run_f32(&m.program, block, W, H, out, temp_scratch())
+	run_f32_fixed(m, block, W, H, out)
 	for y in 0 ..< H {
 		for x in 0 ..< W {
 			acc := math.cos(f32(T)) + math.cos(f32(2 * T)) + math.cos(f32(3 * T))
@@ -1912,11 +1817,11 @@ half4 main(float2 p) {
 		sized ||= in_.op == .Texture_Size
 	}
 	testing.expect(t, sized)
-	sblock := make([]u8, sm.block_size, context.temp_allocator)
+	sblock := alloc_block(sm.block_size)
 	write_builtins(sblock, {resolution = {4, 2, 1}})
 	px := make([][4]f32, 8, context.temp_allocator)
 	sizes := [][3]i32{{32, 16, 1}}
-	run_f32(&sm.program, sblock, 4, 2, px, temp_scratch(), {channel_sizes = sizes})
+	run_f32_fixed(sm, sblock, 4, 2, px, uv_channels_from_sizes(sizes))
 	testing.expectf(t, px[7] == {0.5, 0.25, 0, 1}, "got %v", px[7])
 }
 
@@ -1932,14 +1837,12 @@ test_run_fragment_matches_layer :: proc(t: ^testing.T) {
 		return
 	}
 	W, H :: 16, 8
-	sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		return {uv.x, uv.y, 0.5, 1}
-	}
-	block := make([]u8, m.block_size, context.temp_allocator)
+	textures := [1]Channel_Image{make_uv_channel(W, H, 0)}
+	block := alloc_block(m.block_size)
 	set_uniform(m, block, "uSpeed", {0.5})
 	want := make([][4]f32, W * H, context.temp_allocator)
 	for &p in want {p = {-1, -1, -1, -1}}
-	run_f32(&m.program, block, W, H, want, temp_scratch(), {sampler = sampler})
+	run_f32_fixed(m, block, W, H, want, textures[:])
 
 	Q :: (W / 2) * (H / 2)
 	origin := make([][2]i32, Q, context.temp_allocator)
@@ -1953,11 +1856,11 @@ test_run_fragment_matches_layer :: proc(t: ^testing.T) {
 		}
 	}
 	quads := Fragment_Quads{count = Q, origin = origin, varyings = varyings}
-	shade :: proc(m: ^Module, block: []u8, quads: Fragment_Quads, out: [][4]f32, shaded: []Quad_Lanes) {
+	shade :: proc(m: ^Module, block: []u8, quads: Fragment_Quads, textures: []Channel_Image, out: [][4]f32, shaded: []Quad_Lanes) {
 		scratch: Scratch
 		defer scratch_destroy(&scratch)
 		targets := [1][][4]f32{out}
-		run_fragment(&m.program, block, quads, targets[:], shaded, &scratch, {sampler = proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {return {uv.x, uv.y, 0.5, 1}}})
+		run_fragment_fixed(m, block, quads, targets[:], shaded, &scratch, textures)
 	}
 	compare :: proc(t: ^testing.T, quads: Fragment_Quads, want, out: [][4]f32, shaded: []Quad_Lanes) {
 		for q in 0 ..< quads.count {
@@ -1974,25 +1877,26 @@ test_run_fragment_matches_layer :: proc(t: ^testing.T) {
 	}
 	out := make([][4]f32, Q * 4, context.temp_allocator)
 	shaded := make([]Quad_Lanes, Q, context.temp_allocator)
-	shade(m, block, quads, out, shaded)
+	shade(m, block, quads, textures[:], out, shaded)
 	compare(t, quads, want, out, shaded)
 
 	// Four threads on one program, each with its own scratch.
 	Job :: struct {
-		m:      ^Module,
-		block:  []u8,
-		quads:  Fragment_Quads,
-		out:    [][4]f32,
-		shaded: []Quad_Lanes,
+		m:        ^Module,
+		block:    []u8,
+		quads:    Fragment_Quads,
+		textures: []Channel_Image,
+		out:      [][4]f32,
+		shaded:   []Quad_Lanes,
 	}
 	jobs: [4]Job
 	threads: [4]^thread.Thread
 	for &j, n in jobs {
-		j = {m, block, quads, make([][4]f32, Q * 4, context.temp_allocator), make([]Quad_Lanes, Q, context.temp_allocator)}
+		j = {m, block, quads, textures[:], make([][4]f32, Q * 4, context.temp_allocator), make([]Quad_Lanes, Q, context.temp_allocator)}
 		threads[n] = thread.create_and_start_with_data(&j, proc(data: rawptr) {
 			j := (^Job)(data)
 			for _ in 0 ..< 50 {
-				shade(j.m, j.block, j.quads, j.out, j.shaded)
+				shade(j.m, j.block, j.quads, j.textures, j.out, j.shaded)
 			}
 		})
 	}
@@ -2028,19 +1932,16 @@ test_make_program_sksl :: proc(t: ^testing.T) {
 	W, H :: 8, 4
 	first := make([][4]f32, W * H, context.temp_allocator)
 	for p in g.passes {
-		block := make([]u8, p.module.block_size, context.temp_allocator)
+		block := alloc_block(p.module.block_size)
 		write_builtins(p.module, block, {resolution = {W, H, 1}, channel_resolution = {{W, H, 1}, {}, {}, {}}})
 		if p.name == "first" {
-			run_f32(&p.module.program, block, W, H, first, temp_scratch())
+			run_f32_fixed(p.module, block, W, H, first)
 			continue
 		}
 		out := make([][4]f32, W * H, context.temp_allocator)
 		// The channel reads the first pass's target, nearest texel.
-		run_f32(&p.module.program, block, W, H, out, temp_scratch(), {user = raw_data(first), sampler = proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-			src := ([^][4]f32)(user)
-			x, y := clamp(int(uv.x * W), 0, W - 1), clamp(int(uv.y * H), 0, H - 1)
-			return src[y * W + x]
-		}})
+		textures := [1]Channel_Image{{format = .F32, data = slice.reinterpret([]f32, first), width = W, height = H, components = 4, filter = .Nearest}}
+		run_f32_fixed(p.module, block, W, H, out, textures[:])
 		for y in 0 ..< H {
 			for x in 0 ..< W {
 				c := first[y * W + x]
@@ -2084,20 +1985,20 @@ test_make_program_mixed :: proc(t: ^testing.T) {
 	// leaves it alone.
 	off, _, found := uniform_offset(gl, "gain")
 	testing.expect(t, found && off == 0)
-	block := make([]u8, gl.block_size, context.temp_allocator)
+	block := alloc_block(gl.block_size)
 	set_uniform(gl, block, "gain", {0.75})
 	write_builtins(gl, block, {resolution = {9, 9, 1}, time = 5})
 	write_input(gl, block, .Time, {7})
 	testing.expect_value(t, (^f32)(&block[0])^, 0.75)
 	// The SkSL block has the inputs ahead of its uniforms.
-	sblock := make([]u8, sk.block_size, context.temp_allocator)
+	sblock := alloc_block(sk.block_size)
 	write_builtins(sk, sblock, {resolution = {9, 9, 1}})
 	testing.expect_value(t, (^f32)(&sblock[OFFSET_RESOLUTION])^, 9)
 	// Unclamped Shadertoy keeps mainImage's colour as it is.
-	sblock2 := make([]u8, st.block_size, context.temp_allocator)
+	sblock2 := alloc_block(st.block_size)
 	write_builtins(st, sblock2, {resolution = {4, 2, 1}})
 	px := make([][4]f32, 8, context.temp_allocator)
-	run_f32(&st.program, sblock2, 4, 2, px, temp_scratch())
+	run_f32_fixed(st, sblock2, 4, 2, px)
 	near(t, px[0], {3, 2, 1, 0.5})
 }
 
@@ -2188,10 +2089,12 @@ half4 main(float2 p) {
 			for &r in scratch.regs {
 				r = ~u32(0)
 			}
-			block := make([]u8, m.block_size, context.temp_allocator)
+			block := alloc_block(m.block_size)
 			write_builtins(block, {resolution = {4, 2, 1}})
 			out := make([][4]f32, 8, context.temp_allocator)
-			run_f32(&m.program, block, 4, 2, out, scratch)
+			fp: Fixed_Push
+			push, ro := fixed_push(&fp, m, block)
+			run_f32(&m.program, push, 4, 2, out, scratch, ro)
 			near(t, out[0], {0, 0, 9, 1})
 		}
 	}
@@ -2235,10 +2138,10 @@ void main() {
 			if have_spirv_val() {
 				expect_valid_spirv(t, "loop_and_switch_cfg", m.spirv)
 			}
-			block := make([]u8, m.block_size, context.temp_allocator)
+			block := alloc_block(m.block_size)
 			set_uniform(m, block, "uSel", {0})
 			out := make([][4]f32, 4, context.temp_allocator)
-			run_f32(&m.program, block, 2, 2, out, temp_scratch())
+			run_f32_fixed(m, block, 2, 2, out)
 			near(t, out[0], {10, 0, 0, 1})
 		}
 	}
@@ -2287,10 +2190,10 @@ half4 main(float2 p) {
 			if have_spirv_val() {
 				expect_valid_spirv(t, "copy_in_out_swizzle", m.spirv)
 			}
-			block := make([]u8, m.block_size, context.temp_allocator)
+			block := alloc_block(m.block_size)
 			write_builtins(block, {resolution = {4, 2, 1}})
 			out := make([][4]f32, 8, context.temp_allocator)
-			run_f32(&m.program, block, 4, 2, out, temp_scratch())
+			run_f32_fixed(m, block, 4, 2, out)
 			near(t, out[0], {22, 2, 0, 8})
 		}
 	}
@@ -2300,7 +2203,7 @@ half4 main(float2 p) {
 		m, _, ok := compile("uniform float uScalar;\nuniform float2 uArr[2];\nhalf4 main(float2 p) { return half4(uScalar + uArr[0].x); }")
 		defer destroy(m)
 		testing.expect(t, ok)
-		block := make([]u8, m.block_size, context.temp_allocator)
+		block := alloc_block(m.block_size)
 		testing.expect(t, set_uniform(m, block, "uScalar", {1}, 0))
 		testing.expect(t, !set_uniform(m, block, "uScalar", {1}, 1))
 		testing.expect(t, !set_uniform(m, block, "uScalar", {1}, -1))
@@ -2320,88 +2223,84 @@ test_storage_buffers :: proc(t: ^testing.T) {
 	src := `#version 310 es
 precision highp float;
 struct Row { vec4 color; vec3 probe; float w; ivec2 m; };
-layout(std430) readonly buffer Rows { Row rows[]; } rowBuf;
-readonly buffer Words { uint words[]; };
-uniform int uPick;
+push BufPush {
+    readonly Row* rows;
+    readonly uint* words;
+    int uPick;
+} p;
 out vec4 o;
-uint word(uint i) { return words[i]; }
+uint word(uint i) { return p.words[i]; }
 void main() {
     int i = int(gl_FragCoord.x);
-    Row r = rowBuf.rows[i];
+    Row r = p.rows[i];
     uint sum = 0u;
     for (uint k = 0u; k < word(uint(i)); k++) {
-        sum += words[8u + k];
+        sum += p.words[8u + k];
     }
-    o = vec4(r.color.x + r.probe.z, float(r.m.y), float(sum), rowBuf.rows[uPick].w + float(words[1000]) + float(rowBuf.rows[-i - 1].m.x));
+    o = vec4(r.color.x + r.probe.z, float(r.m.y), float(sum), p.rows[p.uPick].w + float(p.words[1000]) + float(p.rows[-i - 1].m.x));
 }`
 	m, errs, ok := compile_glsl(src)
 	defer destroy(m)
 	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	// vec4, vec3 and float, then ivec2 at 32: 40 bytes, 48 with the
-	// struct's 16-byte alignment.
-	testing.expect_value(t, len(m.storage_buffers), 2)
-	testing.expect_value(t, m.storage_buffers[0].name, "Rows")
-	testing.expect_value(t, m.storage_buffers[0].stride, 48)
-	testing.expect_value(t, m.storage_buffers[1].name, "Words")
-	testing.expect_value(t, m.storage_buffers[1].stride, 4)
-	testing.expect_value(t, m.num_uniform_buffers, 1)
-	for want in ([]string{"const device uint* oksl_buf_rowBuf [[buffer(1)]]", "const device uint* oksl_buf_words [[buffer(2)]]", "ok_Row{float4(as_type<float>(w[b + 0u])", "as_type<int>(w[b + 9u])"}) {
-		testing.expectf(t, strings.contains(m.msl, want), "MSL lacks %s", want)
-	}
+	testing.expect_value(t, len(m.push.fields), 3)
+	testing.expect_value(t, m.structs[0].size, 40)
+	testing.expect(t, strings.contains(m.msl, "const device uint*"))
 	if have_spirv_val() {
 		expect_valid_spirv(t, "test_storage_buffers", m.spirv)
 	}
+	Row_Rec :: struct {
+		color: [4]f32,
+		probe: [3]f32,
+		w:     f32,
+		m:     [2]i32,
+	}
+	#assert(size_of(Row_Rec) == 40)
 	ROWS :: 4
-	rows := make([]u32, ROWS * 12, context.temp_allocator)
+	rows := make([]Row_Rec, ROWS, context.temp_allocator)
 	for i in 0 ..< ROWS {
-		r := rows[i * 12:]
-		for k in 0 ..< 4 {r[k] = transmute(u32)f32(10 * i + k)}
-		for k in 0 ..< 3 {r[4 + k] = transmute(u32)f32(100 + i)}
-		r[7] = transmute(u32)(0.5 * f32(i))
-		r[8], r[9] = u32(i32(-i)), u32(i32(-2 * i))
+		rows[i] = {
+			color = {f32(10 * i), f32(10 * i + 1), f32(10 * i + 2), f32(10 * i + 3)},
+			probe = {f32(100 + i), f32(100 + i), f32(100 + i)},
+			w     = 0.5 * f32(i),
+			m     = {i32(-i), i32(-2 * i)},
+		}
 	}
 	words := make([]u32, 16, context.temp_allocator)
 	for i in 0 ..< 4 {
 		words[i] = u32(i)
 		words[8 + i] = 1 << uint(i)
 	}
-	block := make([]u8, m.block_size, context.temp_allocator)
-	testing.expect(t, set_uniform(m, block, "uPick", {2}))
+	Buf_Push :: struct {
+		rows:  u64,
+		words: u64,
+		uPick: i32,
+	}
+	rptr, rspan := span_of(rows)
+	wptr, wspan := span_of(words)
+	push := Buf_Push{rows = rptr, words = wptr, uPick = 2}
+	spans := [?]Gpu_Span{rspan, wspan}
 	out := make([][4]f32, 4, context.temp_allocator)
-	run_f32(&m.program, block, 4, 1, out, temp_scratch(), {buffers = {rows, words}})
+	run_f32(&m.program, slice.to_bytes([]Buf_Push{push}), 4, 1, out, temp_scratch(), {spans = spans[:]})
 	sums := [4]f32{0, 1, 3, 7}
 	for i in 0 ..< 4 {
 		near(t, out[i], {f32(11 * i + 100), f32(-2 * i), sums[i], 1})
 	}
-	// Word addresses wrap at 32 bits, as SPIR-V's and Metal's do: element
-	// 2^30 of a 12-word element is element 0.
-	wm, werrs, wok := compile_glsl("struct Row { vec4 color; vec3 probe; float w; ivec2 m; };\nreadonly buffer Rows { Row rows[]; };\nuniform uint uWrap;\nout vec4 o;\nvoid main() { o = rows[uWrap].color; }")
-	defer destroy(wm)
-	if testing.expectf(t, wok, "%s", format_errors(werrs, context.temp_allocator)) {
-		wblock := make([]u8, wm.block_size, context.temp_allocator)
-		testing.expect(t, set_uniform(wm, wblock, "uWrap", {1 << 30}))
-		run_f32(&wm.program, wblock, 4, 1, out, temp_scratch(), {buffers = {rows}})
-		near(t, out[0], {0, 1, 2, 3})
-	}
-	// No buffers bound: every read is 0.
-	run_f32(&m.program, block, 4, 1, out, temp_scratch())
+	// No spans bound: every read is 0.
+	run_f32(&m.program, slice.to_bytes([]Buf_Push{push}), 4, 1, out, temp_scratch())
 	for i in 0 ..< 4 {
 		near(t, out[i], {0, 0, 0, 0})
 	}
 
 	cases := [?][2]string {
-		{"buffer B { uint w[]; } b;\nvoid main() {}", "buffer B is not readonly: buffers are read-only"},
-		{"layout(std140) readonly buffer B { uint w[]; } b;\nvoid main() {}", "buffer B is std140: buffers are laid out std430"},
-		{"readonly buffer B { uint w[]; uint x[]; } b;\nvoid main() {}", "buffer B holds one runtime-sized array"},
-		{"readonly buffer B { uint w[4]; } b;\nvoid main() {}", "buffer B holds one runtime-sized array"},
-		{"readonly buffer B { mat4 w[]; } b;\nvoid main() {}", "mat4x4 is not a buffer element"},
-		{"readonly buffer B { bool w[]; } b;\nvoid main() {}", "bool is not a buffer element"},
-		{"readonly buffer B { uint w[]; } b;\nout vec4 c;\nvoid main() { b.w[0] = 1u; }", "is read-only"},
-		{"readonly buffer B { uint w[]; } b;\nout vec4 c;\nvoid main() { uint x = b.w.length(); }", "b.w is a buffer: read an element, b.w[i]"},
-		{"readonly buffer B { uint w[]; };\nout vec4 c;\nvoid main() { uint x = w; }", "w is a buffer: read an element, w[i]"},
-		{"readonly buffer B { uint w[]; };\nout vec4 c;\nvoid main() { uint x = w[-1]; }", "out of range"},
+		{"readonly buffer B { uint w[]; } b;\nvoid main() {}", "buffer declarations are not supported under the oplat layout"},
+		{"push B { uint* w; } b;\nvoid main() {}", "push block pointer field w must be declared readonly"},
+		{"push B { readonly mat2x3* w; } b;\nvoid main() {}", "push block pointer field w can not point to mat2x3"},
+		{"push B { readonly bool* w; } b;\nvoid main() {}", "push block pointer field w can not point to bool"},
+		{"push B { readonly uint* w; } b;\nout vec4 c;\nvoid main() { b.w[0] = 1u; }", "is read-only"},
+		{"push B { readonly uint* w; } b;\nout vec4 c;\nvoid main() { uint x = b.w; }", "b.w is a buffer: read an element, b.w[i]"},
+		{"push B { readonly uint* w; } b;\nout vec4 c;\nvoid main() { uint x = b.w[-1]; }", "out of range"},
 	}
 	for c in cases {
 		em, eerrs, eok := compile_glsl(c[0])
@@ -2409,9 +2308,9 @@ void main() {
 		destroy(em)
 		testing.expectf(t, strings.contains(got, c[1]), "%q: got errors %q", c[1], got)
 	}
-	// SkSL and Shadertoy have no buffers.
-	testing.expect(t, errors_of("readonly buffer B { uint w[]; } b;\nhalf4 main(float2 p) { return half4(1); }") != "")
-	sm, _, sok := compile_shadertoy("readonly buffer B { uint w[]; } b;\nvoid mainImage(out vec4 o, in vec2 p) { o = vec4(1); }")
+	// SkSL and Shadertoy have no push blocks.
+	testing.expect(t, errors_of("push B { readonly uint* w; } b;\nhalf4 main(float2 p) { return half4(1); }") != "")
+	sm, _, sok := compile_shadertoy("push B { readonly uint* w; } b;\nvoid mainImage(out vec4 o, in vec2 p) { o = vec4(1); }")
 	destroy(sm)
 	testing.expect(t, !sok)
 }
@@ -2422,13 +2321,16 @@ void main() {
 test_vertex_id :: proc(t: ^testing.T) {
 	vs := `#version 310 es
 struct Delta { vec4 position; vec4 normal; };
-readonly buffer Morph { Delta d[]; } morph;
-uniform int uBase;
-in vec3 position;
+push MorphPush {
+    readonly vec3* positions;
+    readonly Delta* d;
+    int uBase;
+} p;
 out vec4 n;
 flat out int vid;
 void main() {
-    Delta d = morph.d[uBase + gl_VertexID];
+    vec3 position = p.positions[gl_VertexID - p.uBase];
+    Delta d = p.d[p.uBase + gl_VertexID];
     n = d.normal;
     vid = gl_VertexID;
     gl_Position = vec4(position, 1.0) + d.position;
@@ -2438,8 +2340,8 @@ void main() {
 	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	testing.expect_value(t, len(m.stage_inputs), 1)
-	for want in ([]string{"uint oksl_vertex_id [[vertex_id]]", "g.in_gl_VertexID = int(oksl_vertex_id);", "const device uint* oksl_buf_morph [[buffer(1)]]"}) {
+	testing.expect_value(t, len(m.stage_inputs), 0)
+	for want in ([]string{"uint oksl_vertex_id [[vertex_id]]", "g.in_gl_VertexID = int(oksl_vertex_id);"}) {
 		testing.expectf(t, strings.contains(m.msl, want), "MSL lacks %s", want)
 	}
 	if have_spirv_val() {
@@ -2449,23 +2351,29 @@ void main() {
 	// vertices, which read 0.
 	N :: LANES + 3
 	FIRST, BASE, DELTAS :: 5, 2, LANES + 4
-	pos := make([][3]f32, N, context.temp_allocator)
-	for &p, i in pos {
-		p = {f32(i), 0, 0}
+	pos := make([][3]f32, FIRST + N, context.temp_allocator)
+	for i in 0 ..< N {
+		pos[FIRST - BASE + i] = {f32(i), 0, 0}
 	}
 	deltas := make([]u32, DELTAS * 8, context.temp_allocator)
 	for i in 0 ..< DELTAS {
 		for k in 0 ..< 8 {deltas[i * 8 + k] = transmute(u32)f32(1000 * i + k)}
 	}
-	block := make([]u8, m.block_size, context.temp_allocator)
-	testing.expect(t, set_uniform(m, block, "uBase", {BASE}))
+	Morph_Push :: struct {
+		positions: u64,
+		d:         u64,
+		uBase:     i32,
+	}
+	pptr, pspan := span_of(pos)
+	dptr, dspan := span_of(deltas)
+	push := Morph_Push{positions = pptr, d = dptr, uBase = BASE}
+	spans := [?]Gpu_Span{pspan, dspan}
 	positions := make([][4]f32, N, context.temp_allocator)
 	record := m.varying_floats
 	vary := make([]f32, N * record, context.temp_allocator)
-	attrs := []Attribute{{raw_data(pos), size_of([3]f32), .Float3}}
 	scratch: Scratch
 	defer scratch_destroy(&scratch)
-	run_vertex(&m.program, block, attrs, N, positions, vary, &scratch, {buffers = {deltas}, first_vertex = FIRST})
+	run_vertex(&m.program, slice.to_bytes([]Morph_Push{push}), N, positions, vary, &scratch, {spans = spans[:], first_vertex = FIRST})
 	offsets: map[string]int
 	defer delete(offsets)
 	for o in m.stage_outputs {
@@ -2492,14 +2400,17 @@ void main() {
 test_instance_id :: proc(t: ^testing.T) {
 	vs := `#version 310 es
 struct Inst { vec4 offset; vec4 color; };
-readonly buffer Instances { Inst insts[]; } ub;
-uniform int uBase;
-in vec3 position;
+push InstPush {
+    readonly vec3* positions;
+    readonly Inst* insts;
+    int uBase;
+} ub;
 out vec4 vcol;
 flat out int iid;
 flat out int vid;
 void main() {
-    Inst d = ub.insts[uBase + gl_InstanceID];
+    vec3 position = ub.positions[gl_VertexID - 4];
+    Inst d = ub.insts[ub.uBase + gl_InstanceID];
     vcol = d.color + vec4(float(gl_VertexID) * 0.01);
     iid = gl_InstanceID;
     vid = gl_VertexID;
@@ -2510,7 +2421,7 @@ void main() {
 	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	testing.expect_value(t, len(m.stage_inputs), 1)
+	testing.expect_value(t, len(m.stage_inputs), 0)
 	for want in ([]string{"uint oksl_instance_id [[instance_id]]", "g.in_gl_InstanceID = int(oksl_instance_id);", "uint oksl_vertex_id [[vertex_id]]"}) {
 		testing.expectf(t, strings.contains(m.msl, want), "MSL lacks %s", want)
 	}
@@ -2531,12 +2442,18 @@ void main() {
 			inst_buf[i * 8 + k] = transmute(u32)f32(100 * i + k)
 		}
 	}
-	block := make([]u8, m.block_size, context.temp_allocator)
-	testing.expect(t, set_uniform(m, block, "uBase", {BASE}))
+	Inst_Push :: struct {
+		positions: u64,
+		insts:     u64,
+		uBase:     i32,
+	}
+	pptr, pspan := span_of(pos)
+	iptr, ispan := span_of(inst_buf)
+	push := Inst_Push{positions = pptr, insts = iptr, uBase = BASE}
+	spans := [?]Gpu_Span{pspan, ispan}
 	positions := make([][4]f32, N, context.temp_allocator)
 	record := m.varying_floats
 	vary := make([]f32, N * record, context.temp_allocator)
-	attrs := []Attribute{{raw_data(pos), size_of([3]f32), .Float3}}
 	scratch: Scratch
 	defer scratch_destroy(&scratch)
 	offsets: map[string]int
@@ -2545,7 +2462,7 @@ void main() {
 		offsets[o.name] = o.offset
 	}
 	for inst in ([?]int{0, 3, 7}) {
-		run_vertex(&m.program, block, attrs, N, positions, vary, &scratch, {buffers = {inst_buf}, first_vertex = FIRST_V, instance = inst})
+		run_vertex(&m.program, slice.to_bytes([]Inst_Push{push}), N, positions, vary, &scratch, {spans = spans[:], first_vertex = FIRST_V, instance = inst})
 		d := BASE + inst
 		off := [4]f32{f32(100 * d), f32(100 * d + 1), f32(100 * d + 2), f32(100 * d + 3)} if d < INSTS else {}
 		col := [4]f32{f32(100 * d + 4), f32(100 * d + 5), f32(100 * d + 6), f32(100 * d + 7)} if d < INSTS else {}
@@ -2599,14 +2516,36 @@ void main() {
 	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	for want in ([]string{"texture2d_array<float> ok_layers_tex [[texture(0)]]", "oksl_sample_bias(ok_layers_tex, ok_layers_smp, float3(g.in_st, u.ok_uLayer)", "rint(z)", "ok_layers_tex.get_array_size()", "gradient2d("}) {
+	for want in ([]string{"tables.tex2d_array[", "oksl_sample_bias(", "rint(z)", ".get_array_size()", "gradient2d("}) {
 		testing.expectf(t, strings.contains(m.msl, want), "MSL lacks %s", want)
 	}
 	if have_spirv_val() {
 		expect_valid_spirv(t, "test_sampler_array", m.spirv)
 	}
-	sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		return {uv.x, lod, f32(layer), f32(channel)}
+	make_array_uv :: proc(w, h, layers, mips: int) -> Channel_Image {
+		fill :: proc(lw, lh, layers, level: int) -> []f32 {
+			px := make([]f32, lw * lh * layers * 4, context.temp_allocator)
+			for ly in 0 ..< layers {
+				for y in 0 ..< lh {
+					for x in 0 ..< lw {
+						i := ((ly * lh + y) * lw + x) * 4
+						px[i + 0] = (f32(x) + 0.5) / f32(lw)
+						px[i + 1] = f32(level)
+						px[i + 2] = f32(ly)
+						px[i + 3] = 0
+					}
+				}
+			}
+			return px
+		}
+		img := Channel_Image{format = .F32, data = fill(w, h, layers, 0), width = w, height = h, layers = layers, components = 4}
+		lvls := make([]Channel_Level, mips - 1, context.temp_allocator)
+		for l in 1 ..< mips {
+			lw, lh := max(w >> uint(l), 1), max(h >> uint(l), 1)
+			lvls[l - 1] = {texels = slice.to_bytes(fill(lw, lh, layers, l)), width = lw, height = lh}
+		}
+		img.levels = lvls
+		return img
 	}
 	// st steps 1/16 across and 1/8 down a pixel: 4 x 4 texels of the
 	// 64x32 array (lod 2), 8 x 8 of the 128x64 2D one.
@@ -2614,24 +2553,25 @@ void main() {
 	targets: [5][W * H][4]f32
 	slices := [5][][4]f32{targets[0][:], targets[1][:], targets[2][:], targets[3][:], targets[4][:]}
 	varyings := []Varying{{dx = {1.0 / 16, 0, 0, 0}, dy = {0, 1.0 / 8, 0, 0}}}
-	sizes := [][3]i32{{64, 32, 6}, {128, 64, 1}}
-	block := make([]u8, m.block_size, context.temp_allocator)
+	textures := [2]Channel_Image{make_array_uv(64, 32, 6, 4), make_uv_channel(128, 64, 1, mip_count = 6)}
+	block := alloc_block(m.block_size)
 	// 2.5 rounds to 2 and 3.5 to 4 (nearest even).
 	testing.expect(t, set_uniform(m, block, "uLayer", {2.5}))
-	run_targets(&m.program, block, W, H, slices[:], temp_scratch(), {sampler = sampler, varyings = varyings, channel_sizes = sizes})
+	run_targets_fixed(m, block, W, H, slices[:], textures[:], {varyings = varyings})
 	for i in 0 ..< W * H {
-		x := (f32(i % W) + 0.5) / 16
-		near(t, targets[0][i], {x, 2, 2, 0})
-		near(t, targets[1][i], {x, 1, 4, 0})
+		x1 := (f32(int(((f32(i % W) + 0.5) / 16) * 32)) + 0.5) / 32
+		x0 := (f32(i % W) + 0.5) / 16
+		near(t, targets[0][i], {x0, 2, 2, 0})
+		near(t, targets[1][i], {x1, 1, 4, 0})
 		near(t, targets[2][i], {32, 16, 6, 0})
 		near(t, targets[3][i], {0, 0, 0, 0})
 		near(t, targets[4][i], {0, 0, 0, 0})
 	}
 
-	// An infinite layer saturates and NaN is 0, for the host to clamp.
-	for c in ([][2]f32{{math.inf_f32(1), f32(max(i32))}, {math.nan_f32(), 0}}) {
+	// An infinite layer saturates to layers-1 (5) and NaN is 0.
+	for c in ([][2]f32{{math.inf_f32(1), 5}, {math.nan_f32(), 0}}) {
 		testing.expect(t, set_uniform(m, block, "uLayer", {c[0]}))
-		run_targets(&m.program, block, W, H, slices[:], temp_scratch(), {sampler = sampler, varyings = varyings, channel_sizes = sizes})
+		run_targets_fixed(m, block, W, H, slices[:], textures[:], {varyings = varyings})
 		testing.expect_value(t, targets[0][0].z, c[1])
 	}
 
@@ -2645,16 +2585,17 @@ void main() {
 	testing.expect(t, !fok)
 }
 
-// GLSL binds 16 samplers, the header profiles four channels; sampling
-// calls the host only for the running lanes.
+// GLSL binds up to 15 fixed-rule samplers (fitting inside 128-byte Oksl_Push),
+// the header profiles four channels; sampling works for running lanes.
 @(test)
 test_samplers :: proc(t: ^testing.T) {
+	FIXED_SAMPLER_MAX :: (PUSH_MAX_BYTES - GPU_PTR_SIZE) / (HANDLE_SIZE * 2)
 	b := strings.builder_make(context.temp_allocator)
-	for i in 0 ..< SAMPLER_COUNT {
+	for i in 0 ..< FIXED_SAMPLER_MAX {
 		fmt.sbprintf(&b, "uniform sampler2D s%d;\n", i)
 	}
 	strings.write_string(&b, "out vec4 c;\nvoid main() {\n    c = vec4(0.0);\n    if (gl_FragCoord.x > 2.0) { return; }\n")
-	for i in 0 ..< SAMPLER_COUNT {
+	for i in 0 ..< FIXED_SAMPLER_MAX {
 		fmt.sbprintf(&b, "    c += textureLod(s%d, vec2(0.5), 0.0);\n", i)
 	}
 	strings.write_string(&b, "}\n")
@@ -2663,21 +2604,24 @@ test_samplers :: proc(t: ^testing.T) {
 	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	testing.expect_value(t, m.num_samplers, SAMPLER_COUNT)
-	testing.expect_value(t, m.channel_names[SAMPLER_COUNT - 1], "s15")
+	testing.expect_value(t, m.num_samplers, FIXED_SAMPLER_MAX)
+	testing.expect_value(t, m.channel_names[FIXED_SAMPLER_MAX - 1], "s14")
 	if have_spirv_val() {
 		expect_valid_spirv(t, "test_samplers", m.spirv)
 	}
-	// 4x2: x > 2 returns early in half the lanes, which sample nothing.
-	count := 0
-	block := make([]u8, m.block_size, context.temp_allocator)
+	// 4x2: x > 2 returns early in half the lanes.
+	textures := make([]Channel_Image, FIXED_SAMPLER_MAX, context.temp_allocator)
+	for i in 0 ..< FIXED_SAMPLER_MAX {
+		textures[i] = make_uv_channel(1, 1, i)
+		textures[i].data[0] = f32(i)
+		textures[i].data[1] = 0
+		textures[i].data[2] = 0
+		textures[i].data[3] = 0
+	}
+	block := alloc_block(m.block_size)
 	out := make([][4]f32, 8, context.temp_allocator)
-	run_f32(&m.program, block, 4, 2, out, temp_scratch(), {user = &count, sampler = proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		(^int)(user)^ += 1
-		return {f32(channel), 0, 0, 0}
-	}})
-	testing.expect_value(t, count, 4 * SAMPLER_COUNT)
-	near(t, out[0], {120, 0, 0, 0})
+	run_f32_fixed(m, block, 4, 2, out, textures)
+	near(t, out[0], {105, 0, 0, 0})
 	near(t, out[3], {0, 0, 0, 0})
 
 	// A discarded lane still samples for its quad (as a GPU's helper), so
@@ -2685,18 +2629,30 @@ test_samplers :: proc(t: ^testing.T) {
 	dm, derrs, dok := compile_glsl("uniform sampler2D tex;\nin vec2 uv;\nout vec4 c;\nvoid main() {\n    if (int(gl_FragCoord.x) % 2 == 1) { discard; }\n    vec4 s = textureLod(tex, uv, 0.0);\n    c = vec4(dFdx(s.x), dFdy(s.y), 0.0, 1.0);\n}")
 	defer destroy(dm)
 	if testing.expectf(t, dok, "%s", format_errors(derrs, context.temp_allocator)) {
-		dblock := make([]u8, max(dm.block_size, 16), context.temp_allocator)
+		dblock := alloc_block(max(dm.block_size, 16))
 		dout := make([][4]f32, 8, context.temp_allocator)
-		run_f32(&dm.program, dblock, 4, 2, dout, temp_scratch(), {sampler = proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-			return {uv.x, uv.y, 0, 1}
-		}})
+		dtex := [1]Channel_Image{make_uv_channel(4, 2, 0)}
+		run_f32_fixed(dm, dblock, 4, 2, dout, dtex[:])
 		for x in ([]int{0, 2}) {
 			near(t, dout[x], {0.25, 0.5, 0, 1})
 		}
 	}
 
-	strings.write_string(&b, "uniform sampler2D s16;\n")
-	em, eerrs, eok := compile_glsl(strings.to_string(b))
+	b16 := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< SAMPLER_COUNT {
+		fmt.sbprintf(&b16, "uniform sampler2D s%d;\n", i)
+	}
+	strings.write_string(&b16, "out vec4 c;\nvoid main() {\n    c = vec4(0.0);\n")
+	for i in 0 ..< SAMPLER_COUNT {
+		fmt.sbprintf(&b16, "    c += textureLod(s%d, vec2(0.5), 0.0);\n", i)
+	}
+	strings.write_string(&b16, "}\n")
+	m16, e16, ok16 := compile_glsl(strings.to_string(b16))
+	defer destroy(m16)
+	testing.expect(t, !ok16 && len(e16) > 0 && e16[0].code == .Push_Too_Large)
+
+	strings.write_string(&b16, "uniform sampler2D s16;\n")
+	em, eerrs, eok := compile_glsl(strings.to_string(b16))
 	defer destroy(em)
 	testing.expect(t, !eok && strings.contains(format_errors(eerrs, context.temp_allocator), "at most 16 sampler2D uniforms"))
 	five := "uniform shader a;\nuniform shader b;\nuniform shader c;\nuniform shader d;\nuniform shader e;\nhalf4 main(float2 p) { return a.eval(p); }"
@@ -2718,10 +2674,9 @@ spirv_count :: proc(words: []u32, op: u32) -> int {
 	return n
 }
 
-// What o3d's software rasterizer hands run_fragment and run_vertex beyond
-// colours and floats: gl_SampleMask[0] out per lane, gl_FragCoord.z in,
-// packed vertex formats; and fine derivatives in SPIR-V, as the
-// interpreter computes them.
+// What o3d's software rasterizer hands run_fragment beyond colours and
+// floats: gl_SampleMask[0] out per lane, gl_FragCoord.z in, and fine
+// derivatives in SPIR-V, as the interpreter computes them.
 @(test)
 test_fragment_extras :: proc(t: ^testing.T) {
 	src := `#version 300 es
@@ -2768,7 +2723,7 @@ void main() {
 	masks := make([]u32, Q * 4, context.temp_allocator)
 	scratch: Scratch
 	defer scratch_destroy(&scratch)
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(m.block_size, 16))
 	run_fragment(&m.program, block, {count = Q, origin = origin, depth = depth}, targets[:], shaded, &scratch, {}, masks)
 	for q in 0 ..< Q {
 		for i in 0 ..< 4 {
@@ -2789,48 +2744,6 @@ void main() {
 	vm, verrs, vok := compile_glsl("void main() { gl_SampleMask[0] = 1; gl_Position = vec4(0.0); }", {stage = .Vertex})
 	defer destroy(vm)
 	testing.expect(t, !vok && strings.contains(format_errors(verrs, context.temp_allocator), "gl_SampleMask"))
-
-	// Packed attributes: colours as unorm bytes, joints as u16s.
-	vs := `#version 300 es
-in vec4 color;
-in uvec4 joints;
-out vec4 vColor;
-flat out uvec4 vJoints;
-void main() { vColor = color; vJoints = joints + 1u; gl_Position = vec4(0.0); }`
-	pm, perrs, pok2 := compile_glsl(vs, {stage = .Vertex})
-	defer destroy(pm)
-	if !testing.expectf(t, pok2, "%s", format_errors(perrs, context.temp_allocator)) {
-		return
-	}
-	Packed :: struct {
-		color:  [4]u8,
-		joints: [4]u16,
-	}
-	N :: 3
-	verts := [N]Packed{{{0, 51, 255, 128}, {0, 1, 2, 65535}}, {{255, 0, 0, 0}, {7, 8, 9, 10}}, {{1, 2, 3, 4}, {300, 0, 0, 0}}}
-	attrs: [2]Attribute
-	for a in pm.stage_inputs {
-		if a.name == "color" {attrs[a.location] = {&verts[0].color, size_of(Packed), .Ubyte4_Norm}}
-		if a.name == "joints" {attrs[a.location] = {&verts[0].joints, size_of(Packed), .Ushort4}}
-	}
-	positions: [N][4]f32
-	record := pm.varying_floats
-	vary := make([]f32, N * record, context.temp_allocator)
-	vblock := make([]u8, max(pm.block_size, 16), context.temp_allocator)
-	run_vertex(&pm.program, vblock, attrs[:], N, positions[:], vary, &scratch)
-	offsets: map[string]int
-	defer delete(offsets)
-	for o in pm.stage_outputs {
-		offsets[o.name] = o.offset
-	}
-	for v, i in verts {
-		r := vary[i * record:]
-		c := offsets["vColor"]
-		testing.expect_value(t, [4]f32{r[c], r[c + 1], r[c + 2], r[c + 3]}, [4]f32{f32(v.color[0]) / 255, f32(v.color[1]) / 255, f32(v.color[2]) / 255, f32(v.color[3]) / 255})
-		j := offsets["vJoints"]
-		got := transmute([4]u32)[4]f32{r[j], r[j + 1], r[j + 2], r[j + 3]}
-		testing.expect_value(t, got, [4]u32{u32(v.joints[0]) + 1, u32(v.joints[1]) + 1, u32(v.joints[2]) + 1, u32(v.joints[3]) + 1})
-	}
 }
 
 @(test)
@@ -2859,9 +2772,9 @@ void main() {
 	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(m.block_size, 16))
 	out := make([][4]f32, 16 * 8, context.temp_allocator)
-	run_f32(&m.program, block, 16, 8, out, temp_scratch())
+	run_f32_fixed(m, block, 16, 8, out)
 	for y in 0 ..< 8 {
 		for x in 0 ..< 16 {
 			got := out[y * 16 + x]
@@ -2876,36 +2789,38 @@ void main() {
 test_nan_and_jit_parity :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	src := `
-layout(std430) readonly buffer Buf { uint words[]; } buf;
-uniform float uZero;
-uniform float uVal;
-uniform uint uBig0;
-uniform uint uBig1;
+push NanPush {
+    readonly uint* words;
+    float uZero;
+    float uVal;
+    uint uBig0;
+    uint uBig1;
+} p;
 out vec4 fragColor;
 
 void main() {
-    float nan_v = uZero / uZero;
-    float pos_inf = 1.0 / uZero;
-    float neg_inf = -1.0 / uZero;
+    float nan_v = p.uZero / p.uZero;
+    float pos_inf = 1.0 / p.uZero;
+    float neg_inf = -1.0 / p.uZero;
 
     float c_nan = clamp(nan_v, 0.25, 0.75);
     float ss_nan = smoothstep(0.0, 1.0, nan_v);
-    float mn_nan_first = min(nan_v, uVal);
-    float mn_nan_second = min(uVal, nan_v);
-    float mx_nan_first = max(nan_v, uVal);
-    float mx_nan_second = max(uVal, nan_v);
+    float mn_nan_first = min(nan_v, p.uVal);
+    float mn_nan_second = min(p.uVal, nan_v);
+    float mx_nan_first = max(nan_v, p.uVal);
+    float mx_nan_second = max(p.uVal, nan_v);
 
     int i_nan = int(nan_v);
     int i_hi = int(pos_inf);
     int i_lo = int(neg_inf);
     uint u_nan = uint(nan_v);
-    uint u_neg = uint(-3.0 + uZero);
+    uint u_neg = uint(-3.0 + p.uZero);
     uint u_hi = uint(pos_inf);
-    float uf0 = float(uBig0);
-    float uf1 = float(uBig1);
+    float uf0 = float(p.uBig0);
+    float uf1 = float(p.uBig1);
 
     uint lane = uint(gl_FragCoord.x) + uint(gl_FragCoord.y) * 4u;
-    uint bw = buf.words[lane];
+    uint bw = p.words[lane];
     float arr[4] = float[4](1.0, 2.0, 3.0, 4.0);
     float dyn_v = arr[int(lane & 3u)];
 
@@ -2932,28 +2847,26 @@ void main() {
 	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	block := make([]u8, max(m.block_size, 64), context.temp_allocator)
-	set_uniform(m, block, "uZero", {0.0})
-	set_uniform(m, block, "uVal", {1.5})
-	if u0, found := find_uniform(m, "uBig0"); found {
-		(^u32)(&block[u0.offset])^ = 0xffff_ffff
-	}
-	if u1, found := find_uniform(m, "uBig1"); found {
-		(^u32)(&block[u1.offset])^ = 0x8000_0001
-	}
-
 	words := [6]u32{10, 20, 30, 40, 50, 60}
-	bufs := [1][]u32{words[:]}
-	opts := Run_Options{buffers = bufs[:]}
+	Nan_Push :: struct {
+		words: u64,
+		uZero: f32,
+		uVal:  f32,
+		uBig0: u32,
+		uBig1: u32,
+	}
+	wptr, wspan := span_of(words[:])
+	push := Nan_Push{words = wptr, uZero = 0, uVal = 1.5, uBig0 = 0xffff_ffff, uBig1 = 0x8000_0001}
+	opts := Run_Options{spans = {wspan}}
 
 	out_jit := make([][4]f32, 6 * 3, context.temp_allocator)
 	out_vm := make([][4]f32, 6 * 3, context.temp_allocator)
-	run_f32(&m.program, block, 6, 3, out_jit, temp_scratch(), opts)
+	run_f32(&m.program, slice.to_bytes([]Nan_Push{push}), 6, 3, out_jit, temp_scratch(), opts)
 
 	p_vm := m.program
 	p_vm.jit_body = nil
 	p_vm.jit_init = nil
-	run_f32(&p_vm, block, 6, 3, out_vm, temp_scratch(), opts)
+	run_f32(&p_vm, slice.to_bytes([]Nan_Push{push}), 6, 3, out_vm, temp_scratch(), opts)
 
 	// The arm64 JIT's min and max are fminnm and fmaxnm (README): a NaN
 	// operand gives the other, so flags 1 and 2 stay clear there.
@@ -2969,7 +2882,7 @@ void main() {
 		testing.expect_value(t, transmute([4]u32)out_jit[i], transmute([4]u32)want)
 	}
 
-	// Clamp with NaN bounds and sampler host context preservation.
+	// Clamp with NaN bounds and bound Channel_Image parity (JIT vs interpreter).
 	{
 		tex_src := `
 uniform float uz;
@@ -2987,39 +2900,24 @@ void main() {
 		if !testing.expectf(t, tok, "%s", format_errors(terrs, context.temp_allocator)) {
 			return
 		}
-		tblock := make([]u8, max(mt.block_size, 16), context.temp_allocator)
+		tblock := alloc_block(max(mt.block_size, 16))
 		set_uniform(mt, tblock, "uz", {0.0})
+		px_val := [4]f32{0xfe, 0, 0, 1}
+		tex := Channel_Image{format = .F32, data = px_val[:], width = 1, height = 1, components = 4}
 
-		Samp_State :: struct {
-			calls: int,
-			bad:   int,
-		}
-		sampler_cb :: proc(user: rawptr, ch: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-			st := (^Samp_State)(user)
-			st.calls += 1
-			if context.user_index != 0x5eed_cafe {
-				st.bad += 1
-			}
-			return {f32(context.user_index & 0xff), 0, 0, 1}
-		}
-
-		saved_idx := context.user_index
-		context.user_index = 0x5eed_cafe
-		defer context.user_index = saved_idx
-
-		st_jit, st_vm: Samp_State
 		tout_jit := make([][4]f32, 4 * 2, context.temp_allocator)
 		tout_vm := make([][4]f32, 4 * 2, context.temp_allocator)
-		run_f32(&mt.program, tblock, 4, 2, tout_jit, temp_scratch(), {sampler = sampler_cb, user = &st_jit})
+		run_f32_fixed(mt, tblock, 4, 2, tout_jit, {tex})
 		pm := mt.program
 		pm.jit_body = nil
 		pm.jit_init = nil
-		run_f32(&pm, tblock, 4, 2, tout_vm, temp_scratch(), {sampler = sampler_cb, user = &st_vm})
+		fp: Fixed_Push
+		tpush, tro := fixed_push(&fp, mt, tblock, {tex})
+		run_f32(&pm, tpush, 4, 2, tout_vm, temp_scratch(), tro)
 
-		testing.expect(t, st_jit.calls == 8 && st_jit.bad == 0)
-		testing.expect(t, st_vm.calls == 8 && st_vm.bad == 0)
 		for i in 0 ..< len(tout_jit) {
 			testing.expect_value(t, transmute([4]u32)tout_jit[i], transmute([4]u32)tout_vm[i])
+			testing.expect_value(t, tout_jit[i][3], f32(0xfe))
 		}
 	}
 }
@@ -3045,11 +2943,7 @@ test_compute_nv12 :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, m.threadcount, [3]u32{8, 8, 1})
 	testing.expect_value(t, m.num_samplers, 0)
-	testing.expect_value(t, m.num_readonly_storage_textures, 1)
-	testing.expect_value(t, m.num_readonly_storage_buffers, 0)
-	testing.expect_value(t, m.num_readwrite_storage_textures, 0)
-	testing.expect_value(t, m.num_readwrite_storage_buffers, 1)
-	testing.expect_value(t, m.num_uniform_buffers, 1)
+	testing.expect_value(t, m.push.name, "Nv12Push")
 	// Barrier-free compute runs in the JIT where there is one.
 	when JIT_ENABLED {
 		testing.expect_value(t, m.program.jit_body != nil, jit_ready)
@@ -3111,9 +3005,19 @@ test_compute_nv12 :: proc(t: ^testing.T) {
 		{0.2990, 0.1140, true},  // BT.601 full
 	}
 
-	block := make([]u8, m.block_size, context.temp_allocator)
+	Nv12_Push :: struct {
+		source:      u32,
+		_pad:        u32,
+		destination: u64,
+		ky:          [4]i32,
+		ku:          [4]i32,
+		kv:          [4]i32,
+		size:        [4]u32,
+	}
+	#assert(size_of(Nv12_Push) == 80)
 	got_words := make([]u32, OUT_WORDS, context.temp_allocator)
 	want_bytes := make([]u8, OUT_WORDS * 4, context.temp_allocator)
+	gptr, gspan := span_of(got_words)
 
 	for cfg in configs {
 		ys := (255.0 if cfg.full_range else 219.0) / 255.0
@@ -3138,10 +3042,6 @@ test_compute_nv12 :: proc(t: ^testing.T) {
 		ku := [4]i32{u0, u1, u2, c_bias}
 		kv := [4]i32{v0, v1, v2, c_max}
 		sz := [4]u32{W, H, Y_STRIDE, CHROMA_OFFSET}
-		copy(block[0:16], slice.to_bytes(ky[:]))
-		copy(block[16:32], slice.to_bytes(ku[:]))
-		copy(block[32:48], slice.to_bytes(kv[:]))
-		copy(block[48:64], slice.to_bytes(sz[:]))
 
 		for &w in got_words {
 			w = 0xa5a5_5a5a
@@ -3179,8 +3079,9 @@ test_compute_nv12 :: proc(t: ^testing.T) {
 		}
 
 		groups := [3]int{((Y_STRIDE / 8) + 7) / 8, ((H / 2) + 7) / 8, 1}
-		img := Storage_Image{data = rgba, width = W, height = H, stride = SRC_STRIDE, format = .Rgba8}
-		run_compute(&m.program, block, groups, temp_scratch(), {images = {img}, buffers = {got_words}})
+		push := Nv12_Push{source = 0, destination = gptr, ky = ky, ku = ku, kv = kv, size = sz}
+		tex := Channel_Image{format = .Rgba8, pixels = rgba, width = W, height = H, stride = SRC_STRIDE}
+		run_compute(&m.program, slice.to_bytes([]Nv12_Push{push}), groups, temp_scratch(), {textures = {tex}, spans = {gspan}})
 
 		mismatches := 0
 		for i in 0 ..< OUT_WORDS {
@@ -3229,10 +3130,6 @@ test_compute_workgroup_ranges_and_threads :: proc(t: ^testing.T) {
 		}
 	}
 
-	block := make([]u8, m.block_size, context.temp_allocator)
-	testing.expect(t, set_uniform(m, block, "uDt", {0.0625}))
-	testing.expect(t, set_uniform(m, block, "uCount", {f32(N_PARTICLES)}))
-
 	state_single := make([]u32, STATE_WORDS, context.temp_allocator)
 	state_sliced := make([]u32, STATE_WORDS, context.temp_allocator)
 	state_mt := make([]u32, STATE_WORDS, context.temp_allocator)
@@ -3240,44 +3137,57 @@ test_compute_workgroup_ranges_and_threads :: proc(t: ^testing.T) {
 	init_state(state_sliced)
 	init_state(state_mt)
 
+	Particle_Push :: struct {
+		items:    u64,
+		impulses: u64,
+		uDt:      f32,
+		uCount:   u32,
+	}
+	fptr, fspan := span_of(forces)
+	s1ptr, s1span := span_of(state_single)
+	s2ptr, s2span := span_of(state_sliced)
+	s3ptr, s3span := span_of(state_mt)
+
 	// 1. Full dispatch in one call.
-	run_compute(&m.program, block, GROUPS, temp_scratch(), {buffers = {forces, state_single}})
+	push_single := Particle_Push{items = s1ptr, impulses = fptr, uDt = 0.0625, uCount = N_PARTICLES}
+	run_compute(&m.program, slice.to_bytes([]Particle_Push{push_single}), GROUPS, temp_scratch(), {spans = {fspan, s1span}})
 
 	// 2. Uneven range splits + zero/clamped/out-of-range slices.
-	opts_sliced := Run_Options{buffers = {forces, state_sliced}}
-	run_compute(&m.program, block, GROUPS, temp_scratch(), opts_sliced, 0, 0)
-	run_compute(&m.program, block, GROUPS, temp_scratch(), opts_sliced, -4, 0)
-	run_compute(&m.program, block, GROUPS, temp_scratch(), opts_sliced, 0, 1)
-	run_compute(&m.program, block, GROUPS, temp_scratch(), opts_sliced, 1, 7)
-	run_compute(&m.program, block, GROUPS, temp_scratch(), opts_sliced, 8, 13)
-	run_compute(&m.program, block, GROUPS, temp_scratch(), opts_sliced, 21, 99)
-	run_compute(&m.program, block, GROUPS, temp_scratch(), opts_sliced, 30, 5)
+	push_sliced := Particle_Push{items = s2ptr, impulses = fptr, uDt = 0.0625, uCount = N_PARTICLES}
+	opts_sliced := Run_Options{spans = {fspan, s2span}}
+	ps := slice.to_bytes([]Particle_Push{push_sliced})
+	run_compute(&m.program, ps, GROUPS, temp_scratch(), opts_sliced, 0, 0)
+	run_compute(&m.program, ps, GROUPS, temp_scratch(), opts_sliced, -4, 0)
+	run_compute(&m.program, ps, GROUPS, temp_scratch(), opts_sliced, 0, 1)
+	run_compute(&m.program, ps, GROUPS, temp_scratch(), opts_sliced, 1, 7)
+	run_compute(&m.program, ps, GROUPS, temp_scratch(), opts_sliced, 8, 13)
+	run_compute(&m.program, ps, GROUPS, temp_scratch(), opts_sliced, 21, 99)
+	run_compute(&m.program, ps, GROUPS, temp_scratch(), opts_sliced, 30, 5)
 
 	// 3. 8 OS threads concurrently running disjoint workgroup slices.
 	Worker :: struct {
-		prog:   ^Program,
-		block:  []u8,
-		forces: []u32,
-		state:  []u32,
-		first:  int,
-		count:  int,
+		prog:  ^Program,
+		push:  Particle_Push,
+		spans: [2]Gpu_Span,
+		first: int,
+		count: int,
 	}
 	WORKERS :: 8
 	workers: [WORKERS]Worker
 	threads: [WORKERS]^thread.Thread
+	push_mt := Particle_Push{items = s3ptr, impulses = fptr, uDt = 0.0625, uCount = N_PARTICLES}
 	for w in 0 ..< WORKERS {
 		workers[w] = {
-			prog   = &m.program,
-			block  = block,
-			forces = forces,
-			state  = state_mt,
-			first  = w * 4,
-			count  = 4,
+			prog  = &m.program,
+			push  = push_mt,
+			spans = {fspan, s3span},
+			first = w * 4,
+			count = 4,
 		}
 		threads[w] = thread.create_and_start_with_poly_data(&workers[w], proc(wk: ^Worker) {
 			sc: Scratch
 			defer scratch_destroy(&sc)
-			run_compute(wk.prog, wk.block, GROUPS, &sc, {buffers = {wk.forces, wk.state}}, wk.first, wk.count)
+			run_compute(wk.prog, slice.to_bytes([]Particle_Push{wk.push}), GROUPS, &sc, {spans = wk.spans[:]}, wk.first, wk.count)
 		})
 	}
 	for th in threads {
@@ -3293,24 +3203,25 @@ test_compute_workgroup_ranges_and_threads :: proc(t: ^testing.T) {
 	}
 }
 
-// All 6 storage image formats, IEEE-754 RNE f16 conversion, row stride padding,
-// single-channel .gba = (0, 0, 1) substitution, and OOB load/store safety.
+// Oplat storage image formats (rgba8, rgba16f), IEEE-754 RNE f16 conversion,
+// row stride padding, imageSize, and OOB / 0x0 load/store safety.
 @(test)
 test_compute_image_formats_and_bounds :: proc(t: ^testing.T) {
 	// 1. rgba16f RNE rounding, subnormals, overflow, -0.0, NaN, and roundtrip load.
 	src_f16 := `#version 310 es
 layout(local_size_x = 16) in;
-layout(rgba16f) writeonly uniform highp image2D dst16;
-layout(rgba16f) readonly uniform highp image2D src16;
-buffer IO { vec4 vals[]; } io;
-uniform int uMode;
+push F16Push {
+    layout(rgba16f) highp image2D im16;
+    vec4* vals;
+    int uMode;
+} p;
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= 10u) return;
-    if (uMode == 0) {
-        imageStore(dst16, ivec2(int(i), 0), io.vals[i]);
+    if (p.uMode == 0) {
+        imageStore(p.im16, ivec2(int(i), 0), p.vals[i]);
     } else {
-        io.vals[i] = imageLoad(src16, ivec2(int(i), 0));
+        p.vals[i] = imageLoad(p.im16, ivec2(int(i), 0));
     }
 }`
 	mf16, ef16, ok16 := compile_compute(src_f16)
@@ -3340,10 +3251,15 @@ void main() {
 
 	f16_words := make([][4]u16, 10, context.temp_allocator)
 	f16_img := Storage_Image{data = slice.to_bytes(f16_words), width = 10, height = 1, format = .Rgba16f}
-	vals_u32 := slice.reinterpret([]u32, vals)
-	b16 := make([]u8, mf16.block_size, context.temp_allocator)
-	testing.expect(t, set_uniform(mf16, b16, "uMode", {0}))
-	run_compute(&mf16.program, b16, {1, 1, 1}, temp_scratch(), {images = {f16_img, f16_img}, buffers = {vals_u32}})
+	F16_Push :: struct {
+		im16:  u32,
+		_pad:  u32,
+		vals:  u64,
+		uMode: i32,
+	}
+	vptr, vspan := span_of(vals)
+	p16 := F16_Push{im16 = 0, vals = vptr, uMode = 0}
+	run_compute(&mf16.program, slice.to_bytes([]F16_Push{p16}), {1, 1, 1}, temp_scratch(), {images = {f16_img}, spans = {vspan}})
 
 	testing.expect_value(t, f16_words[0], [4]u16{0x3c00, 0xc100, 0x0000, 0x8000})
 	testing.expect_value(t, f16_words[1], [4]u16{0x3c00, 0x3c02, 0x0001, 0x0000})
@@ -3357,8 +3273,8 @@ void main() {
 	for &v in vals {
 		v = {-99, -99, -99, -99}
 	}
-	testing.expect(t, set_uniform(mf16, b16, "uMode", {1}))
-	run_compute(&mf16.program, b16, {1, 1, 1}, temp_scratch(), {images = {f16_img, f16_img}, buffers = {vals_u32}})
+	p16.uMode = 1
+	run_compute(&mf16.program, slice.to_bytes([]F16_Push{p16}), {1, 1, 1}, temp_scratch(), {images = {f16_img}, spans = {vspan}})
 	testing.expect_value(t, vals[0][0], f32(1.0))
 	testing.expect_value(t, vals[0][1], f32(-2.5))
 	testing.expect_value(t, transmute(u32)vals[0][3], u32(0x8000_0000))
@@ -3367,37 +3283,30 @@ void main() {
 	testing.expect(t, math.is_inf(vals[2][3], 1))
 	testing.expect(t, math.is_inf(vals[3][0], 1) && math.is_inf(vals[3][1], -1) && math.is_nan(vals[3][2]))
 
-	// 2. Single-channel RW formats (r32f, r32ui, r32i), rgba8 stride/clamp/NaN,
-	//    rgba32f exact, imageSize, and OOB load/store behaviour.
+	// 2. rgba8 stride/clamp/NaN, rgba16f imageSize, and OOB load/store safety.
 	src_all := `#version 310 es
 layout(local_size_x = 8) in;
-layout(rgba8) writeonly uniform highp image2D out8;
-layout(rgba32f) writeonly uniform highp image2D out32;
-layout(r32f) uniform highp image2D rwf;
-layout(r32ui) uniform highp uimage2D rwu;
-layout(r32i) uniform highp iimage2D rwi;
-buffer Probe { uvec4 info[]; } probe;
+push ImgAllPush {
+    layout(rgba8) writeonly highp image2D out8;
+    layout(rgba16f) highp image2D rwf;
+    uvec4* info;
+} p;
 void main() {
     int i = int(gl_LocalInvocationIndex);
-    vec4 lf = imageLoad(rwf, ivec2(i, 0));     // in-bounds for i < 4, OOB for i >= 4
-    uvec4 lu = imageLoad(rwu, ivec2(i, 0));
-    ivec4 li = imageLoad(rwi, ivec2(i, 0));
-    ivec2 sz = imageSize(out8);
-    probe.info[i] = uvec4(
+    vec4 lf = imageLoad(p.rwf, ivec2(i, 0));     // in-bounds for i < 4, OOB for i >= 4
+    ivec2 sz = imageSize(p.out8);
+    p.info[i] = uvec4(
         floatBitsToUint(lf.w) ^ (uint(lf.y == 0.0 && lf.z == 0.0) << 31u),
-        lu.x + lu.w * 100u + lu.y + lu.z,
-        uint(li.x + li.w * 1000 + li.y + li.z),
+        floatBitsToUint(lf.x),
+        0u,
         uint(sz.x * 100 + sz.y)
     );
-    imageStore(rwf, ivec2(i, 0), vec4(lf.x + 2.5, 9.0, 9.0, 9.0));
-    imageStore(rwu, ivec2(i, 0), uvec4(lu.x + 7u, 9u, 9u, 9u));
-    imageStore(rwi, ivec2(i, 0), ivec4(li.x - 5, 9, 9, 9));
+    imageStore(p.rwf, ivec2(i, 0), vec4(lf.x + 2.5, 0.0, 0.0, 1.0));
     float nanv = uintBitsToFloat(0x7fc00000u);
-    imageStore(out8, ivec2(i - 1, i & 1), vec4(-0.5, 1.5, 100.0 / 255.0, nanv));
-    imageStore(out32, ivec2(i, 0), vec4(float(i), -float(i), 0.25, 0.75));
-    // OOB buffer store is masked off cleanly.
+    imageStore(p.out8, ivec2(i - 1, i & 1), vec4(-0.5, 1.5, 100.0 / 255.0, nanv));
+    // OOB pointer store is masked off cleanly.
     if (i == 7) {
-        probe.info[99] = uvec4(1u);
+        p.info[99] = uvec4(1u);
     }
 }`
 	mall, eall, okall := compile_compute(src_all)
@@ -3414,40 +3323,38 @@ void main() {
 	for &b in out8_bytes {
 		b = 0xaa
 	}
-	out32_px := make([][4]f32, 4, context.temp_allocator)
-	rwf_px := [4]f32{1.25, -3.0, 0.0, 10.5}
-	rwu_px := [4]u32{10, 20, 30, 40}
-	rwi_px := [4]i32{-10, 0, 15, -99}
+	// rwf is 4x1 rgba16f initialized to {1.25, -3.0, 0.0, 10.5} in x, {0,0,1} in yzw.
+	rwf_px := [4][4]f32{{1.25, 0, 0, 1}, {-3.0, 0, 0, 1}, {0.0, 0, 0, 1}, {10.5, 0, 0, 1}}
+	rwf_f16 := make([][4]u16, 4, context.temp_allocator)
+	for px, i in rwf_px {
+		for c in 0 ..< 4 {
+			rwf_f16[i][c] = f32_to_f16(px[c])
+		}
+	}
 	probe_words := make([][4]u32, 8, context.temp_allocator)
 
-	// Binding order for RW/WO storage images: declaration order since none are readonly!
-	testing.expect_value(t, mall.num_readonly_storage_textures, 0)
-	testing.expect_value(t, mall.num_readwrite_storage_textures, 5)
+	All_Push :: struct {
+		out8: u32,
+		rwf:  u32,
+		info: u64,
+	}
+	pptr, pspan := span_of(probe_words)
+	pall := All_Push{out8 = 0, rwf = 1, info = pptr}
 	imgs := []Storage_Image {
 		{data = out8_bytes, width = 3, height = 2, stride = 20, format = .Rgba8},
-		{data = slice.to_bytes(out32_px), width = 4, height = 1, format = .Rgba32f},
-		{data = slice.to_bytes(rwf_px[:]), width = 4, height = 1, format = .R32f},
-		{data = slice.to_bytes(rwu_px[:]), width = 4, height = 1, format = .R32ui},
-		{data = slice.to_bytes(rwi_px[:]), width = 4, height = 1, format = .R32i},
+		{data = slice.to_bytes(rwf_f16), width = 4, height = 1, format = .Rgba16f},
 	}
-	run_compute(&mall.program, nil, {1, 1, 1}, temp_scratch(), {images = imgs, buffers = {slice.reinterpret([]u32, probe_words)}})
+	run_compute(&mall.program, slice.to_bytes([]All_Push{pall}), {1, 1, 1}, temp_scratch(), {images = imgs, spans = {pspan}})
 
 	for i in 0 ..< 8 {
-		// In-bounds single-channel load sets .w = 1 (1.0f / 1u / 1), OOB returns (0, 0, 0, 0).
 		want_w_bits := (transmute(u32)f32(1.0) if i < 4 else u32(0)) | (1 << 31)
 		testing.expect_value(t, probe_words[i][0], want_w_bits)
-		want_u := (u32(10 * (i + 1)) + 100) if i < 4 else 0
-		testing.expect_value(t, probe_words[i][1], want_u)
-		init_i := [4]i32{-10, 0, 15, -99}
-		want_i := u32(init_i[i] + 1000) if i < 4 else 0
-		testing.expect_value(t, probe_words[i][2], want_i)
+		testing.expect_value(t, probe_words[i][1], transmute(u32)rwf_px[i][0] if i < 4 else u32(0))
 		testing.expect_value(t, probe_words[i][3], u32(302))
 	}
-	testing.expect_value(t, rwf_px, [4]f32{3.75, -0.5, 2.5, 13.0})
-	testing.expect_value(t, rwu_px, [4]u32{17, 27, 37, 47})
-	testing.expect_value(t, rwi_px, [4]i32{-15, -5, 10, -104})
+	want_stored := [4]f32{3.75, -0.5, 2.5, 13.0}
 	for i in 0 ..< 4 {
-		testing.expect_value(t, out32_px[i], [4]f32{f32(i), -f32(i), 0.25, 0.75})
+		testing.expect_value(t, rwf_f16[i][0], f32_to_f16(want_stored[i]))
 	}
 	// Check rgba8 written texels (i=1 -> (0,1), i=2 -> (1,0), i=3 -> (2,1); i=0 -> (-1,0) OOB; i>=4 -> x>=3 OOB)
 	// and verify row padding bytes [12..20) remain untouched (0xaa).
@@ -3461,148 +3368,18 @@ void main() {
 	}
 
 	// Valid 0x0 empty Storage_Images drop stores and return (0, 0, 0, 0) on loads.
-	empty_res := make([]u32, 32, context.temp_allocator)
+	empty_res := make([][4]u32, 8, context.temp_allocator)
+	eptr, espan := span_of(empty_res)
+	empty_push := All_Push{out8 = 0, rwf = 1, info = eptr}
 	empty_imgs := []Storage_Image {
 		{width = 0, height = 0, format = .Rgba8},
-		{width = 0, height = 0, format = .Rgba32f},
-		{width = 0, height = 0, format = .R32f},
-		{width = 0, height = 0, format = .R32ui},
-		{width = 0, height = 0, format = .R32i},
+		{width = 0, height = 0, format = .Rgba16f},
 	}
-	run_compute(&mall.program, nil, {1, 1, 1}, temp_scratch(), {images = empty_imgs, buffers = {empty_res}})
+	run_compute(&mall.program, slice.to_bytes([]All_Push{empty_push}), {1, 1, 1}, temp_scratch(), {images = empty_imgs, spans = {espan}})
 	for i in 0 ..< 8 {
-		// Out-of-bounds loads on 0x0 return (0, 0, 0, 0); bit 31 = 1 (lf.y==0 && lf.z==0) ^ floatBitsToUint(0.0).
-		testing.expect_value(t, empty_res[i * 4 + 0], u32(0x8000_0000))
-		testing.expect_value(t, empty_res[i * 4 + 1], u32(0))
-		testing.expect_value(t, empty_res[i * 4 + 2], u32(0))
-	}
-}
-
-// SDL_GPU compute binding order: read-only resources precede read-write/writeonly
-// in reflection, SPIR-V descriptor sets (set 0 RO, set 1 RW, set 2 UBO), MSL flat
-// indices, and Run_Options slices.
-@(test)
-test_compute_binding_order_and_reflection :: proc(t: ^testing.T) {
-	src := `#version 310 es
-layout(local_size_x = 16, local_size_y = 2) in;
-uniform float uScale;
-uniform sampler2D sTex0;
-uniform sampler2DArray sTex1;
-
-buffer BufRW0 { uint rw0[]; };
-readonly buffer BufRO0 { uint ro0[]; };
-writeonly buffer BufWO1 { uint wo1[]; };
-readonly buffer BufRO1 { uint ro1[]; };
-
-layout(r32ui) uniform highp uimage2D imgRW0;
-layout(rgba8) readonly uniform highp image2D imgRO0;
-layout(rgba32f) writeonly uniform highp image2D imgWO1;
-layout(r32i) readonly uniform highp iimage2D imgRO1;
-
-void main() {
-    uint idx = gl_LocalInvocationIndex;
-    vec4 t0 = textureLod(sTex0, vec2(0.25, 0.75), 0.0);
-    vec4 t1 = textureGrad(sTex1, vec3(0.5, 0.5, 1.0), vec2(0.1, 0.0), vec2(0.0, 0.1));
-    ivec2 sz = textureSize(sTex0, 0);
-    vec4 c0 = imageLoad(imgRO0, ivec2(0, 0));
-    ivec4 c1 = imageLoad(imgRO1, ivec2(0, 0));
-    uvec4 prev = imageLoad(imgRW0, ivec2(int(idx), 0));
-    uint sum = ro0[0] + ro1[0] + prev.x + uint(c1.x) + uint(sz.x);
-    rw0[idx] += sum;
-    wo1[idx] = sum * 2u;
-    imageStore(imgRW0, ivec2(int(idx), 0), uvec4(sum, 0u, 0u, 0u));
-    imageStore(imgWO1, ivec2(int(idx), 0), (t0 + t1 + c0) * uScale);
-}`
-	m, errs, ok := compile_compute(src)
-	defer destroy(m)
-	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
-		return
-	}
-	if have_spirv_val() {
-		expect_valid_spirv(t, "binding_order", m.spirv)
-	}
-
-	testing.expect_value(t, m.threadcount, [3]u32{16, 2, 1})
-	testing.expect_value(t, m.num_samplers, 2)
-	testing.expect_value(t, m.num_readonly_storage_textures, 2)
-	testing.expect_value(t, m.num_readonly_storage_buffers, 2)
-	testing.expect_value(t, m.num_readwrite_storage_textures, 2)
-	testing.expect_value(t, m.num_readwrite_storage_buffers, 2)
-	testing.expect_value(t, m.num_uniform_buffers, 1)
-
-	testing.expect_value(t, len(m.storage_buffers), 4)
-	testing.expect(t, m.storage_buffers[0].name == "BufRO0" && m.storage_buffers[0].readonly && !m.storage_buffers[0].writeonly)
-	testing.expect(t, m.storage_buffers[1].name == "BufRO1" && m.storage_buffers[1].readonly && !m.storage_buffers[1].writeonly)
-	testing.expect(t, m.storage_buffers[2].name == "BufRW0" && !m.storage_buffers[2].readonly && !m.storage_buffers[2].writeonly)
-	testing.expect(t, m.storage_buffers[3].name == "BufWO1" && !m.storage_buffers[3].readonly && m.storage_buffers[3].writeonly)
-
-	testing.expect_value(t, len(m.storage_images), 4)
-	testing.expect(t, m.storage_images[0].name == "imgRO0" && m.storage_images[0].format == .Rgba8 && m.storage_images[0].readonly && !m.storage_images[0].writeonly)
-	testing.expect(t, m.storage_images[1].name == "imgRO1" && m.storage_images[1].format == .R32i && m.storage_images[1].readonly && !m.storage_images[1].writeonly)
-	testing.expect(t, m.storage_images[2].name == "imgRW0" && m.storage_images[2].format == .R32ui && !m.storage_images[2].readonly && !m.storage_images[2].writeonly)
-	testing.expect(t, m.storage_images[3].name == "imgWO1" && m.storage_images[3].format == .Rgba32f && !m.storage_images[3].readonly && m.storage_images[3].writeonly)
-
-	// MSL flat binding slots: textures 0..1 = samplers, 2..3 = RO images, 4..5 = RW/WO images;
-	// buffer 0 = UBO, buffers 1..2 = RO buffers, buffers 3..4 = RW/WO buffers.
-	for want in ([]string {
-		"kernel void oksl_main(",
-		"texture2d<float> ok_sTex0_tex [[texture(0)]], sampler ok_sTex0_smp [[sampler(0)]]",
-		"texture2d_array<float> ok_sTex1_tex [[texture(1)]], sampler ok_sTex1_smp [[sampler(1)]]",
-		"texture2d<float, access::read> ok_imgRO0_img [[texture(2)]]",
-		"texture2d<int, access::read> ok_imgRO1_img [[texture(3)]]",
-		"texture2d<uint, access::read_write> ok_imgRW0_img [[texture(4)]]",
-		"texture2d<float, access::write> ok_imgWO1_img [[texture(5)]]",
-		"const device uint* oksl_buf_ro0 [[buffer(1)]]",
-		"const device uint* oksl_buf_ro1 [[buffer(2)]]",
-		"device uint* oksl_buf_rw0 [[buffer(3)]]",
-		"device uint* oksl_buf_wo1 [[buffer(4)]]",
-		"constant Oksl_Uniforms& u [[buffer(0)]]",
-	}) {
-		testing.expectf(t, strings.contains(m.msl, want), "MSL lacks %q in:\n%s", want, m.msl)
-	}
-
-	// Execute via run_compute using the reflection order.
-	ro0 := []u32{10}
-	ro1 := []u32{20}
-	rw0 := make([]u32, 32, context.temp_allocator)
-	wo1 := make([]u32, 32, context.temp_allocator)
-	for i in 0 ..< 32 {
-		rw0[i] = u32(i)
-	}
-
-	img_ro0 := [4]u8{255, 0, 0, 255}
-	img_ro1 := [1]i32{7}
-	img_rw0 := make([]u32, 32, context.temp_allocator)
-	for i in 0 ..< 32 {
-		img_rw0[i] = 5
-	}
-	img_wo1 := make([][4]f32, 32, context.temp_allocator)
-
-	block := make([]u8, m.block_size, context.temp_allocator)
-	testing.expect(t, set_uniform(m, block, "uScale", {2.0}))
-	sampler_cb :: proc(user: rawptr, ch: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		return {f32(ch + 1), f32(layer), 0.5, 1.0}
-	}
-	opts := Run_Options {
-		sampler       = sampler_cb,
-		channel_sizes = {{64, 32, 1}, {16, 16, 4}},
-		buffers       = {ro0, ro1, rw0, wo1},
-		images        = {
-			{data = img_ro0[:], width = 1, height = 1, format = .Rgba8},
-			{data = slice.to_bytes(img_ro1[:]), width = 1, height = 1, format = .R32i},
-			{data = slice.to_bytes(img_rw0), width = 32, height = 1, format = .R32ui},
-			{data = slice.to_bytes(img_wo1), width = 32, height = 1, format = .Rgba32f},
-		},
-	}
-	run_compute(&m.program, block, {1, 1, 1}, temp_scratch(), opts)
-
-	// sum = 10 + 20 + 5 + 7 + 64 = 106
-	for i in 0 ..< 32 {
-		testing.expect_value(t, rw0[i], u32(i) + 106)
-		testing.expect_value(t, wo1[i], u32(212))
-		testing.expect_value(t, img_rw0[i], u32(106))
-		// (t0={1,0,0.5,1} + t1={2,1,0.5,1} + c0={1,0,0,1}) * 2.0 = {8, 2, 2, 6}
-		near(t, img_wo1[i], {8, 2, 2, 6})
+		testing.expect_value(t, empty_res[i][0], u32(0x8000_0000))
+		testing.expect_value(t, empty_res[i][1], u32(0))
+		testing.expect_value(t, empty_res[i][3], u32(0))
 	}
 }
 
@@ -3617,28 +3394,30 @@ struct Item {
     vec4 v;
     ivec4 iv;
 };
-buffer Data { Item items[]; } data;
-writeonly buffer Out { uvec4 res[]; } out_buf;
+push LvalPush {
+    Item* items;
+    writeonly uvec4* res;
+} p;
 
-void set_out(out vec2 p) { p = vec2(9.0, 10.0); }
+void set_out(out vec2 q) { q = vec2(9.0, 10.0); }
 void bump_inout(inout float x) { x += 3.5; }
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= 4u) return;
     // Non-contiguous and composed swizzle stores + compound assignment.
-    data.items[i].v.zx = vec2(10.0, 20.0);
-    data.items[i].v.zyx.xz += vec2(1.0, 2.0); // .z += 1 -> 11, .x += 2 -> 22
+    p.items[i].v.zx = vec2(10.0, 20.0);
+    p.items[i].v.zyx.xz += vec2(1.0, 2.0); // .z += 1 -> 11, .x += 2 -> 22
     // Dynamic component store and compound assignment.
     int c = int(i & 3u);
-    data.items[i].v[c] += 100.0;
+    p.items[i].v[c] += 100.0;
     // Pre and post increment/decrement on buffer elements.
-    int pre = ++data.items[i].iv.x;
-    int post = data.items[i].iv.y--;
+    int pre = ++p.items[i].iv.x;
+    int post = p.items[i].iv.y--;
     // out and inout parameters backed by buffer lvalues.
-    set_out(data.items[i].v.yw);
-    bump_inout(data.items[i].v.w); // 10.0 + 3.5 = 13.5
-    out_buf.res[i] = uvec4(uint(pre), uint(post), uint(data.items[i].iv.y), i);
+    set_out(p.items[i].v.yw);
+    bump_inout(p.items[i].v.w); // 10.0 + 3.5 = 13.5
+    p.res[i] = uvec4(uint(pre), uint(post), uint(p.items[i].iv.y), i);
 }`
 	ml, el, okl := compile_compute(src_lval)
 	defer destroy(ml)
@@ -3658,21 +3437,22 @@ void main() {
 		items[i] = {v = {1, 2, 3, 4}, iv = {10 + i32(i), 20 + i32(i), 0, 0}}
 	}
 	res_out := make([][4]u32, 4, context.temp_allocator)
-	run_compute(&ml.program, nil, {1, 1, 1}, temp_scratch(), {
-		buffers = {slice.reinterpret([]u32, items), slice.reinterpret([]u32, res_out)},
-	})
+	Lval_Push :: struct {
+		items: u64,
+		res:   u64,
+	}
+	iptr, ispan := span_of(items)
+	rptr, rspan := span_of(res_out)
+	lp := Lval_Push{items = iptr, res = rptr}
+	run_compute(&ml.program, slice.to_bytes([]Lval_Push{lp}), {1, 1, 1}, temp_scratch(), {spans = {ispan, rspan}})
 
 	for i in 0 ..< 4 {
-		// Before dynamic [c] += 100 and set_out(.yw)/bump_inout(.w):
-		// v starts {1,2,3,4} -> .zx={10,20} => {20,2,10,4} -> .zyx.xz += {1,2} => {22,2,11,4}
-		// then v[i] += 100, then .yw = {9, 10}, then .w += 3.5 => 13.5!
 		want_v := [4]f32{22, 9, 11, 13.5}
 		if i == 0 {
 			want_v[0] += 100
 		} else if i == 2 {
 			want_v[2] += 100
 		}
-		// Note: for i==1 or i==3, v[i] += 100 happened BEFORE set_out(v.yw) overwrote y and w!
 		near(t, items[i].v, want_v)
 		testing.expect_value(t, items[i].iv[0], 11 + i32(i))
 		testing.expect_value(t, items[i].iv[1], 19 + i32(i))
@@ -3680,17 +3460,19 @@ void main() {
 	}
 
 	// 256-lane workgroup (4 chunks of 64 lanes), gl_WorkGroupSize constant array,
-	// and passing a RW uimage2D to both readonly and writeonly helper params.
+	// and passing a RW image2D to both readonly and writeonly helper params.
 	src_256 := `#version 310 es
 layout(local_size_x = 256) in;
 const uint CHUNKS = gl_WorkGroupSize.x / 64u;
-layout(r32ui) uniform highp uimage2D hist;
+push HistPush {
+    layout(rgba16f) highp image2D hist;
+} p;
 
-uint read_slot(readonly highp uimage2D im, int x) {
-    return imageLoad(im, ivec2(x, 0)).x;
+vec4 read_slot(readonly highp image2D im, int x) {
+    return imageLoad(im, ivec2(x, 0));
 }
-void write_slot(writeonly highp uimage2D im, int x, uint v) {
-    imageStore(im, ivec2(x, 0), uvec4(v, 0u, 0u, 0u));
+void write_slot(writeonly highp image2D im, int x, vec4 v) {
+    imageStore(im, ivec2(x, 0), v);
 }
 void main() {
     uint bins[gl_WorkGroupSize.x / 64u];
@@ -3698,9 +3480,9 @@ void main() {
         bins[k] = k + 1u;
     }
     int gx = int(gl_GlobalInvocationID.x);
-    uint cur = read_slot(hist, gx);
-    uint tag = bins[gl_LocalInvocationIndex / 64u] * 1000u + gl_WorkGroupID.x * 500u + gl_LocalInvocationID.x;
-    write_slot(hist, gx, cur + tag);
+    vec4 cur = read_slot(p.hist, gx);
+    vec4 tag = vec4(float(bins[gl_LocalInvocationIndex / 64u]), float(gl_WorkGroupID.x), float(gl_LocalInvocationID.x), 0.0);
+    write_slot(p.hist, gx, cur + tag);
 }`
 	m256, e256, ok256 := compile_compute(src_256)
 	defer destroy(m256)
@@ -3713,26 +3495,27 @@ void main() {
 	testing.expect(t, strings.contains(m256.msl, "template<access oksl_a0>"))
 	testing.expect_value(t, m256.threadcount, [3]u32{256, 1, 1})
 
-	slots := make([]u32, 512, context.temp_allocator)
-	for i in 0 ..< 512 {
-		slots[i] = 7
+	slots := make([][4]u16, 512, context.temp_allocator)
+	for &s in slots {
+		s = {f32_to_f16(7), f32_to_f16(7), f32_to_f16(7), f32_to_f16(7)}
 	}
-	run_compute(&m256.program, nil, {2, 1, 1}, temp_scratch(), {
-		images = {{data = slice.to_bytes(slots), width = 512, height = 1, format = .R32ui}},
+	hpush := u32(0)
+	run_compute(&m256.program, slice.to_bytes([]u32{hpush}), {2, 1, 1}, temp_scratch(), {
+		images = {{data = slice.to_bytes(slots), width = 512, height = 1, format = .Rgba16f}},
 	})
 	for wg in 0 ..< 2 {
 		for lid in 0 ..< 256 {
 			gx := wg * 256 + lid
-			want := u32(7 + ((lid / 64) + 1) * 1000 + wg * 500 + lid)
+			want := [4]u16{f32_to_f16(f32(7 + (lid / 64) + 1)), f32_to_f16(f32(7 + wg)), f32_to_f16(f32(7 + lid)), f32_to_f16(7)}
 			if slots[gx] != want {
-				testing.expectf(t, false, "slot %d: got %d, want %d", gx, slots[gx], want)
+				testing.expectf(t, false, "slot %d: got %v, want %v", gx, slots[gx], want)
 				break
 			}
 		}
 	}
 }
 
-// Phase 1 compute & graphics stage diagnostics.
+// Compute & graphics stage diagnostics.
 @(test)
 test_compute_diagnostics :: proc(t: ^testing.T) {
 	expect_code :: proc(t: ^testing.T, src: string, want: Error_Code, opts := Options{profile = .Glsl, stage = .Compute}, loc := #caller_location) {
@@ -3748,10 +3531,9 @@ test_compute_diagnostics :: proc(t: ^testing.T) {
 		testing.expectf(t, !ok && found, "expected %v for:\n%s\ngot:\n%s", want, src, format_errors(errs, context.temp_allocator), loc = loc)
 	}
 
-	// Dialect & options restrictions.
+	// Dialect restrictions.
 	expect_code(t, "half4 main(float2 p) { return half4(1); }", .Stage_Unsupported, {profile = .Sksl, stage = .Compute})
 	expect_code(t, "void mainImage(out vec4 o, in vec2 p) { o = vec4(1); }", .Stage_Unsupported, {profile = .Shadertoy, stage = .Compute})
-	expect_code(t, "layout(local_size_x = 8) in;\nvoid main() {}", .Tap_Stage, {profile = .Glsl, stage = .Compute, taps = {{position = "p"}}})
 
 	// Workgroup local_size rules.
 	expect_code(t, "void main() {}", .Missing_Local_Size)
@@ -3788,7 +3570,7 @@ test_compute_diagnostics :: proc(t: ^testing.T) {
 	// Implicit-LOD sampling rejected in compute.
 	expect_code(t, "layout(local_size_x = 8) in;\nuniform sampler2D s;\nvoid main() { vec4 c = texture(s, vec2(0.5)); }", .Compute_Implicit_Sample)
 	expect_code(t, "layout(local_size_x = 8) in;\nuniform sampler2D s;\nvoid main() { vec4 c = texture(s, vec2(0.5), 1.0); }", .Compute_Implicit_Sample)
-	expect_code(t, "layout(local_size_x = 8) in;\nuniform sampler2D s;\nvoid main() { vec4 c = textureProj(s, vec3(0.5, 0.5, 1.0)); }", .Compute_Implicit_Sample)
+	expect_code(t, "layout(local_size_x = 8) in;\nuniform sampler2D s;\nvoid main() { vec4 c = textureProj(s, vec3(0.5, 0.5, 1.0)); }", .Unsupported_Texture_Call)
 
 	// Compute-only features rejected in Fragment and Vertex.
 	frag_opts := Options{profile = .Glsl, stage = .Fragment}
@@ -3797,84 +3579,66 @@ test_compute_diagnostics :: proc(t: ^testing.T) {
 	expect_code(t, "out vec4 o;\nvoid main() { o = vec4(float(gl_GlobalInvocationID.x)); }", .Compute_Only, frag_opts)
 	expect_code(t, "void main() { gl_Position = vec4(float(gl_LocalInvocationIndex)); }", .Compute_Only, vert_opts)
 	expect_code(t, "out vec4 o;\nvoid main() { o = vec4(float(gl_WorkGroupSize.x)); }", .Compute_Only, frag_opts)
-	expect_code(t, "layout(rgba8) readonly uniform image2D im;\nout vec4 o;\nvoid main() { o = imageLoad(im, ivec2(0)); }", .Compute_Only, frag_opts)
-	expect_code(t, "layout(rgba8) readonly uniform image2D im;\nvoid main() { gl_Position = imageLoad(im, ivec2(0)); }", .Compute_Only, vert_opts)
-	expect_code(t, "buffer B { float a[]; } b;\nout vec4 o;\nvoid main() { o = vec4(b.a[0]); }", .Buffer_Writable, frag_opts)
-	expect_code(t, "writeonly buffer B { float a[]; } b;\nvoid main() { gl_Position = vec4(1); }", .Buffer_Writable, vert_opts)
+	expect_code(t, "push P { layout(rgba8) image2D im; } p;\nout vec4 o;\nvoid main() { o = imageLoad(p.im, ivec2(0)); }", .Compute_Only, frag_opts)
+	expect_code(t, "push P { layout(rgba8) image2D im; } p;\nvoid main() { gl_Position = imageLoad(p.im, ivec2(0)); }", .Compute_Only, vert_opts)
+	expect_code(t, "push P { float* a; } p;\nout vec4 o;\nvoid main() { o = vec4(p.a[0]); }", .Push_Pointer_Readonly, frag_opts)
+	expect_code(t, "push P { writeonly float* a; } p;\nvoid main() { gl_Position = vec4(1); }", .Push_Pointer_Readonly, vert_opts)
 
-	// Buffer & image access qualifiers.
-	expect_code(t, "layout(local_size_x = 8) in;\nreadonly writeonly buffer B { uint a[]; } b;\nvoid main() {}", .Readonly_Writeonly)
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(rgba8) readonly writeonly uniform image2D im;\nvoid main() {}", .Readonly_Writeonly)
+	// Pointer & image access qualifiers.
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { readonly writeonly uint* a; } p;\nvoid main() {}", .Readonly_Writeonly)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(rgba8) readonly image2D im; } p;\nvoid main() {}", .Push_Image_Readonly)
 	expect_code(t, "layout(local_size_x = 8) in;\nvoid f(readonly writeonly image2D im) {}\nvoid main() {}", .Readonly_Writeonly)
 
-	expect_code(t, "layout(local_size_x = 8) in;\nreadonly buffer B { uint a[]; } b;\nvoid main() { b.a[0] = 1u; }", .Read_Only)
-	expect_code(t, "layout(local_size_x = 8) in;\nreadonly buffer B { uint a[]; } b;\nvoid main() { b.a[0] += 1u; }", .Read_Only)
-	expect_code(t, "layout(local_size_x = 8) in;\nreadonly buffer B { uint a[]; } b;\nvoid main() { b.a[0]++; }", .Read_Only)
-	expect_code(t, "layout(local_size_x = 8) in;\nreadonly buffer B { uint a[]; } b;\nvoid f(inout uint x) { x = 1u; }\nvoid main() { f(b.a[0]); }", .Read_Only)
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(rgba8) readonly uniform image2D im;\nvoid main() { imageStore(im, ivec2(0), vec4(1)); }", .Read_Only)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { readonly uint* a; } p;\nvoid main() { p.a[0] = 1u; }", .Read_Only)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { readonly uint* a; } p;\nvoid main() { p.a[0] += 1u; }", .Read_Only)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { readonly uint* a; } p;\nvoid main() { p.a[0]++; }", .Read_Only)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { readonly uint* a; } p;\nvoid f(inout uint x) { x = 1u; }\nvoid main() { f(p.a[0]); }", .Read_Only)
 
-	expect_code(t, "layout(local_size_x = 8) in;\nwriteonly buffer B { uint a[]; } b;\nbuffer Out { uint y[]; } o;\nvoid main() { o.y[0] = b.a[0]; }", .Write_Only)
-	expect_code(t, "layout(local_size_x = 8) in;\nwriteonly buffer B { uint a[]; } b;\nvoid main() { b.a[0] += 1u; }", .Write_Only)
-	expect_code(t, "layout(local_size_x = 8) in;\nwriteonly buffer B { uint a[]; } b;\nvoid main() { ++b.a[0]; }", .Write_Only)
-	expect_code(t, "layout(local_size_x = 8) in;\nwriteonly buffer B { uint a[]; } b;\nvoid f(inout uint x) { x += 1u; }\nvoid main() { f(b.a[0]); }", .Write_Only)
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(rgba8) writeonly uniform image2D im;\nbuffer Out { vec4 y[]; } o;\nvoid main() { o.y[0] = imageLoad(im, ivec2(0)); }", .Write_Only)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { writeonly uint* a; uint* y; } p;\nvoid main() { p.y[0] = p.a[0]; }", .Write_Only)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { writeonly uint* a; } p;\nvoid main() { p.a[0] += 1u; }", .Write_Only)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { writeonly uint* a; } p;\nvoid main() { ++p.a[0]; }", .Write_Only)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { writeonly uint* a; } p;\nvoid f(inout uint x) { x += 1u; }\nvoid main() { f(p.a[0]); }", .Write_Only)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(rgba8) writeonly image2D im; vec4* y; } p;\nvoid main() { p.y[0] = imageLoad(p.im, ivec2(0)); }", .Write_Only)
 
 	// Image format and parameter rules.
-	expect_code(t, "layout(local_size_x = 8) in;\nreadonly uniform image2D im;\nvoid main() {}", .Image_Format_Required)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { image2D im; } p;\nvoid main() {}", .Image_Format_Required)
 	expect_code(t, "layout(local_size_x = 8) in;\nvoid f(layout(rgba8) readonly image2D im) {}\nvoid main() {}", .Param_Layout)
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(rgba16ui) readonly uniform uimage2D im;\nvoid main() {}", .Image_Format_Unknown)
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(rgba8) readonly uniform uimage2D im;\nvoid main() {}", .Image_Format_Mismatch)
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(r32ui) uniform image2D im;\nvoid main() {}", .Image_Format_Mismatch)
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(r32i) uniform uimage2D im;\nvoid main() {}", .Image_Format_Mismatch)
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(rgba8) uniform image2D im;\nvoid main() {}", .Image_RW_Format)
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(rgba16f) uniform image2D im;\nvoid main() {}", .Image_RW_Format)
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(rgba32f) uniform image2D im;\nvoid main() {}", .Image_RW_Format)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(rgba16ui) image2D im; } p;\nvoid main() {}", .Image_Format_Unknown)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(rgba8) uimage2D im; } p;\nvoid main() {}", .Image_Format_Mismatch)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(r32ui) image2D im; } p;\nvoid main() {}", .Image_Format_Mismatch)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(r32i) uimage2D im; } p;\nvoid main() {}", .Image_Format_Mismatch)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(rgba32f) writeonly image2D im; } p;\nvoid main() {}", .Oplat_Image_Format)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(r32f) writeonly image2D im; } p;\nvoid main() {}", .Oplat_Image_Format)
 	expect_code(t, "layout(local_size_x = 8) in;\nvoid f(out uimage2D im) {}\nvoid main() {}", .Image_Out_Param)
 	expect_code(t, "layout(local_size_x = 8) in;\nvoid f(inout uimage2D im) {}\nvoid main() {}", .Image_Out_Param)
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(rgba8) readonly uniform image2D im;\nvoid f(writeonly image2D p) {}\nvoid main() { f(im); }", .No_Overload)
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(rgba8) readonly uniform image2D a;\nlayout(rgba16f) readonly uniform image2D b;\nvec4 f(readonly image2D p) { return imageLoad(p, ivec2(0)); }\nvoid main() { vec4 x = f(a) + f(b); }", .Image_Param_Format)
-
-	// > MAX_STORAGE_IMAGES (16) limit.
-	{
-		b := strings.builder_make(context.temp_allocator)
-		strings.write_string(&b, "layout(local_size_x = 8) in;\n")
-		for i in 0 ..< 17 {
-			fmt.sbprintf(&b, "layout(rgba8) readonly uniform image2D im%d;\n", i)
-		}
-		strings.write_string(&b, "buffer Out { float v[]; } o;\nvoid main() { o.v[0] = ")
-		for i in 0 ..< 17 {
-			if i > 0 {
-				strings.write_string(&b, " + ")
-			}
-			fmt.sbprintf(&b, "imageLoad(im%d, ivec2(0)).x", i)
-		}
-		strings.write_string(&b, "; }\n")
-		expect_code(t, strings.to_string(b), .Too_Many_Images)
-	}
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(rgba8) writeonly image2D im; } p;\nvoid f(readonly image2D q) {}\nvoid main() { f(p.im); }", .No_Overload)
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(rgba8) image2D a; layout(rgba16f) image2D b; } p;\nvec4 f(readonly image2D q) { return imageLoad(q, ivec2(0)); }\nvoid main() { vec4 x = f(p.a) + f(p.b); }", .Image_Param_Format)
 }
 
-// Regression tests for all Round 1 compute review items (evaluation order &
-// aliasing, std430 vec3[] strides, local_size 64-bit overflow, opaque ?:,
+// Regression tests for compute review items (evaluation order & aliasing,
+// Odin/scalar vec3[] & struct strides, local_size 64-bit overflow, opaque ?:,
 // gl_WorkGroupSize lexical ordering, exact rgba8 imageLoad, MSL parameter
-// shadowing & read_write fence, row_major/column_major buffer layouts, AST
-// record sizes, portable layout-less image parameters, and diagnostic nits).
+// shadowing & read_write fence, AST record sizes, portable layout-less image
+// parameters, and diagnostic nits).
 @(test)
 test_compute_review_fixes :: proc(t: ^testing.T) {
 	// 1. Evaluation order & aliasing (VM + MSL sequencing + oksl_fence).
 	alias_src := `#version 310 es
 layout(local_size_x = 1) in;
-buffer B { uint w[]; } b;
-buffer V { uvec2 v[]; } vb;
-layout(r32ui) uniform highp uimage2D im;
+push AliasPush {
+    uint* w;
+    uvec2* v;
+    layout(rgba16f) highp image2D im;
+} b;
 uint g = 0u;
 
 void setg(out uint dst) {
     g = 3u;
     dst = 77u;
 }
-uvec4 mutate_p(inout ivec2 p) {
+vec4 mutate_p(inout ivec2 p) {
     p = ivec2(5, 0);
-    return uvec4(99u, 0u, 0u, 0u);
+    return vec4(99.0, 0.0, 0.0, 1.0);
 }
 uint bump(inout uint x) {
     x += 10u;
@@ -3893,15 +3657,15 @@ void main() {
     setg(b.w[g]);                      // b.w[1] = 77 (addressed before setg mutates g=3)
 
     uint j = 0u;
-    vb.v[0] = uvec2(10u, 20u);
-    vb.v[1] = uvec2(30u, 40u);
-    vb.v[j].y += vb.v[j++].x;          // vb.v[0].y = 20 + 10 = 30, j = 1
+    b.v[0] = uvec2(10u, 20u);
+    b.v[1] = uvec2(30u, 40u);
+    b.v[j].y += b.v[j++].x;            // b.v[0].y = 20 + 10 = 30, j = 1
     b.w[2] = j;
 
     ivec2 p = ivec2(2, 0);
-    imageStore(im, p, mutate_p(p));    // stores 99 at x=2, not x=5
-    b.w[8] = imageLoad(im, ivec2(2, 0)).x;
-    b.w[9] = imageLoad(im, ivec2(5, 0)).x;
+    imageStore(b.im, p, mutate_p(p));  // stores 99 at x=2, not x=5
+    b.w[8] = uint(imageLoad(b.im, ivec2(2, 0)).x);
+    b.w[9] = uint(imageLoad(b.im, ivec2(5, 0)).x);
 
     uint q = 10u;
     b.w[10] = q - bump(q);             // 10 - 3 = 7 (LHS=10 snapshotted before bump mutates q=20)
@@ -3932,15 +3696,23 @@ void main() {
 	if have_spirv_val() {
 		expect_valid_spirv(t, "alias_fixes", ma.spirv)
 	}
-	testing.expect(t, strings.contains(ma.msl, "oksl_fence(ok_im_img)"))
+	testing.expect(t, strings.contains(ma.msl, "oksl_fence(tables.img2d_rw["))
 
 	bw := make([]u32, 32, context.temp_allocator)
 	bw[7] = 1
 	vw := make([]u32, 8, context.temp_allocator)
-	imw := make([]u32, 8, context.temp_allocator)
-	run_compute(&ma.program, nil, {1, 1, 1}, temp_scratch(), {
-		buffers = {bw, vw},
-		images  = {{data = slice.to_bytes(imw), width = 8, height = 1, format = .R32ui}},
+	imw := make([][4]u16, 8, context.temp_allocator)
+	Alias_Push :: struct {
+		w:  u64,
+		v:  u64,
+		im: u32,
+	}
+	bw_ptr, bw_span := span_of(bw)
+	vw_ptr, vw_span := span_of(vw)
+	ap := Alias_Push{w = bw_ptr, v = vw_ptr, im = 0}
+	run_compute(&ma.program, slice.to_bytes([]Alias_Push{ap}), {1, 1, 1}, temp_scratch(), {
+		spans  = {bw_span, vw_span},
+		images = {{data = slice.to_bytes(imw), width = 8, height = 1, format = .Rgba16f}},
 	})
 	testing.expect_value(t, bw[5], u32(5))
 	testing.expect_value(t, bw[0], u32(6))
@@ -3950,8 +3722,8 @@ void main() {
 	testing.expect_value(t, vw[0], u32(10))
 	testing.expect_value(t, vw[1], u32(30))
 	testing.expect_value(t, bw[2], u32(1))
-	testing.expect_value(t, imw[2], u32(99))
-	testing.expect_value(t, imw[5], u32(0))
+	testing.expect_value(t, imw[2][0], f32_to_f16(99))
+	testing.expect_value(t, imw[5][0], u16(0))
 	testing.expect_value(t, bw[8], u32(99))
 	testing.expect_value(t, bw[9], u32(0))
 	testing.expect_value(t, bw[10], u32(7))
@@ -3962,24 +3734,26 @@ void main() {
 	testing.expect_value(t, bw[15], u32(3))
 	testing.expect_value(t, bw[16], u32(200))
 
-	// 2. std430 runtime-sized array stride on vec3/ivec3/uvec3 vs structs.
+	// 2. Oplat scalar/Odin pointer element stride on vec3/ivec3/uvec3 vs structs.
 	stride_src := `#version 310 es
 layout(local_size_x = 4) in;
 struct PackA { vec3 v; float s; };
 struct PackB { vec3 a; vec3 b; };
 struct Single { vec3 v; };
-readonly buffer B0 { vec3 f3[]; } b0;
-readonly buffer B1 { ivec3 i3[]; } b1;
-buffer B2 { uvec3 u3[]; } b2;
-readonly buffer B3 { PackA pa[]; } b3;
-readonly buffer B4 { PackB pb[]; } b4;
-readonly buffer B5 { Single sg[]; } b5;
-readonly buffer B6 { float f1[]; } b6;
+push StridePush {
+    readonly vec3* f3;
+    readonly ivec3* i3;
+    uvec3* u3;
+    readonly PackA* pa;
+    readonly PackB* pb;
+    readonly Single* sg;
+    readonly float* f1;
+} p;
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    vec3 f = b0.f3[i] + b3.pa[i].v + b4.pb[i].b + b5.sg[i].v;
-    ivec3 iv = b1.i3[i];
-    b2.u3[i] += uvec3(uint(f.x + b6.f1[i]), uint(iv.y), uint(f.z));
+    vec3 f = p.f3[i] + p.pa[i].v + p.pb[i].b + p.sg[i].v;
+    ivec3 iv = p.i3[i];
+    p.u3[i] += uvec3(uint(f.x + p.f1[i]), uint(iv.y), uint(f.z));
 }`
 	ms, es, oks := compile_compute(stride_src)
 	defer destroy(ms)
@@ -3987,51 +3761,60 @@ void main() {
 		return
 	}
 	if have_spirv_val() {
-		expect_valid_spirv(t, "std430_strides", ms.spirv)
+		expect_valid_spirv(t, "oplat_strides", ms.spirv)
 	}
-	// Binding order: readonly B0, B1, B3, B4, B5, B6 first, then RW B2.
-	want_strides := [7]int{16, 16, 16, 32, 16, 4, 16}
-	for ws, i in want_strides {
-		testing.expect_value(t, ms.storage_buffers[i].stride, ws)
-	}
-	b0w := make([]u32, 16, context.temp_allocator)
-	b1w := make([]u32, 16, context.temp_allocator)
-	b3w := make([]u32, 16, context.temp_allocator)
-	b4w := make([]u32, 32, context.temp_allocator)
-	b5w := make([]u32, 16, context.temp_allocator)
-	b6w := make([]u32, 4, context.temp_allocator)
-	b2w := make([]u32, 16, context.temp_allocator)
+	Pack_A :: struct { v: [3]f32, s: f32 }
+	Pack_B :: struct { a, b: [3]f32 }
+	Single_Rec :: struct { v: [3]f32 }
+	testing.expect_value(t, len(ms.structs), 3)
+	testing.expect_value(t, ms.structs[0].size, size_of(Pack_A))
+	testing.expect_value(t, ms.structs[1].size, size_of(Pack_B))
+	testing.expect_value(t, ms.structs[2].size, size_of(Single_Rec))
+
+	b0w := make([][3]f32, 4, context.temp_allocator)
+	b1w := make([][3]i32, 4, context.temp_allocator)
+	b2w := make([][3]u32, 4, context.temp_allocator)
+	b3w := make([]Pack_A, 4, context.temp_allocator)
+	b4w := make([]Pack_B, 4, context.temp_allocator)
+	b5w := make([]Single_Rec, 4, context.temp_allocator)
+	b6w := make([]f32, 4, context.temp_allocator)
 	for i in 0 ..< 4 {
-		// Element i of vec3[] sits at word i * 4 (16-byte stride), NOT i * 3!
-		b0w[i * 4 + 0] = transmute(u32)f32(i + 1)
-		b0w[i * 4 + 2] = transmute(u32)f32(10 + i)
-		b1w[i * 4 + 1] = u32(20 + i)
-		b3w[i * 4 + 0] = transmute(u32)f32(2)
-		b4w[i * 8 + 4] = transmute(u32)f32(3) // PackB.b is at offset 16 (word 4) inside 32-byte struct
-		b5w[i * 4 + 0] = transmute(u32)f32(4)
-		b6w[i] = transmute(u32)f32(5)
-		b2w[i * 4 + 0] = 100
-		b2w[i * 4 + 3] = 0xdead_beef // padding word 3 must remain untouched
+		b0w[i] = {f32(i + 1), 0, f32(10 + i)}
+		b1w[i] = {0, i32(20 + i), 0}
+		b3w[i].v = {2, 0, 0}
+		b4w[i].b = {3, 0, 0}
+		b5w[i].v = {4, 0, 0}
+		b6w[i] = 5
+		b2w[i] = {100, 0, 0}
 	}
-	run_compute(&ms.program, nil, {1, 1, 1}, temp_scratch(), {
-		buffers = {b0w, b1w, b3w, b4w, b5w, b6w, b2w},
+	Stride_Push :: struct {
+		f3, i3, u3, pa, pb, sg, f1: u64,
+	}
+	sp_f3, sn_f3 := span_of(b0w)
+	sp_i3, sn_i3 := span_of(b1w)
+	sp_u3, sn_u3 := span_of(b2w)
+	sp_pa, sn_pa := span_of(b3w)
+	sp_pb, sn_pb := span_of(b4w)
+	sp_sg, sn_sg := span_of(b5w)
+	sp_f1, sn_f1 := span_of(b6w)
+	st_push := Stride_Push{f3 = sp_f3, i3 = sp_i3, u3 = sp_u3, pa = sp_pa, pb = sp_pb, sg = sp_sg, f1 = sp_f1}
+	run_compute(&ms.program, slice.to_bytes([]Stride_Push{st_push}), {1, 1, 1}, temp_scratch(), {
+		spans = {sn_f3, sn_i3, sn_u3, sn_pa, sn_pb, sn_sg, sn_f1},
 	})
 	for i in 0 ..< 4 {
-		// f.x = (i+1) + 2 + 3 + 4 = i + 10; + f1[i](5) = i + 15; + 100 = 115 + i
-		testing.expect_value(t, b2w[i * 4 + 0], u32(115 + i))
-		testing.expect_value(t, b2w[i * 4 + 1], u32(20 + i))
-		testing.expect_value(t, b2w[i * 4 + 2], u32(10 + i))
-		testing.expect_value(t, b2w[i * 4 + 3], u32(0xdead_beef))
+		testing.expect_value(t, b2w[i], [3]u32{u32(115 + i), u32(20 + i), u32(10 + i)})
 	}
 
 	// 6. Exact rgba8 imageLoad for all 256 byte values (0 ulp vs b / 255.0f).
 	rgba8_src := `#version 310 es
 layout(local_size_x = 64) in;
-layout(rgba8) readonly uniform highp image2D src;
-writeonly buffer Out { vec4 vals[]; } out_buf;
+push R8Push {
+    layout(rgba8) highp image2D src;
+    writeonly vec4* vals;
+} p;
 void main() {
     int x = int(gl_GlobalInvocationID.x);
-    out_buf.vals[x] = imageLoad(src, ivec2(x, 0));
+    p.vals[x] = imageLoad(p.src, ivec2(x, 0));
 }`
 	m8, e8, ok8 := compile_compute(rgba8_src)
 	defer destroy(m8)
@@ -4043,9 +3826,16 @@ void main() {
 		in_bytes[i] = u8(i)
 	}
 	out_f := make([][4]f32, 64, context.temp_allocator)
-	run_compute(&m8.program, nil, {1, 1, 1}, temp_scratch(), {
-		images  = {{data = in_bytes, width = 64, height = 1, format = .Rgba8}},
-		buffers = {slice.reinterpret([]u32, out_f)},
+	R8_Push :: struct {
+		src:  u32,
+		_pad: u32,
+		vals: u64,
+	}
+	optr, ospan := span_of(out_f)
+	r8p := R8_Push{src = 0, vals = optr}
+	run_compute(&m8.program, slice.to_bytes([]R8_Push{r8p}), {1, 1, 1}, temp_scratch(), {
+		images = {{data = in_bytes, width = 64, height = 1, format = .Rgba8}},
+		spans  = {ospan},
 	})
 	for i in 0 ..< 256 {
 		got := out_f[i / 4][i % 4]
@@ -4059,25 +3849,28 @@ void main() {
 	// 7 & 13. MSL parameter shadowing (image + sampler) & chained layout-less image params.
 	shadow_src := `#version 310 es
 layout(local_size_x = 4) in;
-uniform sampler2D s;
-layout(rgba8) readonly uniform highp image2D src;
-layout(r32ui) uniform highp uimage2D rw;
-writeonly buffer Out { vec4 o[]; } out_buf;
+push ShPush {
+    texture2D s;
+    sampler smp;
+    layout(rgba8) highp image2D src;
+    layout(rgba16f) highp image2D rw;
+    writeonly vec4* o;
+} p;
 
-vec4 leaf(readonly highp image2D src, sampler2D s, ivec2 p) {
-    return imageLoad(src, p) + textureLod(s, vec2(0.5), 0.0);
+vec4 leaf(readonly highp image2D src, texture2D s, sampler smp, ivec2 coord) {
+    return imageLoad(src, coord) + textureLod(s, smp, vec2(0.5), 0.0);
 }
-vec4 mid(readonly highp image2D src, sampler2D s, ivec2 p) {
-    return leaf(src, s, p);
+vec4 mid(readonly highp image2D src, texture2D s, sampler smp, ivec2 coord) {
+    return leaf(src, s, smp, coord);
 }
-void bump_rw(highp uimage2D rw, int x) {
-    uint v = imageLoad(rw, ivec2(x, 0)).x;
-    imageStore(rw, ivec2(x, 0), uvec4(v + 1u, 0u, 0u, 0u));
+void bump_rw(highp image2D rw, int x) {
+    vec4 v = imageLoad(rw, ivec2(x, 0));
+    imageStore(rw, ivec2(x, 0), v + vec4(1.0));
 }
 void main() {
     int x = int(gl_GlobalInvocationID.x);
-    bump_rw(rw, x);
-    out_buf.o[x] = mid(src, s, ivec2(x, 0));
+    bump_rw(p.rw, x);
+    p.o[x] = mid(p.src, p.s, p.smp, ivec2(x, 0));
 }`
 	msh, esh, oksh := compile_compute(shadow_src)
 	defer destroy(msh)
@@ -4088,35 +3881,7 @@ void main() {
 		expect_valid_spirv(t, "shadow_and_chain", msh.spirv)
 	}
 	testing.expect(t, strings.contains(msh.msl, "okp_src_img"))
-	testing.expect(t, strings.contains(msh.msl, "okp_s_tex"))
-	testing.expect(t, strings.contains(msh.msl, "okp_s_smp"))
 	testing.expect(t, strings.contains(msh.msl, "oksl_fence(okp_rw_img)"))
-
-	// 9. row_major and column_major accepted on storage buffers in fragment, vertex, and compute.
-	for st in ([]Stage{.Fragment, .Vertex, .Compute}) {
-		rm_src := `#version 310 es
-precision highp float;
-layout(local_size_x = 4) in;
-layout(std430, row_major) readonly buffer A { vec4 x[]; } a;
-layout(column_major, std430) readonly buffer B { vec4 y[]; } b;
-void main() {}`
-		if st == .Fragment {
-			rm_src = `#version 310 es
-precision highp float;
-layout(std430, row_major) readonly buffer A { vec4 x[]; } a;
-layout(column_major) readonly buffer B { vec4 y[]; } b;
-out vec4 o;
-void main() { o = a.x[0] + b.y[0]; }`
-		} else if st == .Vertex {
-			rm_src = `#version 310 es
-layout(std430, row_major) readonly buffer A { vec4 x[]; } a;
-layout(column_major) readonly buffer B { vec4 y[]; } b;
-void main() { gl_Position = a.x[0] + b.y[0]; }`
-		}
-		mr, er, okr := compile(rm_src, {profile = .Glsl, stage = st})
-		defer destroy(mr)
-		testing.expectf(t, okr, "stage %v failed row_major/column_major: %s", st, format_errors(er, context.temp_allocator))
-	}
 
 	// 3, 4, 5, 13, 15. Diagnostics & single-error guarantees.
 	expect_err :: proc(t: ^testing.T, src: string, want: Error_Code, opts := Options{profile = .Glsl, stage = .Compute}, loc := #caller_location) {
@@ -4138,30 +3903,30 @@ void main() { gl_Position = a.x[0] + b.y[0]; }`
 	expect_err(t, "layout(local_size_x = 1025) in;\nvoid main() {}", .Local_Size_Max)
 
 	// 4. Opaque types (images and samplers) in ?: and function return types rejected.
-	expect_err(t, "layout(local_size_x = 4) in;\nuniform bool c;\nlayout(rgba8) readonly uniform image2D a;\nlayout(rgba8) readonly uniform image2D b;\nvoid main() { vec4 v = imageLoad(c ? a : b, ivec2(0)); }", .Opaque_Ternary)
+	expect_err(t, "layout(local_size_x = 4) in;\npush P { uint c; layout(rgba8) image2D a; layout(rgba8) image2D b; } p;\nvoid main() { vec4 v = imageLoad((p.c != 0u) ? p.a : p.b, ivec2(0)); }", .Opaque_Ternary)
 	expect_err(t, "precision highp float;\nuniform bool c;\nuniform sampler2D a;\nuniform sampler2D b;\nout vec4 o;\nvoid main() { o = texture(c ? a : b, vec2(0.5)); }", .Opaque_Ternary, {profile = .Glsl, stage = .Fragment})
-	expect_err(t, "layout(local_size_x = 4) in;\nlayout(r32f) uniform image2D a;\nimage2D get() { return a; }\nvoid main() { imageStore(get(), ivec2(0), vec4(1)); }", .Opaque_Return)
+	expect_err(t, "layout(local_size_x = 4) in;\npush P { layout(rgba16f) image2D a; } p;\nimage2D get() { return p.a; }\nvoid main() { imageStore(get(), ivec2(0), vec4(1)); }", .Opaque_Return)
 	expect_err(t, "precision highp float;\nuniform sampler2D s;\nsampler2D get() { return s; }\nout vec4 o;\nvoid main() { o = texture(get(), vec2(0.5)); }", .Opaque_Return, {profile = .Glsl, stage = .Fragment})
 
 	// 5. gl_WorkGroupSize referenced before layout(local_size_*) in;.
 	expect_err(t, "const uint N = gl_WorkGroupSize.x;\nlayout(local_size_x = 8) in;\nvoid main() {}", .Work_Group_Size_Before_Decl)
 	expect_err(t, "uint f() { return gl_WorkGroupSize.x; }\nlayout(local_size_x = 8) in;\nvoid main() {}", .Work_Group_Size_Before_Decl)
 
-	// 13. Missing format on uniform image fires once (not twice on parameter).
+	// 13. Missing format on push image fires once.
 	{
-		m, errs, ok := compile_compute("layout(local_size_x = 4) in;\nreadonly uniform image2D im;\nvoid main() {}")
+		m, errs, ok := compile_compute("layout(local_size_x = 4) in;\npush P { image2D im; } p;\nvoid main() {}")
 		defer destroy(m)
 		testing.expect(t, !ok && len(errs) == 1 && errs[0].code == .Image_Format_Required)
 	}
 
-	// 15. Misleading diagnostics & enum ordinal stability vs v0.0.9.
+	// 15. Misleading diagnostics & AST record size bounds.
 	expect_err(t, "layout(local_size_x = 1) in;\nlayout(local_size_x = 8) in;\nvoid main() {}", .Local_Size_Conflict)
 	expect_err(t, "precision highp float;\nlayout(early_fragment_tests) in;\nout vec4 o;\nvoid main() { o = vec4(1); }", .Image_Format_Unknown, {profile = .Glsl, stage = .Fragment})
 	{
 		for tc in ([][2]string {
-			{"image2D", "an image2D must be a uniform"},
-			{"iimage2D", "an iimage2D must be a uniform"},
-			{"uimage2D", "a uimage2D must be a uniform"},
+			{"image2D", "can only be declared in a push block or as a function parameter"},
+			{"iimage2D", "can only be declared in a push block or as a function parameter"},
+			{"uimage2D", "can only be declared in a push block or as a function parameter"},
 		}) {
 			m, errs, ok := compile_compute(fmt.tprintf("layout(local_size_x = 4) in;\nvoid main() {{ %s x; }}", tc[0]))
 			defer destroy(m)
@@ -4170,16 +3935,9 @@ void main() { gl_Position = a.x[0] + b.y[0]; }`
 		}
 	}
 
-	// AST record sizes and v0.0.9 enum ordinals.
 	testing.expect(t, size_of(Var_Decl) <= 64)
 	testing.expect(t, size_of(Param) <= 48)
-	testing.expect(t, size_of(Buffer_Decl) <= 80)
 	testing.expect(t, size_of(Top) <= 24)
-	testing.expect_value(t, int(Error_Code.Pass_Missing), 159)
-	testing.expect_value(t, int(Interface_Kind.Buffer), 9)
-	testing.expect_value(t, int(Builtin.Uint_Bits_To_Float), 73)
-	testing.expect_value(t, int(Storage.Stage_Out), 8)
-	testing.expect_value(t, int(Feature.Gl_Sample_Mask), 15)
 }
 
 @(test)
@@ -4248,8 +4006,8 @@ test_compute_round2_fixes :: proc(t: ^testing.T) {
 			testing.expect(t, close_ix > 0 && strings.contains(after_eq[:close_ix], "), _t"))
 		}
 		// - pre-write and post-write oksl_fence on imageStore, with arguments hoisted into temporaries before pre-write fence
-		testing.expect(t, strings.contains(fn_msl, "(oksl_fence(ok_rw_img_img), ok_rw_img_img.write(_t"))
-		testing.expect(t, strings.contains(fn_msl, "), oksl_fence(ok_rw_img_img))"))
+		testing.expect(t, strings.contains(m.msl, "(oksl_fence(tables.img2d_rw[(u.ok_rw_img) & 0xFFFFu].t), tables.img2d_rw[(u.ok_rw_img) & 0xFFFFu].t.write(_t"))
+		testing.expect(t, strings.contains(m.msl, "), oksl_fence(tables.img2d_rw[(u.ok_rw_img) & 0xFFFFu].t))"))
 		// - void `?:` casts both arms to `(void)` so an out/inout arm compiles opposite a void arm in Metal
 		testing.expect(t, strings.contains(fn_msl, "? (void)((_t"))
 		testing.expect(t, strings.contains(fn_msl, ") : (void)ok_nop_void("))
@@ -4257,19 +4015,25 @@ test_compute_round2_fixes :: proc(t: ^testing.T) {
 
 	// Execute eval_order.comp on CPU and verify exact results across all 16 invocations.
 	buf := make([]u32, 320, context.temp_allocator)
-	img_words := make([]u32, 32 * 16, context.temp_allocator)
+	img_bytes := make([]u8, 32 * 16 * 4, context.temp_allocator)
 	img := Storage_Image{
-		data   = slice.to_bytes(img_words),
+		data   = img_bytes,
 		width  = 32,
 		height = 16,
-		format = .R32ui,
+		format = .Rgba8,
 	}
-	ublock := make([]u8, m.block_size, context.temp_allocator)
-	set_uniform(m, ublock, "uMatArr", {1, 2, 3, 4}, 0)
-	set_uniform(m, ublock, "uMatArr", {5, 6, 7, 8}, 1)
-	run_compute(&m.program, ublock, {1, 1, 1}, temp_scratch(), {
-		buffers = {buf},
-		images  = {img},
+	Eval_Push :: struct {
+		w:        u64,
+		rw_img:   u32,
+		_pad:     u32,
+		uMatArr0: [4]f32,
+		uMatArr1: [4]f32,
+	}
+	bptr, bspan := span_of(buf)
+	epush := Eval_Push{w = bptr, rw_img = 0, uMatArr0 = {1, 2, 3, 4}, uMatArr1 = {5, 6, 7, 8}}
+	run_compute(&m.program, slice.to_bytes([]Eval_Push{epush}), {1, 1, 1}, temp_scratch(), {
+		spans  = {bspan},
+		images = {img},
 	})
 	for gy in u32(0) ..< 4 {
 		for gx in u32(0) ..< 4 {
@@ -4292,8 +4056,8 @@ test_compute_round2_fixes :: proc(t: ^testing.T) {
 			w1 := 1 + seed * 10
 			w2 := u32(tx + 2) + 1 + seed
 			testing.expect_value(t, buf[base + 9], w1 * 1000 + w2)
-			testing.expect_value(t, img_words[ty_c * 32 + tx], w1)
-			testing.expect_value(t, img_words[(ty_c + 2) * 32 + (tx + 2)], w2)
+			testing.expect_value(t, img_bytes[(ty_c * 32 + tx) * 4], u8(w1 & 255))
+			testing.expect_value(t, img_bytes[((ty_c + 2) * 32 + (tx + 2)) * 4], u8(w2 & 255))
 			ip_end_x, ip_end_y := tx + 1, ty_c + 1
 			ip2_end_x, ip2_end_y := tx + 3, ty_c + 1
 			testing.expect_value(t, buf[base + 10], u32(ip_end_x * 100 + ip_end_y * 10 + ip2_end_x + ip2_end_y))
@@ -4307,13 +4071,13 @@ test_compute_round2_fixes :: proc(t: ^testing.T) {
 			for wi in u32(0) ..< 4 {
 				war_acc = war_acc * 10 + ((seed + wi * 13) % 10)
 			}
-			testing.expect_value(t, img_words[(ty_c + 1) * 32 + (tx + 3)], seed + 52)
+			testing.expect_value(t, img_bytes[((ty_c + 1) * 32 + (tx + 3)) * 4], u8((seed + 52) & 255))
 			testing.expect_value(t, buf[base + 15], war_acc * 1000 + 115)
 			// uMatArr[0][1].y = 4 -> 40; uMatArr[1][1].x = 7 -> 70; mn = 1, mr = 0 -> 4080.
 			testing.expect_value(t, buf[base + 16], u32(4080))
 			vt_want := (seed + 5) if (id & 1) == 0 else (seed + 6)
 			vf_want := ((seed + 11) if (id & 2) == 0 else (seed + 22)) + (30 if (id & 1) == 0 else 0)
-			testing.expect_value(t, img_words[ty_c * 32 + (tx + 4)], vt_want)
+			testing.expect_value(t, img_bytes[(ty_c * 32 + (tx + 4)) * 4], u8(vt_want & 255))
 			testing.expect_value(t, buf[base + 17], vt_want * 100 + vf_want)
 		}
 	}
@@ -4421,18 +4185,17 @@ void main() {
 	// Default block layout qualifiers: accept only packing and matrix-order qualifiers, and require commas in layout(...).
 	{
 		dm, derrs, dok := compile(
-			"#version 310 es\nlayout(std140) buffer;\nlayout(std430) buffer;\nlayout(column_major) buffer;\nlayout(row_major) uniform;\nlayout(std140) uniform;\nlayout(local_size_x = 8) in;\nbuffer B { vec3 w[]; } b;\nvoid main() { b.w[0] = vec3(1.0); }",
+			"#version 310 es\nlayout(std140) buffer;\nlayout(std430) buffer;\nlayout(column_major) buffer;\nlayout(row_major) uniform;\nlayout(std140) uniform;\nlayout(local_size_x = 8) in;\nvoid main() {}",
 			{profile = .Glsl, stage = .Compute},
 		)
 		defer destroy(dm)
 		testing.expectf(t, dok, "default buffer layout failed:\n%s", format_errors(derrs, context.temp_allocator))
 		dfm, dferrs, dfok := compile(
-			"#version 310 es\nprecision highp float;\nlayout(std430) buffer;\nlayout(std430) readonly buffer B { vec4 w[]; } b;\nout vec4 o;\nvoid main() { o = b.w[0]; }",
+			"#version 310 es\nprecision highp float;\nlayout(std430) buffer;\nlayout(std140) uniform;\nout vec4 o;\nvoid main() { o = vec4(1.0); }",
 			{profile = .Glsl, stage = .Fragment},
 		)
 		defer destroy(dfm)
 		testing.expectf(t, dfok, "fragment default buffer layout failed:\n%s", format_errors(dferrs, context.temp_allocator))
-		expect_code(t, "layout(std140) buffer;\nlayout(local_size_x = 8) in;\nbuffer B { vec3 w[]; } b;\nvoid main() { b.w[0] = vec3(1.0); }", .Buffer_Layout, {profile = .Glsl, stage = .Compute})
 		for bad_dl in ([]string {
 			"layout(std430, binding = 2) buffer;",
 			"layout(std430, set = 1) buffer;",
@@ -4457,7 +4220,7 @@ void main() {
 			"layout(std430 row_major) buffer;",
 			"layout(std430 set = 1 binding = 0) buffer B2 { uint w[]; } b2;",
 		}) {
-			bm, _, bok := compile(fmt.tprintf("#version 310 es\nlayout(local_size_x = 1) in;\n%s\nlayout(std430) buffer B {{ uint w[]; }} b;\nvoid main() {{ b.w[0] = 1u; }}", bad_dl), {profile = .Glsl, stage = .Compute})
+			bm, _, bok := compile(fmt.tprintf("#version 310 es\nlayout(local_size_x = 1) in;\n%s\nvoid main() {}", bad_dl), {profile = .Glsl, stage = .Compute})
 			defer destroy(bm)
 			testing.expectf(t, !bok, "expected invalid default layout %q to fail", bad_dl)
 		}
@@ -4478,13 +4241,13 @@ void main() {
 		}
 	}
 
-	// Item 10c: imageStore rejects mismatched texel base types (`ivec4`/`uvec4` into float image, etc.).
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(r32f) uniform image2D im;\nvoid main() { imageStore(im, ivec2(0), ivec4(7)); }", .No_Overload, {profile = .Glsl, stage = .Compute})
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(r32f) uniform image2D im;\nvoid main() { imageStore(im, ivec2(0), uvec4(7u)); }", .No_Overload, {profile = .Glsl, stage = .Compute})
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(r32ui) uniform uimage2D im;\nvoid main() { imageStore(im, ivec2(0), ivec4(7)); }", .No_Overload, {profile = .Glsl, stage = .Compute})
-	expect_code(t, "layout(local_size_x = 8) in;\nlayout(r32i) uniform iimage2D im;\nvoid main() { imageStore(im, ivec2(0), vec4(7.0)); }", .No_Overload, {profile = .Glsl, stage = .Compute})
+	// Item 10c: imageStore rejects mismatched texel base types (`ivec4`/`uvec4` into float image).
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(rgba16f) image2D im; } p;\nvoid main() { imageStore(p.im, ivec2(0), ivec4(7)); }", .No_Overload, {profile = .Glsl, stage = .Compute})
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(rgba16f) image2D im; } p;\nvoid main() { imageStore(p.im, ivec2(0), uvec4(7u)); }", .No_Overload, {profile = .Glsl, stage = .Compute})
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(rgba8) image2D im; } p;\nvoid main() { imageStore(p.im, ivec2(0), ivec4(7)); }", .No_Overload, {profile = .Glsl, stage = .Compute})
+	expect_code(t, "layout(local_size_x = 8) in;\npush P { layout(rgba8) image2D im; } p;\nvoid main() { imageStore(p.im, ivec2(0), uvec4(7u)); }", .No_Overload, {profile = .Glsl, stage = .Compute})
 
-	// Non-std430 helper struct alongside a storage buffer must not divide by zero in std430_field_offset.
+	// Non-push helper struct alongside a push pointer still populates Module.structs cleanly.
 	{
 		helper_src := `
 #version 310 es
@@ -4498,7 +4261,7 @@ struct BufElem {
     vec3 a;
     uint b;
 };
-layout(std430) buffer B { BufElem items[]; } b;
+push B { BufElem* items; } b;
 void main() {
     LocalOnly loc = LocalOnly(mat2(1.0), true, float[2](2.0, 3.0));
     if (loc.flag) {
@@ -4511,8 +4274,8 @@ void main() {
 		if hok {
 			testing.expect_value(t, len(hm.structs), 2)
 			testing.expect_value(t, hm.structs[0].fields[0].offset, 0)
-			testing.expect_value(t, hm.structs[0].fields[1].offset, 0)
-			testing.expect_value(t, hm.structs[0].fields[2].offset, 0)
+			testing.expect_value(t, hm.structs[0].fields[1].offset, 16)
+			testing.expect_value(t, hm.structs[0].fields[2].offset, 20)
 			testing.expect_value(t, hm.structs[1].fields[0].offset, 0)
 			testing.expect_value(t, hm.structs[1].fields[1].offset, 12)
 		}
@@ -4540,7 +4303,7 @@ void main() {
 test_compute_ensure :: proc(t: ^testing.T) {
 	// `ensure` in run_compute stays active even when built with `-disable-assert`.
 	m, _, ok := compile(
-		"#version 310 es\nlayout(local_size_x = 4) in;\nlayout(rgba8) writeonly uniform image2D dst;\nvoid main() { imageStore(dst, ivec2(0), vec4(1.0)); }",
+		"#version 310 es\nlayout(local_size_x = 4) in;\npush E { layout(rgba8) writeonly image2D dst; } p;\nvoid main() { imageStore(p.dst, ivec2(0), vec4(1.0)); }",
 		{profile = .Glsl, stage = .Compute},
 	)
 	testing.cleanup(t, proc(p: rawptr) { destroy((^Module)(p)) }, m)
@@ -4549,8 +4312,9 @@ test_compute_ensure :: proc(t: ^testing.T) {
 		return
 	}
 	tiny := make([]u8, 4, context.temp_allocator)
+	epush := u32(0)
 	testing.expect_assert_message(t, "oksl: Storage_Image.data is too small for width, height and stride")
-	run_compute(&m.program, nil, {1, 1, 1}, temp_scratch(), {
+	run_compute(&m.program, slice.to_bytes([]u32{epush}), {1, 1, 1}, temp_scratch(), {
 		images = {{data = tiny, width = 8, height = 8, format = .Rgba8}},
 	})
 }
@@ -4577,15 +4341,15 @@ test_compute_round3_fixes :: proc(t: ^testing.T) {
 		return
 	}
 
-	// 1. Uniform matrix arrays emit ColMajor and MatrixStride in SPIR-V across all stages.
+	// 1. Uniform / push matrix arrays emit ColMajor and MatrixStride in SPIR-V across all stages.
 	for tc in ([]struct {
 		name:  string,
 		stage: Stage,
 		src:   string,
 	} {
-		{"um_comp", .Compute, "#version 310 es\nlayout(local_size_x = 1) in;\nbuffer B { vec4 w[]; } b;\nuniform mat4 bones[4];\nvoid main() { b.w[0] = bones[1] * vec4(1.0) + bones[2][3]; }"},
-		{"um_frag", .Fragment, "#version 300 es\nprecision highp float;\nuniform mat2 um[2];\nuniform float k;\nout vec4 o;\nvoid main() { int n = int(k); o = vec4(um[n][n], um[1][1]); }"},
-		{"um_vert", .Vertex, "#version 300 es\nlayout(location = 0) in vec4 pos;\nlayout(location = 1) in vec4 w;\nuniform mat4 bones[4];\nvoid main() { gl_Position = bones[int(w.x)] * pos + bones[1][2]; }"},
+		{"um_comp", .Compute, "#version 310 es\nlayout(local_size_x = 1) in;\npush P { vec4* w; mat4 bones[1]; } b;\nvoid main() { b.w[0] = b.bones[0] * vec4(1.0) + b.bones[0][3]; }"},
+		{"um_frag", .Fragment, "#version 300 es\nprecision highp float;\nuniform mat4 um[2];\nuniform float k;\nout vec4 o;\nvoid main() { int n = int(k); o = um[n] * vec4(1.0) + um[1][2]; }"},
+		{"um_vert", .Vertex, "#version 300 es\nuniform mat4 bones[4];\nvoid main() { vec4 pos = vec4(float(gl_VertexID), 0.0, 0.0, 1.0); gl_Position = bones[gl_VertexID & 3] * pos + bones[1][2]; }"},
 	}) {
 		um, uerrs, uok := compile(tc.src, {profile = .Glsl, stage = tc.stage})
 		defer destroy(um)
@@ -4603,12 +4367,14 @@ test_compute_round3_fixes :: proc(t: ^testing.T) {
 	{
 		vt_comp := `#version 310 es
 layout(local_size_x = 1) in;
-layout(std430) buffer B { uint w[]; } b;
-layout(r32ui) uniform highp uimage2D im;
+push VtPush {
+    uint* w;
+    layout(rgba16f) highp image2D im;
+} b;
 void main() {
     uint k = 1u;
-    k > 0u ? imageStore(im, ivec2(0, 1), uvec4(5u)) : imageStore(im, ivec2(0, 1), uvec4(6u));
-    b.w[0] = imageLoad(im, ivec2(0, 1)).x;
+    k > 0u ? imageStore(b.im, ivec2(0, 1), vec4(5.0)) : imageStore(b.im, ivec2(0, 1), vec4(6.0));
+    b.w[0] = uint(imageLoad(b.im, ivec2(0, 1)).x);
 }`
 		vm, verrs, vok := compile(vt_comp, {profile = .Glsl, stage = .Compute})
 		defer destroy(vm)
@@ -4634,10 +4400,16 @@ void main() {
 				expect_valid_spirv(t, "vt_comp", vm.spirv)
 			}
 			bw := make([]u32, 4, context.temp_allocator)
-			imw := make([]u32, 16, context.temp_allocator)
-			run_compute(&vm.program, nil, {1, 1, 1}, temp_scratch(), {
-				buffers = {bw},
-				images  = {{data = slice.to_bytes(imw), width = 4, height = 4, format = .R32ui}},
+			imw := make([][4]u16, 16, context.temp_allocator)
+			Vt_Push :: struct {
+				w:  u64,
+				im: u32,
+			}
+			bw_ptr, bw_span := span_of(bw)
+			vtp := Vt_Push{w = bw_ptr, im = 0}
+			run_compute(&vm.program, slice.to_bytes([]Vt_Push{vtp}), {1, 1, 1}, temp_scratch(), {
+				spans  = {bw_span},
+				images = {{data = slice.to_bytes(imw), width = 4, height = 4, format = .Rgba16f}},
 			})
 			testing.expect_value(t, bw[0], u32(5))
 		}
@@ -4677,21 +4449,28 @@ void main() { g = 0.0; gl_FragCoord.x > 2.0 ? f() : h(); o = vec4(g); }`
 				if have_spirv_val() {
 					expect_valid_spirv(t, "image_war.comp", wm.spirv)
 				}
-				testing.expect(t, strings.contains(wm.msl, "(oksl_fence(ok_ui_img), ok_ui_img.write(_t"))
-				testing.expect(t, strings.contains(wm.msl, "), oksl_fence(ok_ui_img))"))
-				imw := make([]u32, 16 * 16, context.temp_allocator)
+				testing.expect(t, strings.contains(wm.msl, "(oksl_fence(tables.img2d_rw[(u.ok_ui) & 0xFFFFu].t), tables.img2d_rw[(u.ok_ui) & 0xFFFFu].t.write(_t"))
+				testing.expect(t, strings.contains(wm.msl, "), oksl_fence(tables.img2d_rw[(u.ok_ui) & 0xFFFFu].t))"))
+				im_bytes := make([]u8, 16 * 16 * 4, context.temp_allocator)
 				bw := make([]u32, 16 * 16, context.temp_allocator)
-				run_compute(&wm.program, nil, {2, 2, 1}, temp_scratch(), {
-					buffers = {bw},
-					images  = {{data = slice.to_bytes(imw), width = 16, height = 16, format = .R32ui}},
+				War_Push :: struct {
+					ui:   u32,
+					_pad: u32,
+					w:    u64,
+				}
+				bw_ptr, bw_span := span_of(bw)
+				wp := War_Push{ui = 0, w = bw_ptr}
+				run_compute(&wm.program, slice.to_bytes([]War_Push{wp}), {2, 2, 1}, temp_scratch(), {
+					spans  = {bw_span},
+					images = {{data = im_bytes, width = 16, height = 16, format = .Rgba8}},
 				})
 				want_acc := u32(0)
 				for k in u32(0) ..< 16 {
-					want_acc = want_acc * 31 + (k * 7 + 1)
+					want_acc = want_acc * 31 + ((k * 7 + 1) & 255)
 				}
 				testing.expect_value(t, bw[0], want_acc)
 				testing.expect_value(t, bw[255], want_acc)
-				testing.expect_value(t, imw[255], u32(15 * 7 + 1))
+				testing.expect_value(t, im_bytes[255 * 4], u8((15 * 7 + 1) & 255))
 			}
 		}
 	}
@@ -4701,12 +4480,12 @@ void main() { g = 0.0; gl_FragCoord.x > 2.0 ? f() : h(); o = vec4(g); }`
 	{
 		inc_src := `#version 310 es
 layout(local_size_x = 1) in;
-layout(r32f) uniform highp image2D im;
-void incf(highp image2D tex, ivec2 p) {
-    imageStore(tex, p, imageLoad(tex, p) + vec4(1.0));
+push IncPush { layout(rgba16f) highp image2D im; } p;
+void incf(highp image2D tex, ivec2 c) {
+    imageStore(tex, c, imageLoad(tex, c) + vec4(1.0));
 }
 void main() {
-    incf(im, ivec2(0));
+    incf(p.im, ivec2(0));
 }`
 		im_m, im_errs, im_ok := compile(inc_src, {profile = .Glsl, stage = .Compute})
 		defer destroy(im_m)
@@ -4739,7 +4518,8 @@ test_int32_const_fold_and_literals :: proc(t: ^testing.T) {
 			expect_valid_spirv(t, "int32_cf", m.spirv, loc = loc)
 		}
 		words := make([]u32, n_words, context.temp_allocator)
-		run_compute(&m.program, nil, {1, 1, 1}, temp_scratch(), {buffers = {words}})
+		wptr, wspan := span_of(words)
+		run_compute(&m.program, slice.to_bytes([]u64{wptr}), {1, 1, 1}, temp_scratch(), {spans = {wspan}})
 		return words, m
 	}
 
@@ -4747,7 +4527,7 @@ test_int32_const_fold_and_literals :: proc(t: ^testing.T) {
 	{
 		src := `#version 310 es
 layout(local_size_x = 1) in;
-layout(std430) buffer B { uint w[]; } b;
+push B { uint* w; } b;
 const uint K = (0u - 1u) % 4u;
 void main() {
     uint arr[4] = uint[4](10u, 11u, 12u, 13u);
@@ -4766,7 +4546,7 @@ void main() {
 	{
 		src := `#version 310 es
 layout(local_size_x = 1) in;
-layout(std430) buffer B { uint w[]; } b;
+push B { uint* w; } b;
 uint pick(uint x) {
     switch (x) {
     case (~10u) % 4u: return 10u;
@@ -4801,7 +4581,7 @@ void main() {
 	// 3. cf_dup.comp and duplicate case labels after 32-bit int/uint folding.
 	for tc in ([][2]string {
 		{
-			"layout(local_size_x = 1) in;\nlayout(std430) buffer B { int w[]; } b;\nvoid main() {\n    switch (b.w[0]) {\n    case -2147483647 - 1: b.w[1] = 1; break;\n    case 2147483647 + 1: b.w[1] = 2; break;\n    }\n}",
+			"layout(local_size_x = 1) in;\npush B { int* w; } b;\nvoid main() {\n    switch (b.w[0]) {\n    case -2147483647 - 1: b.w[1] = 1; break;\n    case 2147483647 + 1: b.w[1] = 2; break;\n    }\n}",
 			"case -2147483648 is already handled",
 		},
 		{
@@ -4830,11 +4610,11 @@ void main() {
 	// 3b. GLSL ES 3.10 §6.2: case label type must match switch selector type (no int/uint mixing).
 	for tc in ([][2]string {
 		{
-			"layout(local_size_x = 1) in;\nlayout(std430) buffer B { uint w[]; } b;\nvoid main() { switch (b.w[0]) { case -2: b.w[1] = 1u; break; default: break; } }",
+			"layout(local_size_x = 1) in;\npush B { uint* w; } b;\nvoid main() { switch (b.w[0]) { case -2: b.w[1] = 1u; break; default: break; } }",
 			"case label must be uint, not int",
 		},
 		{
-			"layout(local_size_x = 1) in;\nlayout(std430) buffer B { uint w[]; } b;\nvoid main() { switch (int(b.w[0])) { case 0xffffffffu: b.w[1] = 1u; break; default: break; } }",
+			"layout(local_size_x = 1) in;\npush B { uint* w; } b;\nvoid main() { switch (int(b.w[0])) { case 0xffffffffu: b.w[1] = 1u; break; default: break; } }",
 			"case label must be int, not uint",
 		},
 		{
@@ -4861,7 +4641,7 @@ void main() {
 	{
 		src := `#version 310 es
 layout(local_size_x = 1) in;
-layout(std430) buffer B { uint w[]; } b;
+push B { uint* w; } b;
 const bool U_CMP = (~0u > 1u) && !(1u > ~0u) && (1u < ~0u) && !(~0u < 1u) && (~0u >= 1u) && !(1u >= ~0u) && (1u <= ~0u) && !(~0u <= 1u);
 const bool S_CMP = ((2147483647 + 1) < 0) && (-1 < 1) && !(1 < -1) && (1 > -1) && !(-1 > 1) && (-1 <= 1) && !(1 <= -1) && (1 >= -1) && !(-1 >= 1) && ((~0) == -1) && ((2147483648) == (-2147483647 - 1));
 const bool T_BOOL_NORM = bool(5u);
@@ -4955,7 +4735,7 @@ void main() {
 	// plus GLSL ES 3.10 §4.1.3 handling of `2147483648` without `u` (signed -2147483648).
 	for bad_lit in ([]string {
 		// parse_primary
-		"#version 310 es\nlayout(local_size_x = 1) in;\nlayout(std430) buffer B { uint w[]; } b;\nvoid main() { b.w[0] = 4294967304u; }",
+		"#version 310 es\nlayout(local_size_x = 1) in;\npush B { uint* w; } b;\nvoid main() { b.w[0] = 4294967304u; }",
 		"#version 310 es\nlayout(local_size_x = 1) in;\nvoid main() { int x = 4294967296; }",
 		"#version 310 es\nlayout(local_size_x = 1) in;\nvoid main() { uint x = 0x100000000u; }",
 		"#version 310 es\nlayout(local_size_x = 1) in;\nvoid main() { int x = 040000000000; }",
@@ -5012,7 +4792,7 @@ void main() {
 		pp_src := `#version 310 es
 #if 2147483648 < 0 && 0xffffffff == -1 && 037777777777 == -1 && 00 == 0
 layout(local_size_x = 1) in;
-layout(std430) buffer B { int w[]; } b;
+push B { int* w; } b;
 void main() {
     int k = 5;
     b.w[0] = (2147483648 < 0 && 4294967295 == -1) ? max(k, 2147483648) : -99;
@@ -5044,50 +4824,20 @@ void main() {
 }
 
 @(private = "file")
-Ref_Chan_Spec :: struct {
-	data:   []f32,
-	w, h:   int,
-	comps:  int,
-	filter: Channel_Filter,
-}
-
-@(private = "file")
-ref_chan_texel :: proc(s: ^Ref_Chan_Spec, x, y: int) -> [4]f32 {
-	b := (y * s.w + x) * s.comps
-	switch s.comps {
-	case 1:
-		return {s.data[b], 0, 0, 1}
-	case 2:
-		return {s.data[b], s.data[b + 1], 0, 1}
-	case:
-		return {s.data[b], s.data[b + 1], s.data[b + 2], s.data[b + 3]}
-	}
-}
-
-@(private = "file")
-ref_chan_sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-	s := (^[4]Ref_Chan_Spec)(user)[channel]
-	// Channel 1 in test_bound_channel_equivalence is dedicated to texelFetch(sFetch, fp, 0).
-	if channel == 1 {
-		if uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 {
-			return {}
-		}
-		px := clamp(int(math.floor(uv.x * f32(s.w))), 0, s.w - 1)
-		py := clamp(int(math.floor(uv.y * f32(s.h))), 0, s.h - 1)
-		return ref_chan_texel(&s, px, py)
-	}
-	im := Channel_Image{data = s.data, width = s.w, height = s.h, components = s.comps, filter = s.filter}
-	return ref_bound_sample(&im, uv.x, uv.y, lod)
-}
-
-@(private = "file")
-run_f32_interp :: proc(p: ^Program, uniforms: []u8, width, height: int, out: [][4]f32, scratch: ^Scratch, opts: Run_Options) {
+run_f32_interp :: proc(p: ^Program, push: []u8, width, height: int, out: [][4]f32, scratch: ^Scratch, opts: Run_Options) {
 	saved_body, saved_init := p.jit_body, p.jit_init
 	p.jit_body, p.jit_init = nil, nil
 	defer {
 		p.jit_body, p.jit_init = saved_body, saved_init
 	}
-	run_f32(p, uniforms, width, height, out, scratch, opts)
+	run_f32(p, push, width, height, out, scratch, opts)
+}
+
+@(private = "file")
+run_f32_interp_fixed :: proc(m: ^Module, uniforms: []u8, width, height: int, out: [][4]f32, textures: []Channel_Image = nil, opts: Run_Options = {}) {
+	fp: Fixed_Push
+	push, ro := fixed_push(&fp, m, uniforms, textures, opts)
+	run_f32_interp(&m.program, push, width, height, out, temp_scratch(), ro)
 }
 
 @(test)
@@ -5141,7 +4891,7 @@ void main() {
 	if !ok {
 		return
 	}
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(m.block_size, 16))
 	set_uniform(m, block, "uLod", {0})
 
 	W, H :: 13, 9
@@ -5156,36 +4906,20 @@ void main() {
 			case:
 				cimg = channel_image(rgba_tex[:], TW, TH, filter)
 			}
-			specs: [4]Ref_Chan_Spec
-			specs[0] = {data = cimg.data, w = TW, h = TH, comps = comps, filter = filter}
-			specs[1] = specs[0]
-			sizes := [2][3]i32{{TW, TH, 1}, {TW, TH, 1}}
 
 			out_bound_jit := make([][4]f32, W * H, context.temp_allocator)
 			out_bound_vm := make([][4]f32, W * H, context.temp_allocator)
-			out_cb_jit := make([][4]f32, W * H, context.temp_allocator)
-			out_cb_vm := make([][4]f32, W * H, context.temp_allocator)
+			cimgs := [2]Channel_Image{cimg, cimg}
+			b_opts := Run_Options{x = 1, y = 1, w = 11, h = 7}
 
-			b_opts := Run_Options{channel_images = {cimg, cimg}, x = 1, y = 1, w = 11, h = 7}
-			c_opts := Run_Options{sampler = ref_chan_sampler, user = &specs, channel_sizes = sizes[:], x = 1, y = 1, w = 11, h = 7}
-
-			run_f32(&m.program, block, W, H, out_bound_jit, temp_scratch(), b_opts)
-			run_f32_interp(&m.program, block, W, H, out_bound_vm, temp_scratch(), b_opts)
-			run_f32(&m.program, block, W, H, out_cb_jit, temp_scratch(), c_opts)
-			run_f32_interp(&m.program, block, W, H, out_cb_vm, temp_scratch(), c_opts)
+			run_f32_fixed(m, block, W, H, out_bound_jit, cimgs[:], b_opts)
+			run_f32_interp_fixed(m, block, W, H, out_bound_vm, cimgs[:], b_opts)
 
 			wj := slice.reinterpret([]u32, out_bound_jit)
 			wv := slice.reinterpret([]u32, out_bound_vm)
-			wcj := slice.reinterpret([]u32, out_cb_jit)
-			wcv := slice.reinterpret([]u32, out_cb_vm)
 			for i in 0 ..< len(wj) {
-				if wj[i] != wv[i] || wj[i] != wcj[i] || wj[i] != wcv[i] {
-					testing.expectf(
-						t,
-						false,
-						"mismatch comps=%d filter=%v word=%d: bound_jit=%08x bound_vm=%08x cb_jit=%08x cb_vm=%08x",
-						comps, filter, i, wj[i], wv[i], wcj[i], wcv[i],
-					)
+				if wj[i] != wv[i] {
+					testing.expectf(t, false, "mismatch comps=%d filter=%v word=%d: bound_jit=%08x bound_vm=%08x", comps, filter, i, wj[i], wv[i])
 					break
 				}
 			}
@@ -5233,7 +4967,7 @@ void main() {
 	defer destroy(em)
 	testing.expectf(t, eok, "edge compile failed:\n%s", format_errors(eerrs, context.temp_allocator))
 	if eok {
-		eblock := make([]u8, max(em.block_size, 16), context.temp_allocator)
+		eblock := alloc_block(max(em.block_size, 16))
 		set_uniform(em, eblock, "uZero", {0})
 		eimgs := []Channel_Image{
 			channel_image(rgba_tex[:], TW, TH, .Nearest),
@@ -5241,8 +4975,8 @@ void main() {
 		}
 		ej := make([][4]f32, 16, context.temp_allocator)
 		ev := make([][4]f32, 16, context.temp_allocator)
-		run_f32(&em.program, eblock, 4, 4, ej, temp_scratch(), {channel_images = eimgs})
-		run_f32_interp(&em.program, eblock, 4, 4, ev, temp_scratch(), {channel_images = eimgs})
+		run_f32_fixed(em, eblock, 4, 4, ej, eimgs)
+		run_f32_interp_fixed(em, eblock, 4, 4, ev, eimgs)
 		testing.expect(t, slice.equal(slice.reinterpret([]u32, ej), slice.reinterpret([]u32, ev)))
 		// Verify k incremented once (to 2), ip ended at 99 while f1 fetched
 		// at level 99 (past the one level: 0), oob was 0, and sz3 == (7, 5).
@@ -5255,17 +4989,11 @@ void main() {
 		for c in 0 ..< 4 {
 			testing.expect_value(t, ej[0][c], expected[c])
 		}
-		// Also verify side-effecting k++ only runs once on unbound callback path!
-		ucount := 0
-		uch_sizes := [2][3]i32{{TW, TH, 1}, {TW, TH, 1}}
-		u_sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-			(^int)(user)^ += 1
-			return {}
-		}
+		// Unbound channels read zero and return textureSize (1, 1), while k++ still runs once.
 		uj := make([][4]f32, 16, context.temp_allocator)
 		uv_out := make([][4]f32, 16, context.temp_allocator)
-		run_f32(&em.program, eblock, 4, 4, uj, temp_scratch(), {sampler = u_sampler, user = &ucount, channel_sizes = uch_sizes[:]})
-		run_f32_interp(&em.program, eblock, 4, 4, uv_out, temp_scratch(), {sampler = u_sampler, user = &ucount, channel_sizes = uch_sizes[:]})
+		run_f32_fixed(em, eblock, 4, 4, uj)
+		run_f32_interp_fixed(em, eblock, 4, 4, uv_out)
 		testing.expect_value(t, uj[0], [4]f32{2, 99, 1, 1})
 		testing.expect(t, slice.equal(slice.reinterpret([]u32, uj), slice.reinterpret([]u32, uv_out)))
 	}
@@ -5282,7 +5010,7 @@ void main() {
 	defer destroy(sm)
 	testing.expectf(t, sok, "shadertoy compile failed:\n%s", format_errors(serrs, context.temp_allocator))
 	if sok {
-		sblock := make([]u8, sm.block_size, context.temp_allocator)
+		sblock := alloc_block(sm.block_size)
 		write_builtins(sblock, {resolution = {4, 2, 1}})
 		// Use compile_program Buffer A so alpha/HDR floats are unclamped.
 		g, gerrs, gok := compile_program({
@@ -5292,12 +5020,12 @@ void main() {
 		defer destroy_program(g)
 		testing.expectf(t, gok, "graph compile failed:\n%s", format_errors(gerrs, context.temp_allocator))
 		if gok {
-			ba := &g.passes[0].module.program
+			bm := g.passes[0].module
 			bj := make([][4]f32, 8, context.temp_allocator)
 			bv := make([][4]f32, 8, context.temp_allocator)
-			sopts := Run_Options{channel_images = {channel_image(r_tex[:], TW, TH, .Nearest)}}
-			run_f32(ba, sblock, 4, 2, bj, temp_scratch(), sopts)
-			run_f32_interp(ba, sblock, 4, 2, bv, temp_scratch(), sopts)
+			st_imgs := [1]Channel_Image{channel_image(r_tex[:], TW, TH, .Nearest)}
+			run_f32_fixed(bm, sblock, 4, 2, bj, st_imgs[:])
+			run_f32_interp_fixed(bm, sblock, 4, 2, bv, st_imgs[:])
 			testing.expect(t, slice.equal(slice.reinterpret([]u32, bj), slice.reinterpret([]u32, bv)))
 			// Shadertoy y=0 flips to row TH-1 = 4, x=1.
 			want_flip := r_tex[(TH - 1) * TW + 1]
@@ -5441,50 +5169,45 @@ ref_bound_sample :: proc(im: ^Channel_Image, u, v, lod: f32) -> [4]f32 {
 	return res
 }
 
-// texelFetch through the callback: the texel the centre uv of a level's
-// texel picks, 0 out of range.
 @(private = "file")
-ref_bound_fetch :: proc(im: ^Channel_Image, u, v, lod: f32) -> [4]f32 {
-	n := 1 + len(im.levels)
-	if !(lod >= 0 && lod < f32(n)) {
-		return {}
+canon_v4 :: proc(v: [4]f32) -> [4]f32 {
+	out := v
+	for &x in out {
+		if x != x {
+			x = transmute(f32)u32(0x7fc0_0000)
+		}
 	}
-	l := int(lod)
-	_, w, h, _ := ref_level(im, l)
-	if !(u >= 0 && u < 1 && v >= 0 && v < 1) {
-		return {}
-	}
-	x, y := int(u * f32(w)), int(v * f32(h))
-	res := [4]f32{0, 0, 0, 1}
-	for k in 0 ..< ref_comps(im) {
-		res[k] = f32(ref_stored(im, l, x, y, k) / ref_unorm(im.format))
-	}
-	return res
+	return out
 }
 
 @(private = "file")
-Ref_Bound_Ctx :: struct {
-	im:    ^Channel_Image,
-	fetch: bool, // channel 1 is the fetch channel
-}
-
-@(private = "file")
-ref_bound_sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-	im := (^Channel_Image)(user)
-	if channel == 1 {
-		return ref_bound_fetch(im, uv.x, uv.y, lod)
-	}
-	return ref_bound_sample(im, uv.x, uv.y, lod)
-}
-
-@(private = "file")
-run_targets_interp :: proc(p: ^Program, uniforms: []u8, width, height: int, targets: [][][4]f32, scratch: ^Scratch, opts: Run_Options) {
+run_targets_interp :: proc(p: ^Program, push: []u8, width, height: int, targets: [][][4]f32, scratch: ^Scratch, opts: Run_Options) {
 	saved_body, saved_init := p.jit_body, p.jit_init
 	p.jit_body, p.jit_init = nil, nil
 	defer {
 		p.jit_body, p.jit_init = saved_body, saved_init
 	}
-	run_targets(p, uniforms, width, height, targets, scratch, opts)
+	run_targets(p, push, width, height, targets, scratch, opts)
+}
+
+@(private = "file")
+run_fragment_interp_fixed :: proc(m: ^Module, uniforms: []u8, quads: Fragment_Quads, targets: [][][4]f32, textures: []Channel_Image = nil, opts: Run_Options = {}) {
+	fp: Fixed_Push
+	push, ro := fixed_push(&fp, m, uniforms, textures, opts)
+	saved_body, saved_init := m.program.jit_body, m.program.jit_init
+	m.program.jit_body, m.program.jit_init = nil, nil
+	defer {
+		m.program.jit_body, m.program.jit_init = saved_body, saved_init
+	}
+	shaded := make([]Quad_Lanes, quads.count, context.temp_allocator)
+	run_fragment(&m.program, push, quads, targets, shaded, temp_scratch(), ro)
+}
+
+@(private = "file")
+run_targets_interp_fixed :: proc(m: ^Module, uniforms: []u8, width, height: int, targets: [][][4]f32, textures: []Channel_Image = nil, opts: Run_Options = {}) {
+	fp: Fixed_Push
+	push, ro := fixed_push(&fp, m, uniforms, textures, opts)
+	run_targets_interp(&m.program, push, width, height, targets, temp_scratch(), ro)
 }
 
 // A test image: `format` texels from a seeded LCG, with every level of
@@ -5602,7 +5325,7 @@ test_bound_channel_rule :: proc(t: ^testing.T) {
 	if !testing.expectf(t, ok, "compile failed:\n%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(m.block_size, 16))
 	W, H :: 24, 20
 	Config :: struct {
 		format: Channel_Format,
@@ -5633,39 +5356,65 @@ test_bound_channel_rule :: proc(t: ^testing.T) {
 					im.filter, im.wrap = filter, wrap
 					fetch_im := im
 					imgs := [2]Channel_Image{im, fetch_im}
-					sizes := [2][3]i32{{TW, TH, 1}, {TW, TH, 1}}
 					for xf_, xi in xforms {
 						xf := xf_
 						lx := lods[(xi + int(mips)) % len(lods)]
 						set_uniform(m, block, "uXform", xf[:])
 						set_uniform(m, block, "uLod", lx[:])
 						set_uniform(m, block, "uZero", {0})
-						outs: [4][4][][4]f32
+						outs: [2][4][][4]f32
 						for &o in outs {
 							for &tg in o {
 								tg = make([][4]f32, W * H, context.temp_allocator)
 							}
 						}
-						b_opts := Run_Options{channel_images = imgs[:]}
-						c_opts := Run_Options{sampler = ref_bound_sampler, user = &imgs[0], channel_sizes = sizes[:]}
-						run_targets(&m.program, block, W, H, outs[0][:], temp_scratch(), b_opts)
-						run_targets_interp(&m.program, block, W, H, outs[1][:], temp_scratch(), b_opts)
-						run_targets(&m.program, block, W, H, outs[2][:], temp_scratch(), c_opts)
-						run_targets_interp(&m.program, block, W, H, outs[3][:], temp_scratch(), c_opts)
+						run_targets_fixed(m, block, W, H, outs[0][:], imgs[:])
+						run_targets_interp_fixed(m, block, W, H, outs[1][:], imgs[:])
 						n_cases += 1
+						canon_word :: proc(u: u32) -> u32 {
+							return 0x7fc0_0000 if (u & 0x7fff_ffff) > 0x7f80_0000 else u
+						}
 						for target in 0 ..< 4 {
 							wj := slice.reinterpret([]u32, outs[0][target])
 							wv := slice.reinterpret([]u32, outs[1][target])
-							wc := slice.reinterpret([]u32, outs[2][target])
-							wcv := slice.reinterpret([]u32, outs[3][target])
 							for i in 0 ..< len(wj) {
-								if wj[i] != wv[i] || wj[i] != wc[i] || wc[i] != wcv[i] {
+								if wj[i] != wv[i] {
 									if mismatches < 12 {
-										testing.expectf(t, false, "%v/%d %v %v levels=%d xform %d target %d pixel (%d, %d) comp %d: jit %08x vm %08x callback %08x/%08x",
-											cfg.format, cfg.comps, filter, wrap, 1 + len(im.levels), xi, target, (i / 4) % W, i / 4 / W, i % 4, wj[i], wv[i], wc[i], wcv[i])
+										testing.expectf(t, false, "%v/%d %v %v levels=%d xform %d target %d pixel (%d, %d) comp %d: jit %08x vm %08x",
+											cfg.format, cfg.comps, filter, wrap, 1 + len(im.levels), xi, target, (i / 4) % W, i / 4 / W, i % 4, wj[i], wv[i])
 									}
 									mismatches += 1
 									break
+								}
+								if target == 1 || target == 3 {
+									pix := i / 4
+									px, py := pix % W, pix / W
+									ref_v: [4]f32
+									if target == 1 {
+										fc := [2]f32{f32(px) + 0.5, f32(py) + 0.5}
+										uv := [2]f32{fc.x * xf.x + xf.z, fc.y * xf.y + xf.w}
+										if px == 0 { uv.x = math.nan_f32() }
+										if px == 1 { uv.y = math.inf_f32(1) }
+										if px == 2 { uv.x = math.inf_f32(-1) }
+										if px == 3 && py < 4 { uv = {1e30, -3e9} }
+										lod := fc.x * lx.x + fc.y * 0.37 + lx.y
+										if py == 1 { lod = math.nan_f32() }
+										if py == 2 { lod = math.inf_f32(1) }
+										if py == 3 { lod = math.inf_f32(-1) }
+										if py == 4 { lod = math.floor(lod) + f32(px % 4) / 512.0 }
+										ref_v = ref_bound_sample(&im, uv.x, uv.y, lod)
+									} else {
+										ref_v = ref_bound_fetch_texel(&fetch_im, px - 3, py - 2, (px + py) % 7 - 1)
+									}
+									rw := canon_word(transmute(u32)ref_v[i % 4])
+									if wj[i] != rw {
+										if mismatches < 12 {
+											testing.expectf(t, false, "%v/%d %v %v levels=%d xform %d target %d pixel (%d, %d) comp %d: got %08x, rule %08x",
+												cfg.format, cfg.comps, filter, wrap, 1 + len(im.levels), xi, target, px, py, i % 4, wj[i], rw)
+										}
+										mismatches += 1
+										break
+									}
 								}
 							}
 						}
@@ -5702,9 +5451,9 @@ void main() {
 		for jit in ([2]bool{true, false}) {
 			out := make([][4]f32, 8 * 4, context.temp_allocator)
 			if jit {
-				run_f32(&m.program, nil, 8, 4, out, temp_scratch(), {channel_images = {im}})
+				run_f32_fixed(m, nil, 8, 4, out, {im})
 			} else {
-				run_f32_interp(&m.program, nil, 8, 4, out, temp_scratch(), {channel_images = {im}})
+				run_f32_interp_fixed(m, nil, 8, 4, out, {im})
 			}
 			for y in 0 ..< 4 {
 				for x in 0 ..< 8 {
@@ -5748,9 +5497,9 @@ void main() {
 			for jit in ([2]bool{true, false}) {
 				out := make([][4]f32, 8 * 4, context.temp_allocator)
 				if jit {
-					run_f32(&um.program, nil, 8, 4, out, temp_scratch(), {channel_images = {im}})
+					run_f32_fixed(um, nil, 8, 4, out, {im})
 				} else {
-					run_f32_interp(&um.program, nil, 8, 4, out, temp_scratch(), {channel_images = {im}})
+					run_f32_interp_fixed(um, nil, 8, 4, out, {im})
 				}
 				for y in 0 ..< 4 {
 					for x in 0 ..< 8 {
@@ -5797,7 +5546,7 @@ void main() {
 	if !testing.expectf(t, ok, "compile failed:\n%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(m.block_size, 16))
 	W :: 256
 	Case :: struct {
 		format: Channel_Format,
@@ -5850,11 +5599,11 @@ void main() {
 			outs: [2][][4]f32
 			outs[0] = make([][4]f32, W * c.h, context.temp_allocator)
 			outs[1] = make([][4]f32, W * c.h, context.temp_allocator)
-			opts := Run_Options{channel_images = {im, im}}
+			imgs := [2]Channel_Image{im, im}
 			if jit {
-				run_targets(&m.program, block, W, c.h, outs[:], temp_scratch(), opts)
+				run_targets_fixed(m, block, W, c.h, outs[:], imgs[:])
 			} else {
-				run_targets_interp(&m.program, block, W, c.h, outs[:], temp_scratch(), opts)
+				run_targets_interp_fixed(m, block, W, c.h, outs[:], imgs[:])
 			}
 			bad := 0
 			for o in outs {
@@ -5897,28 +5646,26 @@ void main() {
 	if !testing.expectf(t, ok, "compile failed:\n%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(m.block_size, 16))
 	W, H :: 40, 24
 	for format in ([3]Channel_Format{.Rgba8, .Rgba16f, .F32}) {
 		im := make_test_image(format, 4, 64, 32, true, 11)
 		im.filter, im.wrap = .Linear, {.Repeat, .Clamp}
-		sizes := [1][3]i32{{64, 32, 1}}
 		// The last scale's squared derivatives are subnormal (quad_level8's
 		// 2^24 rescale), its bias bringing their levels into the chain.
 		for scale, si in ([4]f32{0.0007, 0.004, 0.02, 1e-23}) {
 			set_uniform(m, block, "uScale", {scale})
 			set_uniform(m, block, "uBias", {70 if si == 3 else -0.4})
-			outs: [3][][4]f32
+			outs: [2][][4]f32
 			for &o in outs {
 				o = make([][4]f32, W * H, context.temp_allocator)
 			}
-			run_f32(&m.program, block, W, H, outs[0], temp_scratch(), {channel_images = {im}})
-			run_f32_interp(&m.program, block, W, H, outs[1], temp_scratch(), {channel_images = {im}})
-			run_f32_interp(&m.program, block, W, H, outs[2], temp_scratch(), {sampler = ref_bound_sampler, user = &im, channel_sizes = sizes[:]})
-			a, b, c := slice.reinterpret([]u32, outs[0]), slice.reinterpret([]u32, outs[1]), slice.reinterpret([]u32, outs[2])
+			run_f32_fixed(m, block, W, H, outs[0], {im})
+			run_f32_interp_fixed(m, block, W, H, outs[1], {im})
+			a, b := slice.reinterpret([]u32, outs[0]), slice.reinterpret([]u32, outs[1])
 			for i in 0 ..< len(a) {
-				if a[i] != b[i] || b[i] != c[i] {
-					testing.expectf(t, false, "%v scale %v word %d: jit %08x vm %08x callback %08x", format, scale, i, a[i], b[i], c[i])
+				if a[i] != b[i] {
+					testing.expectf(t, false, "%v scale %v word %d: jit %08x vm %08x", format, scale, i, a[i], b[i])
 					break
 				}
 			}
@@ -5962,8 +5709,9 @@ void main() {
 		for &o in outs {
 			o = make([][4]f32, 16, context.temp_allocator)
 		}
-		run_f32(&em.program, nil, 8, 2, outs[0], temp_scratch(), {channel_images = {im, pts}})
-		run_f32_interp(&em.program, nil, 8, 2, outs[1], temp_scratch(), {channel_images = {im, pts}})
+		imgs := [2]Channel_Image{im, pts}
+		run_f32_fixed(em, nil, 8, 2, outs[0], imgs[:])
+		run_f32_interp_fixed(em, nil, 8, 2, outs[1], imgs[:])
 		a, b := slice.reinterpret([]u32, outs[0]), slice.reinterpret([]u32, outs[1])
 		for i in 0 ..< len(a) {
 			if a[i] != b[i] {
@@ -5975,12 +5723,15 @@ void main() {
 
 	CS :: `#version 310 es
 layout(local_size_x = 8, local_size_y = 2) in;
-uniform sampler2D s;
-layout(std430) buffer Out { vec4 v[]; };
+push P {
+    vec4* v;
+    texture2D s;
+    sampler smp;
+} p;
 void main() {
     uvec2 g = gl_GlobalInvocationID.xy;
     vec2 uv = vec2(g) * vec2(0.173, 0.291) - 0.4;
-    v[g.y * 16u + g.x] = textureLod(s, uv, float(g.x) * 0.37) + texelFetch(s, ivec2(g) - 1, int(g.y) % 3);
+    p.v[g.y * 16u + g.x] = textureLod(p.s, p.smp, uv, float(g.x) * 0.37) + texelFetch(p.s, ivec2(g) - 1, int(g.y) % 3);
 }`
 	cm, cerrs, cok := compile(CS, {profile = .Glsl, stage = .Compute})
 	defer destroy(cm)
@@ -5990,12 +5741,15 @@ void main() {
 	im := make_test_image(.Rgba8, 4, 9, 5, true, 5)
 	im.filter, im.wrap = .Linear, {.Repeat, .Repeat}
 	words: [2][16 * 4 * 4]u32
+	Cs_Push :: struct { v: u64, s: u32, smp: u32 }
 	for jit in 0 ..< 2 {
 		saved := cm.program.jit_body
 		if jit == 1 {
 			cm.program.jit_body = nil
 		}
-		run_compute(&cm.program, nil, {2, 2, 1}, temp_scratch(), {buffers = {words[jit][:]}, channel_images = {im}})
+		vp, sp := span_of(words[jit][:])
+		push := Cs_Push{v = vp, s = 0, smp = oplat_sampler_index(im.filter, im.wrap)}
+		run_compute(&cm.program, mem.ptr_to_bytes(&push), {2, 2, 1}, temp_scratch(), {spans = {sp}, textures = {im}, samplers = OPLAT_SAMPLERS[:]})
 		cm.program.jit_body = saved
 	}
 	testing.expect(t, words[0] == words[1])
@@ -6031,7 +5785,7 @@ test_channel_image_ensure_levels :: proc(t: ^testing.T) {
 	px := [16]u8{}
 	lv := [1]Channel_Level{{texels = px[:4], width = 1, height = 2}}
 	testing.expect_assert_message(t, "oksl: Channel_Level l must be max(width >> l, 1) x max(height >> l, 1)")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .Rgba8, pixels = px[:], width = 2, height = 2, levels = lv[:]}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = .Rgba8, pixels = px[:], width = 2, height = 2, levels = lv[:]}})
 }
 
 @(test)
@@ -6040,7 +5794,7 @@ test_channel_image_ensure_level_short :: proc(t: ^testing.T) {
 	px := [16]u8{}
 	lv := [1]Channel_Level{{texels = px[:3], width = 1, height = 1}}
 	testing.expect_assert_message(t, "oksl: Channel_Image texels are shorter than its rows")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .Rgba8, pixels = px[:], width = 2, height = 2, levels = lv[:]}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = .Rgba8, pixels = px[:], width = 2, height = 2, levels = lv[:]}})
 }
 
 @(test)
@@ -6052,7 +5806,7 @@ test_channel_image_ensure_too_many_levels :: proc(t: ^testing.T) {
 		l = {texels = px[:], width = max((1 << 16) >> uint(i + 1), 1), height = 1}
 	}
 	testing.expect_assert_message(t, "oksl: Channel_Image has more than 16 levels")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .Gray8, pixels = px[:], width = 1 << 16, height = 1, levels = lv[:]}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = .Gray8, pixels = px[:], width = 1 << 16, height = 1, levels = lv[:]}})
 }
 
 @(test)
@@ -6060,15 +5814,18 @@ test_channel_image_ensure_format :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [4]u8{}
 	testing.expect_assert_message(t, "oksl: invalid Channel_Image.format")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = Channel_Format(9), pixels = px[:], width = 1, height = 1}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = Channel_Format(9), pixels = px[:], width = 1, height = 1}})
 }
 
 @(test)
 test_channel_image_ensure_wrap :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [4]u8{}
+	texs := [1]Channel_Image{{format = .Rgba8, pixels = px[:], width = 1, height = 1}}
+	smps := [1]Gpu_Sampler{{filter = .Linear, wrap = {.Clamp, Channel_Wrap(2)}}}
+	push := [4]u32{0, 0, 0, 0}
 	testing.expect_assert_message(t, "oksl: invalid Channel_Image.wrap")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .Rgba8, pixels = px[:], width = 1, height = 1, wrap = {.Clamp, Channel_Wrap(2)}}}})
+	run_f32(&m.program, slice.to_bytes(push[:]), 0, 0, nil, temp_scratch(), {textures = texs[:], samplers = smps[:]})
 }
 
 @(test)
@@ -6076,7 +5833,7 @@ test_channel_image_ensure_stride :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [64]u8{}
 	testing.expect_assert_message(t, "oksl: Channel_Image.stride must be 0 or a multiple of the texel size, at least width texels")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .Rgba8, pixels = px[:], width = 2, height = 2, stride = 10}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = .Rgba8, pixels = px[:], width = 2, height = 2, stride = 10}})
 }
 
 // A stride that is a whole number of texels but shorter than a row.
@@ -6085,7 +5842,7 @@ test_channel_image_ensure_stride_short :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [64]u8{}
 	testing.expect_assert_message(t, "oksl: Channel_Image.stride must be 0 or a multiple of the texel size, at least width texels")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .Rgba8, pixels = px[:], width = 2, height = 2, stride = 4}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = .Rgba8, pixels = px[:], width = 2, height = 2, stride = 4}})
 }
 
 // texelFetch in the Shadertoy profile reads row max_y - y of its level,
@@ -6106,18 +5863,18 @@ test_bound_channel_shadertoy_fetch :: proc(t: ^testing.T) {
 	if !testing.expectf(t, gok, "graph compile failed:\n%s", format_errors(gerrs, context.temp_allocator)) {
 		return
 	}
-	p := &g.passes[0].module.program
+	bm := g.passes[0].module
 	N :: 144
-	block := make([]u8, max(g.passes[0].module.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(bm.block_size, 16))
 	write_builtins(block, {resolution = {N, 1, 1}})
 	for format in ([2]Channel_Format{.Rgba8, .F32}) {
 		im := make_test_image(format, 4, 7, 5, true, 13)
 		for jit in ([2]bool{true, false}) {
 			out := make([][4]f32, N, context.temp_allocator)
 			if jit {
-				run_f32(p, block, N, 1, out, temp_scratch(), {channel_images = {im}})
+				run_f32_fixed(bm, block, N, 1, out, {im})
 			} else {
-				run_f32_interp(p, block, N, 1, out, temp_scratch(), {channel_images = {im}})
+				run_f32_interp_fixed(bm, block, N, 1, out, {im})
 			}
 			for i in 0 ..< N {
 				x, y, l := i % 8 - 1 + (i / 8) % 2, (i / 8) % 6, (i / 48) % 3
@@ -6172,12 +5929,14 @@ guarded_image :: proc(im: Channel_Image, off: int) -> Channel_Image {
 test_bound_fetch_one :: proc(t: ^testing.T) {
 	FRAG :: `#version 310 es
 precision highp float;
-readonly buffer Q { ivec4 q[]; };
-uniform sampler2D s;
+push P {
+    readonly ivec4* q;
+    texture2D s;
+} p;
 layout(location = 0) out vec4 o;
 void main() {
-    ivec4 c = q[int(gl_FragCoord.y) * 32 + int(gl_FragCoord.x)];
-    vec4 t = texelFetch(s, c.xy, c.z);
+    ivec4 c = p.q[int(gl_FragCoord.y) * 32 + int(gl_FragCoord.x)];
+    vec4 t = texelFetch(p.s, c.xy, c.z);
     o = `
 	KEEP :: [7]string{"t", "vec4(t.x, 0.0, 0.0, 0.0)", "vec4(0.0, t.y, 0.0, 0.0)", "vec4(0.0, 0.0, t.z, 0.0)", "vec4(0.0, 0.0, 0.0, t.w)", "vec4(t.x, 0.0, 0.0, t.w)", "vec4(0.0, t.y, t.z, 0.0)"}
 	MASKS :: [7]u8{0xF, 1, 2, 4, 8, 9, 6}
@@ -6254,7 +6013,9 @@ void main() {
 			}
 		}
 		q := queries(c.w, c.h)
-		words := slice.reinterpret([]u32, q)
+		qp, qsp := span_of(q)
+		Fetch_Push :: struct { q: u64, s: u32 }
+		fpush := Fetch_Push{q = qp, s = 0}
 		rows := len(q) / 32
 		want := make([][4]u32, len(q), context.temp_allocator)
 		for e, i in q {
@@ -6269,13 +6030,13 @@ void main() {
 			// the interpreter.
 			for engine in 0 ..< 3 {
 				out := make([][4]f32, len(q), context.temp_allocator)
-				opts := Run_Options{channel_images = {im}, buffers = {words}}
+				opts := Run_Options{textures = {im}, spans = {qsp}}
 				if engine < 2 {
 					jit_destroy(&m.program)
 					jit_compile(&m.program, true, engine == 0)
-					run_f32(&m.program, nil, 32, rows, out, temp_scratch(), opts)
+					run_f32(&m.program, mem.ptr_to_bytes(&fpush), 32, rows, out, temp_scratch(), opts)
 				} else {
-					run_f32_interp(&m.program, nil, 32, rows, out, temp_scratch(), opts)
+					run_f32_interp(&m.program, mem.ptr_to_bytes(&fpush), 32, rows, out, temp_scratch(), opts)
 				}
 				bad := 0
 				for i in 0 ..< len(q) {
@@ -6314,16 +6075,19 @@ void main() {
 	// A sampler2DArray with one layer: layer p.z out of range reads 0.
 	ARR :: `#version 310 es
 precision highp float;
-readonly buffer Q { ivec4 q[]; };
-uniform sampler2DArray s;
+push P {
+    readonly ivec4* q;
+    texture2DArray s;
+} p;
 layout(location = 0) out vec4 o;
 void main() {
-    ivec4 c = q[int(gl_FragCoord.x)];
-    o = texelFetch(s, c.xyw, c.z);
+    ivec4 c = p.q[int(gl_FragCoord.x)];
+    o = texelFetch(p.s, c.xyw, c.z);
 }`
 	ma, aerrs, aok := compile(ARR, {profile = .Glsl, stage = .Fragment})
 	defer destroy(ma)
 	if testing.expectf(t, aok, "compile failed:\n%s", format_errors(aerrs, context.temp_allocator)) {
+		Arr_Push :: struct { q: u64, s: u32 }
 		for format in ([3]Channel_Format{.Rgba8, .Gray8, .Rgba16f}) {
 			im := make_test_image(format, 4 if format != .Gray8 else 1, 3, 2, false, 7)
 			im.layers = 1
@@ -6331,13 +6095,15 @@ void main() {
 			for &e, i in q {
 				e = {i32(i % 4) - 1, i32(i / 4 % 3), 0, i32(i / 12) - 1}
 			}
+			qp, qsp := span_of(q[:])
+			apush := Arr_Push{q = qp, s = 0}
 			for jit in ([2]bool{true, false}) {
 				out := make([][4]f32, 32, context.temp_allocator)
-				opts := Run_Options{channel_images = {im}, buffers = {slice.reinterpret([]u32, q[:])}}
+				opts := Run_Options{textures = {im}, spans = {qsp}}
 				if jit {
-					run_f32(&ma.program, nil, 32, 1, out, temp_scratch(), opts)
+					run_f32(&ma.program, mem.ptr_to_bytes(&apush), 32, 1, out, temp_scratch(), opts)
 				} else {
-					run_f32_interp(&ma.program, nil, 32, 1, out, temp_scratch(), opts)
+					run_f32_interp(&ma.program, mem.ptr_to_bytes(&apush), 32, 1, out, temp_scratch(), opts)
 				}
 				for e, i in q {
 					want := ref_bound_fetch_texel(&im, int(e.x), int(e.y), 0) if e.w == 0 else {}
@@ -6360,9 +6126,10 @@ void main() {
 	if !testing.expectf(t, gok, "graph compile failed:\n%s", format_errors(gerrs, context.temp_allocator)) {
 		return
 	}
-	p := &g.passes[0].module.program
+	bm := g.passes[0].module
+	p := &bm.program
 	N :: 126
-	block := make([]u8, max(g.passes[0].module.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(bm.block_size, 16))
 	write_builtins(block, {resolution = {N, 1, 1}})
 	for format in Channel_Format {
 		im := make_test_image(format, 4 if format == .F32 || format == .Rgba8 || format == .Rgba16f else 1, 7, 5, false, 13)
@@ -6371,9 +6138,9 @@ void main() {
 			if engine < 2 {
 				jit_destroy(p)
 				jit_compile(p, true, engine == 0)
-				run_f32(p, block, N, 1, out, temp_scratch(), {channel_images = {im}})
+				run_f32_fixed(bm, block, N, 1, out, {im})
 			} else {
-				run_f32_interp(p, block, N, 1, out, temp_scratch(), {channel_images = {im}})
+				run_f32_interp_fixed(bm, block, N, 1, out, {im})
 			}
 			for i in 0 ..< N {
 				x, y, l := i % 9 - 1, (i / 9) % 7 - 1, (i / 63) % 2
@@ -6500,7 +6267,7 @@ test_channel_image_ensure_gray16_align :: proc(t: ^testing.T) {
 	words := [2]u32{}
 	px := ([^]u8)(&words)[1:5]
 	testing.expect_assert_message(t, "oksl: Channel_Image Gray16 and Rgba16f texels must be 2-byte aligned")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .Gray16, pixels = px, width = 2, height = 1}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = .Gray16, pixels = px, width = 2, height = 1}})
 }
 
 @(test)
@@ -6509,7 +6276,7 @@ test_channel_image_ensure_rgba16f_align :: proc(t: ^testing.T) {
 	words := [4]u32{}
 	px := ([^]u8)(&words)[1:9]
 	testing.expect_assert_message(t, "oksl: Channel_Image Gray16 and Rgba16f texels must be 2-byte aligned")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .Rgba16f, pixels = px, width = 1, height = 1}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = .Rgba16f, pixels = px, width = 1, height = 1}})
 }
 
 // An F32 level's texels come as bytes: they must be 4-byte aligned.
@@ -6520,7 +6287,7 @@ test_channel_image_ensure_f32_level_align :: proc(t: ^testing.T) {
 	words := [2]u32{}
 	lv := [1]Channel_Level{{texels = ([^]u8)(&words)[2:6], width = 1, height = 1}}
 	testing.expect_assert_message(t, "oksl: Channel_Level F32 texels must be 4-byte aligned")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .F32, data = data[:], components = 1, width = 2, height = 1, levels = lv[:]}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = .F32, data = data[:], components = 1, width = 2, height = 1, levels = lv[:]}})
 }
 
 @(test)
@@ -6528,7 +6295,7 @@ test_channel_image_ensure_f32_pixels :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [4]u8{}
 	testing.expect_assert_message(t, "oksl: an F32 Channel_Image takes its texels in data, not pixels")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .F32, pixels = px[:], width = 1, height = 1, components = 1}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = .F32, pixels = px[:], width = 1, height = 1, components = 1}})
 }
 
 @(test)
@@ -6536,7 +6303,7 @@ test_channel_image_ensure_byte_data :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [4]f32{}
 	testing.expect_assert_message(t, "oksl: a byte-format Channel_Image takes its texels in pixels, not data")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .Rgba8, data = px[:], width = 1, height = 1}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = .Rgba8, data = px[:], width = 1, height = 1}})
 }
 
 @(test)
@@ -6544,7 +6311,7 @@ test_channel_image_ensure_byte_comps :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [4]u8{}
 	testing.expect_assert_message(t, "oksl: Channel_Image.components must be 0 or the format's")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .Gray8, pixels = px[:], width = 1, height = 1, components = 4}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = .Gray8, pixels = px[:], width = 1, height = 1, components = 4}})
 }
 
 // Repeat at whole multiples of the size: u = k reads texel 0, where
@@ -6567,18 +6334,27 @@ void main() {
 	for n in ([3]int{49, 98, 1003}) {
 		im := make_test_image(.Gray8, 1, n, 7, false, 4)
 		im.wrap = {.Repeat, .Repeat}
-		outs: [3][][4]f32
+		outs: [2][][4]f32
 		for &o in outs {
 			o = make([][4]f32, 24 * 24, context.temp_allocator)
 		}
-		run_f32(&m.program, nil, 24, 24, outs[0], temp_scratch(), {channel_images = {im}})
-		run_f32_interp(&m.program, nil, 24, 24, outs[1], temp_scratch(), {channel_images = {im}})
-		run_f32_interp(&m.program, nil, 24, 24, outs[2], temp_scratch(), {sampler = ref_bound_sampler, user = &im})
-		a, b, c := slice.reinterpret([]u32, outs[0]), slice.reinterpret([]u32, outs[1]), slice.reinterpret([]u32, outs[2])
+		run_f32_fixed(m, nil, 24, 24, outs[0], {im})
+		run_f32_interp_fixed(m, nil, 24, 24, outs[1], {im})
+		a, b := slice.reinterpret([]u32, outs[0]), slice.reinterpret([]u32, outs[1])
 		for i in 0 ..< len(a) {
-			if a[i] != b[i] || b[i] != c[i] {
-				testing.expectf(t, false, "n %d word %d: jit %08x vm %08x callback %08x", n, i, a[i], b[i], c[i])
+			if a[i] != b[i] {
+				testing.expectf(t, false, "n %d word %d: jit %08x vm %08x", n, i, a[i], b[i])
 				break
+			}
+		}
+		for y in 0 ..< 24 {
+			for x in 0 ..< 24 {
+				p := [2]f32{f32(x) - 8.0, f32(y) - 8.0}
+				want := ref_bound_sample(&im, p.x, p.y, 0) + ref_bound_sample(&im, p.x * 0.5, p.y * 0.5 + 0.25, 0)
+				if transmute([4]u32)outs[0][y * 24 + x] != transmute([4]u32)want {
+					testing.expectf(t, false, "n %d (%d, %d): got %v, rule %v", n, x, y, outs[0][y * 24 + x], want)
+					break
+				}
 			}
 		}
 	}
@@ -6594,21 +6370,25 @@ void main() {
 test_bound_channel_lin_fma :: proc(t: ^testing.T) {
 	SRC :: `#version 310 es
 precision highp float;
-readonly buffer Q { vec4 q[]; };
-uniform sampler2D s;
+push P {
+    readonly vec4* q;
+    texture2D s;
+    sampler smp;
+} p;
 layout(location = 0) out vec4 o;
 void main() {
-    ivec2 p = ivec2(gl_FragCoord.xy);
-    vec4 c = q[p.y * 64 + p.x];
-    o = textureLod(s, c.xy, 0.0) + textureLod(s, c.zw, 0.0) * 1000.0;
+    ivec2 p_xy = ivec2(gl_FragCoord.xy);
+    vec4 c = p.q[p_xy.y * 64 + p_xy.x];
+    o = textureLod(p.s, p.smp, c.xy, 0.0) + textureLod(p.s, p.smp, c.zw, 0.0) * 1000.0;
 }`
 	m, errs, ok := compile(SRC, {profile = .Glsl, stage = .Fragment})
 	defer destroy(m)
 	if !testing.expectf(t, ok, "compile failed:\n%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
+	Lin_Push :: struct { q: u64, s: u32, smp: u32 }
 	SPECIAL := [?]u32{0, 0x80000000, 0x3f800000, 0x3f800001, 0xbf800000, 0x40000000, 1, 0x00800000, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00001, 0x7f7fffff, 0x3f7fffff, 0x3effffff, 0x3f000000}
-	outs: [4][][4]f32
+	outs: [3][][4]f32
 	for &o in outs {
 		o = make([][4]f32, 64 * 64, context.temp_allocator)
 	}
@@ -6655,13 +6435,15 @@ void main() {
 				b := transmute(f32)(bits + 1)
 				e = {a, other, b, other} if ax == 0 else {other, a, other, b}
 			}
-			words := slice.reinterpret([]u32, q[:])
+			qp, qsp := span_of(q[:])
+			lpush := Lin_Push{q = qp, s = 0, smp = oplat_sampler_index(im.filter, im.wrap)}
+			lopts := Run_Options{textures = {im}, samplers = OPLAT_SAMPLERS[:], spans = {qsp}}
 			for fma in ([2]bool{true, false}) {
 				jit_destroy(&m.program)
 				jit_compile(&m.program, fma)
-				run_f32(&m.program, nil, 64, 64, outs[0] if fma else outs[1], temp_scratch(), {channel_images = {im}, buffers = {words}})
+				run_f32(&m.program, mem.ptr_to_bytes(&lpush), 64, 64, outs[0] if fma else outs[1], temp_scratch(), lopts)
 			}
-			run_f32_interp(&m.program, nil, 64, 64, outs[2], temp_scratch(), {channel_images = {im}, buffers = {words}})
+			run_f32_interp(&m.program, mem.ptr_to_bytes(&lpush), 64, 64, outs[2], temp_scratch(), lopts)
 			a, b, c := slice.reinterpret([]u32, outs[0]), slice.reinterpret([]u32, outs[1]), slice.reinterpret([]u32, outs[2])
 			for i in 0 ..< len(a) {
 				if a[i] != b[i] || b[i] != c[i] {
@@ -6669,14 +6451,13 @@ void main() {
 					break
 				}
 			}
-			// Small sizes against the rule's callback too, so a build
+			// Small sizes against the rule in Odin too, so a build
 			// without the JIT checks the interpreter's clamped F32 path.
 			if n <= 37 {
-				run_f32_interp(&m.program, nil, 64, 64, outs[3], temp_scratch(), {sampler = ref_bound_sampler, user = &im, channel_sizes = {{i32(im.width), i32(im.height), 1}}, buffers = {words}})
-				r := slice.reinterpret([]u32, outs[3])
-				for i in 0 ..< len(c) {
-					if c[i] != r[i] {
-						testing.expectf(t, false, "n %d axis %d word %d (coords %v): vm %08x callback %08x", n, ax, i, q[i / 4], c[i], r[i])
+				for e, pix in q {
+					want := canon_v4(ref_bound_sample(&im, e.x, e.y, 0) + ref_bound_sample(&im, e.z, e.w, 0) * 1000.0)
+					if transmute([4]u32)outs[2][pix] != transmute([4]u32)want {
+						testing.expectf(t, false, "n %d axis %d pix %d (coords %v): vm %v rule %v", n, ax, pix, e, outs[2][pix], want)
 						break
 					}
 				}
@@ -6691,15 +6472,18 @@ void main() {
 // whole-texel bilinear_sub: JIT vs interpreter bit for bit.
 @(test)
 test_bound_channel_fast_routes :: proc(t: ^testing.T) {
-	run_and_cmp :: proc(t: ^testing.T, m: ^Module, w, h: int, opts: Run_Options, label: string, loc := #caller_location) {
+	Fast_Push :: struct { q: u64, s: u32, smp: u32 }
+	run_and_cmp :: proc(t: ^testing.T, m: ^Module, w, h: int, qp: u64, qsp: Gpu_Span, im: Channel_Image, label: string, loc := #caller_location) {
 		n := w * h
 		out_jit := make([][4]f32, n, context.temp_allocator)
 		out_vm := make([][4]f32, n, context.temp_allocator)
+		fpush := Fast_Push{q = qp, s = 0, smp = oplat_sampler_index(im.filter, im.wrap)}
+		opts := Run_Options{textures = {im}, samplers = OPLAT_SAMPLERS[:], spans = {qsp}}
 		for fma in ([2]bool{false, true}) {
 			jit_destroy(&m.program)
 			jit_compile(&m.program, fma)
-			run_f32(&m.program, nil, w, h, out_jit, temp_scratch(), opts)
-			run_f32_interp(&m.program, nil, w, h, out_vm, temp_scratch(), opts)
+			run_f32(&m.program, mem.ptr_to_bytes(&fpush), w, h, out_jit, temp_scratch(), opts)
+			run_f32_interp(&m.program, mem.ptr_to_bytes(&fpush), w, h, out_vm, temp_scratch(), opts)
 			a, b := slice.reinterpret([]u32, out_jit), slice.reinterpret([]u32, out_vm)
 			for i in 0 ..< len(a) {
 				if a[i] != b[i] {
@@ -6771,7 +6555,7 @@ test_bound_channel_fast_routes :: proc(t: ^testing.T) {
 			queries[i] = {u, v, lod, layer}
 		}
 	}
-	qwords := slice.reinterpret([]u32, queries)
+	qp, qsp := span_of(queries)
 
 	// Extreme RGBA8 bytes (0, 1, 127, 128, 255) across 16x16 with full mip chain.
 	extremes := [6]u8{0, 255, 1, 128, 127, 254}
@@ -6841,7 +6625,7 @@ test_bound_channel_fast_routes :: proc(t: ^testing.T) {
 		{"rgb", "vec4(t.rgb, 1.0)"},
 	}
 	for mc in masks {
-		src := fmt.tprintf("#version 310 es\nprecision highp float;\nreadonly buffer Q {{ vec4 q[]; }};\nuniform sampler2D s;\nout vec4 o;\nvoid main() {{\n    ivec2 p = ivec2(gl_FragCoord.xy);\n    vec4 c = q[p.y * %d + p.x];\n    vec4 t = textureLod(s, c.xy, c.z);\n    o = %s;\n}}", W, mc.swiz)
+		src := fmt.tprintf("#version 310 es\nprecision highp float;\npush P {{\n    readonly vec4* q;\n    texture2D s;\n    sampler smp;\n}} p;\nout vec4 o;\nvoid main() {{\n    ivec2 px = ivec2(gl_FragCoord.xy);\n    vec4 c = p.q[px.y * %d + px.x];\n    vec4 t = textureLod(p.s, p.smp, c.xy, c.z);\n    o = %s;\n}}", W, mc.swiz)
 		m, errs, ok := compile(src, {profile = .Glsl, stage = .Fragment})
 		defer destroy(m)
 		if !testing.expectf(t, ok, "%s: %s", mc.name, format_errors(errs, context.temp_allocator)) {
@@ -6850,29 +6634,29 @@ test_bound_channel_fast_routes :: proc(t: ^testing.T) {
 		for mips in ([2]bool{false, true}) {
 			for wrap in ([3][2]Channel_Wrap{{.Clamp, .Clamp}, {.Repeat, .Repeat}, {.Clamp, .Repeat}}) {
 				im_rgba := mk_rgba8(mips, wrap, 1, extremes[:], &seed)
-				run_and_cmp(t, m, W, H, {buffers = {qwords}, channel_images = {im_rgba}}, fmt.tprintf("rgba8_%s_mips%v_%v", mc.name, mips, wrap))
+				run_and_cmp(t, m, W, H, qp, qsp, im_rgba, fmt.tprintf("rgba8_%s_mips%v_%v", mc.name, mips, wrap))
 				im_gray := mk_gray8(mips, wrap, int(mc.name[0]) & 3, extremes[:], &seed)
-				run_and_cmp(t, m, W, H, {buffers = {qwords}, channel_images = {im_gray}}, fmt.tprintf("gray8_%s_mips%v_%v", mc.name, mips, wrap))
+				run_and_cmp(t, m, W, H, qp, qsp, im_gray, fmt.tprintf("gray8_%s_mips%v_%v", mc.name, mips, wrap))
 			}
 		}
 	}
 
 	// Layered sampler2DArray RGBA8 & Gray8 with mip chain (exercises Clamp+FMA+layers and Repeat).
 	{
-		arr_src := fmt.tprintf("#version 310 es\nprecision highp float;\nreadonly buffer Q {{ vec4 q[]; }};\nuniform sampler2DArray s;\nout vec4 o;\nvoid main() {{\n    ivec2 p = ivec2(gl_FragCoord.xy);\n    vec4 c = q[p.y * %d + p.x];\n    o = textureLod(s, vec3(c.xy, c.w), c.z);\n}}", W)
+		arr_src := fmt.tprintf("#version 310 es\nprecision highp float;\npush P {{\n    readonly vec4* q;\n    texture2DArray s;\n    sampler smp;\n}} p;\nout vec4 o;\nvoid main() {{\n    ivec2 px = ivec2(gl_FragCoord.xy);\n    vec4 c = p.q[px.y * %d + px.x];\n    o = textureLod(p.s, p.smp, vec3(c.xy, c.w), c.z);\n}}", W)
 		am, aerrs, aok := compile(arr_src, {profile = .Glsl, stage = .Fragment})
 		defer destroy(am)
 		if testing.expectf(t, aok, "arr: %s", format_errors(aerrs, context.temp_allocator)) {
 			for wrap in ([2][2]Channel_Wrap{{.Clamp, .Clamp}, {.Repeat, .Repeat}}) {
 				im := mk_rgba8(true, wrap, 3, extremes[:], &seed)
-				run_and_cmp(t, am, W, H, {buffers = {qwords}, channel_images = {im}}, fmt.tprintf("rgba8_array_%v", wrap))
+				run_and_cmp(t, am, W, H, qp, qsp, im, fmt.tprintf("rgba8_array_%v", wrap))
 			}
 		}
 	}
 
 	// 2. F32x4 / F32x2 / F32x1 1-level Clamp Linear (`bilinear_sub`) whole-texel path + partial comp_mask.
 	for mc in masks {
-		src := fmt.tprintf("#version 310 es\nprecision highp float;\nreadonly buffer Q {{ vec4 q[]; }};\nuniform sampler2D s;\nout vec4 o;\nvoid main() {{\n    ivec2 p = ivec2(gl_FragCoord.xy);\n    vec4 c = q[p.y * %d + p.x];\n    vec4 t = textureLod(s, c.xy, 0.0);\n    o = %s;\n}}", W, mc.swiz)
+		src := fmt.tprintf("#version 310 es\nprecision highp float;\npush P {{\n    readonly vec4* q;\n    texture2D s;\n    sampler smp;\n}} p;\nout vec4 o;\nvoid main() {{\n    ivec2 px = ivec2(gl_FragCoord.xy);\n    vec4 c = p.q[px.y * %d + px.x];\n    vec4 t = textureLod(p.s, p.smp, c.xy, 0.0);\n    o = %s;\n}}", W, mc.swiz)
 		m, errs, ok := compile(src, {profile = .Glsl, stage = .Fragment})
 		defer destroy(m)
 		if !testing.expectf(t, ok, "f32_%s: %s", mc.name, format_errors(errs, context.temp_allocator)) {
@@ -6886,7 +6670,7 @@ test_bound_channel_fast_routes :: proc(t: ^testing.T) {
 				im.data[7] = 1234.5
 				im.data[11] = -99.25
 			}
-			run_and_cmp(t, m, W, H, {buffers = {qwords}, channel_images = {im}}, fmt.tprintf("f32x%d_%s", comps, mc.name))
+			run_and_cmp(t, m, W, H, qp, qsp, im, fmt.tprintf("f32x%d_%s", comps, mc.name))
 		}
 	}
 }
@@ -6900,18 +6684,22 @@ test_bound_channel_fast_routes :: proc(t: ^testing.T) {
 test_bound_channel_signaling_nan :: proc(t: ^testing.T) {
 	SRC :: `#version 310 es
 precision highp float;
-readonly buffer Q { vec4 q[]; };
-uniform sampler2D s;
+push P {
+    readonly vec4* q;
+    texture2D s;
+    sampler smp;
+} p;
 layout(location = 0) out vec4 o;
 void main() {
-    vec4 c = q[int(gl_FragCoord.x)];
-    o = textureLod(s, c.xy, c.z);
+    vec4 c = p.q[int(gl_FragCoord.x)];
+    o = textureLod(p.s, p.smp, c.xy, c.z);
 }`
 	m, errs, ok := compile(SRC, {profile = .Glsl, stage = .Fragment})
 	defer destroy(m)
 	if !testing.expectf(t, ok, "compile failed:\n%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
+	Nan_Push :: struct { q: u64, s: u32, smp: u32 }
 	// Quiet first, then signaling ones of both signs, at lod 0 and 0.3.
 	NANS :: [5]u32{0x7fc00000, 0x7f800001, 0xff800001, 0x7fbfffff, 0xffc00001}
 	for format in ([2]Channel_Format{.F32, .Rgba8}) {
@@ -6929,13 +6717,15 @@ void main() {
 								lod := f32(0.3) if i >= 5 else 0
 								e = {a, 0.43, lod, 0} if ax == 0 else {0.43, a, lod, 0}
 							}
+							qp, qsp := span_of(q[:])
+							npush := Nan_Push{q = qp, s = 0, smp = oplat_sampler_index(im.filter, im.wrap)}
 							for jit in ([2]bool{true, false}) {
 								out := make([][4]f32, 10, context.temp_allocator)
-								opts := Run_Options{channel_images = {im}, buffers = {slice.reinterpret([]u32, q[:])}}
+								opts := Run_Options{textures = {im}, samplers = OPLAT_SAMPLERS[:], spans = {qsp}}
 								if jit {
-									run_f32(&m.program, nil, 10, 1, out, temp_scratch(), opts)
+									run_f32(&m.program, mem.ptr_to_bytes(&npush), 10, 1, out, temp_scratch(), opts)
 								} else {
-									run_f32_interp(&m.program, nil, 10, 1, out, temp_scratch(), opts)
+									run_f32_interp(&m.program, mem.ptr_to_bytes(&npush), 10, 1, out, temp_scratch(), opts)
 								}
 								for i in 0 ..< 10 {
 									ref := out[i / 5 * 5]
@@ -6956,19 +6746,23 @@ void main() {
 test_bound_channel_floor_ties :: proc(t: ^testing.T) {
 	SRC :: `#version 310 es
 precision highp float;
-readonly buffer Q { vec4 q[]; };
-uniform sampler2D s;
+push P {
+    readonly vec4* q;
+    texture2D s;
+    sampler smp;
+} p;
 layout(location = 0) out vec4 o;
 void main() {
-    ivec2 p = ivec2(gl_FragCoord.xy);
-    vec4 c = q[p.y * 16 + p.x];
-    o = textureLod(s, c.xy, 0.0) + textureLod(s, c.zw, 0.0) * 1000.0;
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 c = p.q[px.y * 16 + px.x];
+    o = textureLod(p.s, p.smp, c.xy, 0.0) + textureLod(p.s, p.smp, c.zw, 0.0) * 1000.0;
 }`
 	m, errs, ok := compile(SRC, {profile = .Glsl, stage = .Fragment})
 	defer destroy(m)
 	if !testing.expectf(t, ok, "compile failed:\n%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
+	Floor_Push :: struct { q: u64, s: u32, smp: u32 }
 	// With FMA (where the CPU has it) and without: the JIT's two exact
 	// floors.
 	for fma in ([2]bool{true, false}) {
@@ -6988,18 +6782,26 @@ void main() {
 				bits := transmute(u32)u
 				e = {transmute(f32)(bits - u32(i % 3)), transmute(f32)(bits + u32(i % 2)), transmute(f32)(bits - 1), transmute(f32)(bits - 2)}
 			}
-			words := slice.reinterpret([]u32, q[:])
-			outs: [3][][4]f32
+			qp, qsp := span_of(q[:])
+			flpush := Floor_Push{q = qp, s = 0, smp = oplat_sampler_index(im.filter, im.wrap)}
+			outs: [2][][4]f32
 			for &o in outs {
 				o = make([][4]f32, 16 * 16, context.temp_allocator)
 			}
-			run_f32(&m.program, nil, 16, 16, outs[0], temp_scratch(), {channel_images = {im}, buffers = {words}})
-			run_f32_interp(&m.program, nil, 16, 16, outs[1], temp_scratch(), {channel_images = {im}, buffers = {words}})
-			run_f32_interp(&m.program, nil, 16, 16, outs[2], temp_scratch(), {sampler = ref_bound_sampler, user = &im, buffers = {words}})
-			a, b, c := slice.reinterpret([]u32, outs[0]), slice.reinterpret([]u32, outs[1]), slice.reinterpret([]u32, outs[2])
+			flopts := Run_Options{textures = {im}, samplers = OPLAT_SAMPLERS[:], spans = {qsp}}
+			run_f32(&m.program, mem.ptr_to_bytes(&flpush), 16, 16, outs[0], temp_scratch(), flopts)
+			run_f32_interp(&m.program, mem.ptr_to_bytes(&flpush), 16, 16, outs[1], temp_scratch(), flopts)
+			a, b := slice.reinterpret([]u32, outs[0]), slice.reinterpret([]u32, outs[1])
 			for i in 0 ..< len(a) {
-				if a[i] != b[i] || b[i] != c[i] {
-					testing.expectf(t, false, "fma %v n %d %v %v word %d: jit %08x vm %08x callback %08x", fma, n, format, filter, i, a[i], b[i], c[i])
+				if a[i] != b[i] {
+					testing.expectf(t, false, "fma %v n %d %v %v word %d: jit %08x vm %08x", fma, n, format, filter, i, a[i], b[i])
+					break
+				}
+			}
+			for e, pix in q {
+				want := canon_v4(ref_bound_sample(&im, e.x, e.y, 0) + ref_bound_sample(&im, e.z, e.w, 0) * 1000.0)
+				if transmute([4]u32)outs[1][pix] != transmute([4]u32)want {
+					testing.expectf(t, false, "fma %v n %d %v %v pix %d: vm %v rule %v", fma, n, format, filter, pix, outs[1][pix], want)
 					break
 				}
 			}
@@ -7053,27 +6855,7 @@ void main() {
 		return
 	}
 
-	Call_Tracker :: struct {
-		calls: [SAMPLER_COUNT]int,
-		sink:  [16][4]f32,
-	}
-	mix_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		tr := (^Call_Tracker)(user)
-		if channel >= 0 && channel < SAMPLER_COUNT {
-			tr.calls[channel] += 1
-		}
-		// Exercise caller-saved XMM/YMM registers across the host callback boundary.
-		base := [4]f32{uv.x, uv.y, lod, f32(channel)}
-		r0 := base * 1.1; r1 := base * 1.2; r2 := base * 1.3; r3 := base * 1.4
-		r4 := base * 1.5; r5 := base * 1.6; r6 := base * 1.7; r7 := base * 1.8
-		r8 := base * 1.9; r9 := base * 2.0; r10 := base * 2.1; r11 := base * 2.2
-		r12 := base * 2.3; r13 := base * 2.4; r14 := base * 2.5; r15 := base * 2.6
-		tr.sink = {r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15}
-		return base
-	}
-
-	mblock := make([]u8, max(mm.block_size, 16), context.temp_allocator)
-	msizes := [4][3]i32{{2, 2, 1}, {2, 2, 1}, {2, 2, 1}, {2, 2, 1}}
+	mblock := alloc_block(max(mm.block_size, 16))
 	mcimgs := [3]Channel_Image {
 		channel_image(r_img[:], 2, 2, .Nearest),
 		{data = r_img[:0], width = 2, height = 2, components = 1}, // non-nil empty slice -> unbound ch 1
@@ -7081,44 +6863,27 @@ void main() {
 		// ch 3 past slice length -> also unbound
 	}
 
-	// Test `run_targets` (JIT vs Interpreter) and verify callback call counts.
+	// Test `run_targets` (JIT vs Interpreter) with mixed bound and unbound channels.
 	tj0, tj1 := make([][4]f32, 16, context.temp_allocator), make([][4]f32, 16, context.temp_allocator)
 	tv0, tv1 := make([][4]f32, 16, context.temp_allocator), make([][4]f32, 16, context.temp_allocator)
-	tr_jit, tr_vm: Call_Tracker
-	mopts_jit := Run_Options{sampler = mix_cb, user = &tr_jit, channel_sizes = msizes[:], channel_images = mcimgs[:]}
-	mopts_vm := Run_Options{sampler = mix_cb, user = &tr_vm, channel_sizes = msizes[:], channel_images = mcimgs[:]}
 
-	run_targets(&mm.program, mblock, 4, 4, {tj0, tj1}, temp_scratch(), mopts_jit)
-	{
-		sb, si := mm.program.jit_body, mm.program.jit_init
-		mm.program.jit_body, mm.program.jit_init = nil, nil
-		run_targets(&mm.program, mblock, 4, 4, {tv0, tv1}, temp_scratch(), mopts_vm)
-		mm.program.jit_body, mm.program.jit_init = sb, si
-	}
-	testing.expect_value(t, tr_jit.calls[0], 0)
-	testing.expect_value(t, tr_jit.calls[2], 0)
-	testing.expect(t, tr_jit.calls[1] > 0 && tr_jit.calls[3] > 0)
-	testing.expect_value(t, tr_vm.calls[0], 0)
-	testing.expect_value(t, tr_vm.calls[2], 0)
-	testing.expect_value(t, tr_jit.calls[1], tr_vm.calls[1])
-	testing.expect_value(t, tr_jit.calls[3], tr_vm.calls[3])
+	run_targets_fixed(mm, mblock, 4, 4, {tj0, tj1}, mcimgs[:])
+	run_targets_interp_fixed(mm, mblock, 4, 4, {tv0, tv1}, mcimgs[:])
 	testing.expect(t, slice.equal(slice.reinterpret([]u32, tj0), slice.reinterpret([]u32, tv0)))
 	testing.expect(t, slice.equal(slice.reinterpret([]u32, tj1), slice.reinterpret([]u32, tv1)))
 
-	// Test `run` (RGBA8) and extra entries > SAMPLER_COUNT in channel_images.
+	// Test `run` (RGBA8) and extra entries > SAMPLER_COUNT in textures.
 	long_cimgs: [SAMPLER_COUNT + 2]Channel_Image
 	long_cimgs[0] = mcimgs[0]
 	long_cimgs[2] = mcimgs[2]
 	long_cimgs[SAMPLER_COUNT] = channel_image(r_img[:], 2, 2, .Nearest)
 	u8_jit := make([]u8, 4 * 4 * 4, context.temp_allocator)
 	u8_vm := make([]u8, 4 * 4 * 4, context.temp_allocator)
-	tr_u8: Call_Tracker
-	u8_opts := Run_Options{sampler = mix_cb, user = &tr_u8, channel_sizes = msizes[:], channel_images = long_cimgs[:]}
-	run(&mm.program, mblock, 4, 4, u8_jit, 16, temp_scratch(), u8_opts)
+	run_fixed(mm, mblock, 4, 4, u8_jit, 16, long_cimgs[:])
 	{
 		sb, si := mm.program.jit_body, mm.program.jit_init
 		mm.program.jit_body, mm.program.jit_init = nil, nil
-		run(&mm.program, mblock, 4, 4, u8_vm, 16, temp_scratch(), u8_opts)
+		run_fixed(mm, mblock, 4, 4, u8_vm, 16, long_cimgs[:])
 		mm.program.jit_body, mm.program.jit_init = sb, si
 	}
 	testing.expect(t, slice.equal(u8_jit, u8_vm))
@@ -7130,18 +6895,18 @@ void main() {
 	fj0, fj1 := make([][4]f32, 12, context.temp_allocator), make([][4]f32, 12, context.temp_allocator)
 	fv0, fv1 := make([][4]f32, 12, context.temp_allocator), make([][4]f32, 12, context.temp_allocator)
 	sh_j, sh_v := make([]Quad_Lanes, 3, context.temp_allocator), make([]Quad_Lanes, 3, context.temp_allocator)
-	run_fragment(&mm.program, mblock, fq, {fj0, fj1}, sh_j, temp_scratch(), u8_opts)
+	run_fragment_fixed(mm, mblock, fq, {fj0, fj1}, sh_j, temp_scratch(), long_cimgs[:])
 	{
 		sb, si := mm.program.jit_body, mm.program.jit_init
 		mm.program.jit_body, mm.program.jit_init = nil, nil
-		run_fragment(&mm.program, mblock, fq, {fv0, fv1}, sh_v, temp_scratch(), u8_opts)
+		run_fragment_fixed(mm, mblock, fq, {fv0, fv1}, sh_v, temp_scratch(), long_cimgs[:])
 		mm.program.jit_body, mm.program.jit_init = sb, si
 	}
 	testing.expect(t, slice.equal(sh_j, sh_v))
 	testing.expect(t, slice.equal(slice.reinterpret([]u32, fj0), slice.reinterpret([]u32, fv0)))
 	testing.expect(t, slice.equal(slice.reinterpret([]u32, fj1), slice.reinterpret([]u32, fv1)))
 
-	// Straight-line unbound texelFetch shaders so fallback uv (`b`) and lod (`c`) each live strictly in the BB cache.
+	// Straight-line unbound texelFetch shaders so uv (`b`) and lod (`c`) each live strictly in the BB cache.
 	for uf_src in ([?]string{
 		"#version 310 es\nprecision highp float;\nuniform sampler2D s;\nout vec4 o;\nvoid main() { ivec2 p = ivec2(gl_FragCoord.xy); o = texelFetch(s, p & 1, 0); }",
 		"#version 310 es\nprecision highp float;\nuniform sampler2D s;\nout vec4 o;\nvoid main() { o = texelFetch(s, ivec2(1, 0), int(gl_FragCoord.x)); }",
@@ -7152,10 +6917,8 @@ void main() {
 		if uf_ok {
 			uf_j := make([][4]f32, 4, context.temp_allocator)
 			uf_v := make([][4]f32, 4, context.temp_allocator)
-			uf_tr: Call_Tracker
-			uf_opts := Run_Options{sampler = mix_cb, user = &uf_tr, channel_sizes = msizes[:1]}
-			run_f32(&uf_m.program, nil, 2, 2, uf_j, temp_scratch(), uf_opts)
-			run_f32_interp(&uf_m.program, nil, 2, 2, uf_v, temp_scratch(), uf_opts)
+			run_f32_fixed(uf_m, nil, 2, 2, uf_j)
+			run_f32_interp_fixed(uf_m, nil, 2, 2, uf_v)
 			testing.expect(t, slice.equal(slice.reinterpret([]u32, uf_j), slice.reinterpret([]u32, uf_v)))
 		}
 	}
@@ -7175,13 +6938,9 @@ void main() {
 	if aok {
 		aj := make([][4]f32, 4, context.temp_allocator)
 		av := make([][4]f32, 4, context.temp_allocator)
-		atr: Call_Tracker
 		acimgs := [2]Channel_Image{channel_image(r_img[:], 2, 2, .Nearest), {}}
-		aopts := Run_Options{sampler = mix_cb, user = &atr, channel_images = acimgs[:]}
-		run_f32(&am.program, nil, 2, 2, aj, temp_scratch(), aopts)
-		run_f32_interp(&am.program, nil, 2, 2, av, temp_scratch(), aopts)
-		testing.expect_value(t, atr.calls[0], 0)
-		testing.expect(t, atr.calls[1] > 0)
+		run_f32_fixed(am, nil, 2, 2, aj, acimgs[:])
+		run_f32_interp_fixed(am, nil, 2, 2, av, acimgs[:])
 		testing.expect(t, slice.equal(slice.reinterpret([]u32, aj), slice.reinterpret([]u32, av)))
 	}
 
@@ -7207,15 +6966,13 @@ void main() {
 		VN :: 11
 		pj, pv_pos := make([][4]f32, VN, context.temp_allocator), make([][4]f32, VN, context.temp_allocator)
 		vj, vv := make([]f32, VN * vm.varying_floats, context.temp_allocator), make([]f32, VN * vm.varying_floats, context.temp_allocator)
-		vopts := Run_Options{
-			first_vertex   = 2,
-			channel_images = {channel_image(r_img[:], 2, 2, .Nearest), channel_image(rg_img[:], 2, 2, .Linear)},
-		}
-		run_vertex(&vm.program, nil, nil, VN, pj, vj, temp_scratch(), vopts)
+		vcimgs := [2]Channel_Image{channel_image(r_img[:], 2, 2, .Nearest), channel_image(rg_img[:], 2, 2, .Linear)}
+		vopts := Run_Options{first_vertex = 2}
+		run_vertex_fixed(vm, nil, VN, pj, vj, temp_scratch(), vcimgs[:], vopts)
 		{
 			sb, si := vm.program.jit_body, vm.program.jit_init
 			vm.program.jit_body, vm.program.jit_init = nil, nil
-			run_vertex(&vm.program, nil, nil, VN, pv_pos, vv, temp_scratch(), vopts)
+			run_vertex_fixed(vm, nil, VN, pv_pos, vv, temp_scratch(), vcimgs[:], vopts)
 			vm.program.jit_body, vm.program.jit_init = sb, si
 		}
 		testing.expect(t, slice.equal(slice.reinterpret([]u32, pj), slice.reinterpret([]u32, pv_pos)))
@@ -7227,53 +6984,67 @@ void main() {
 	// 4. `run_compute` sampling bound r32f, rg32f, rgba32f and an unbound channel.
 	cs_src := `#version 310 es
 layout(local_size_x = 8, local_size_y = 2) in;
-uniform sampler2D s0;
-uniform sampler2D s1;
-uniform sampler2D s2;
-uniform sampler2D s3;
-layout(std430) writeonly buffer Out { vec4 v[]; } outBuf;
+push P {
+    writeonly vec4* v;
+    texture2D s0;
+    texture2D s1;
+    texture2D s2;
+    texture2D s3;
+    sampler smp0;
+    sampler smp1;
+    sampler smp2;
+    sampler smp3;
+} p;
 void main() {
     uint i = gl_GlobalInvocationID.x;
     vec2 uv = vec2(float(i & 1u) * 0.5 + 0.25, 0.5);
-    vec4 a = textureLod(s0, uv, 0.0);
-    vec4 b = textureLod(s1, vec2(0.5, 0.5), 2.0);
-    vec4 c = textureGrad(s2, vec2(0.5, 0.5), vec2(0.1, 0.0), vec2(0.0, 0.1));
-    vec4 f = texelFetch(s2, ivec2(int(i) - 1, 1), 0);
-    vec4 u = textureLod(s3, uv, 1.0);
-    ivec2 sz = textureSize(s2, 0);
-    outBuf.v[i] = a + b + c + f + u + vec4(vec2(sz), 0.0, 0.0);
+    vec4 a = textureLod(p.s0, p.smp0, uv, 0.0);
+    vec4 b = textureLod(p.s1, p.smp1, vec2(0.5, 0.5), 2.0);
+    vec4 c = textureGrad(p.s2, p.smp2, vec2(0.5, 0.5), vec2(0.1, 0.0), vec2(0.0, 0.1));
+    vec4 f = texelFetch(p.s2, ivec2(int(i) - 1, 1), 0);
+    vec4 u = textureLod(p.s3, p.smp3, uv, 1.0);
+    ivec2 sz = textureSize(p.s2, 0);
+    p.v[i] = a + b + c + f + u + vec4(vec2(sz), 0.0, 0.0);
 }`
 	cm, cerrs, cok := compile(cs_src, {profile = .Glsl, stage = .Compute})
 	defer destroy(cm)
 	testing.expectf(t, cok, "cs compile failed:\n%s", format_errors(cerrs, context.temp_allocator))
 	if cok {
 		words := make([]u32, 16 * 4, context.temp_allocator)
-		ctr: Call_Tracker
-		copts := Run_Options {
-			sampler = mix_cb,
-			user    = &ctr,
-			buffers = {words},
-			channel_images = {
-				channel_image(r_img[:], 2, 2, .Nearest),
-				channel_image(rg_img[:], 2, 2, .Linear),
-				channel_image(rgba_img[:], 2, 2, .Linear),
-			},
+		wp, wsp := span_of(words)
+		Mix_Cs_Push :: struct {
+			v: u64,
+			s0, s1, s2, s3: u32,
+			smp0, smp1, smp2, smp3: u32,
 		}
-		run_compute(&cm.program, nil, {2, 1, 1}, temp_scratch(), copts)
-		testing.expect_value(t, ctr.calls[0], 0)
-		testing.expect_value(t, ctr.calls[1], 0)
-		testing.expect_value(t, ctr.calls[2], 0)
-		testing.expect_value(t, ctr.calls[3], 32)
+		texs := [3]Channel_Image{
+			channel_image(r_img[:], 2, 2, .Nearest),
+			channel_image(rg_img[:], 2, 2, .Linear),
+			channel_image(rgba_img[:], 2, 2, .Linear),
+		}
+		cpush := Mix_Cs_Push{
+			v = wp, s0 = 0, s1 = 1, s2 = 2, s3 = 3,
+			smp0 = oplat_sampler_index(.Nearest, {.Clamp, .Clamp}),
+			smp1 = oplat_sampler_index(.Linear, {.Clamp, .Clamp}),
+			smp2 = oplat_sampler_index(.Linear, {.Clamp, .Clamp}),
+			smp3 = 0,
+		}
+		copts := Run_Options {
+			spans    = {wsp},
+			textures = texs[:],
+			samplers = OPLAT_SAMPLERS[:],
+		}
+		run_compute(&cm.program, mem.ptr_to_bytes(&cpush), {2, 1, 1}, temp_scratch(), copts)
 		v4 := slice.reinterpret([][4]f32, words)
 		// At i = 0: uv = (0.25, 0.5):
 		// s0 Nearest(0.25*2=0.5->0, 0.5*2=1.0->1) -> (r_img[2], 0, 0, 1) = (2.0, 0, 0, 1)
 		// s1 Linear(0.5, 0.5) -> average of all 4 rg_img texels, b=0, a=1
 		// s2 Linear(0.5, 0.5) -> average of all 4 rgba_img texels
 		// f = texelFetch(s2, (-1, 1), 0) -> (0, 0, 0, 0)
-		// u = (0.25, 0.5, 1.0, 3.0)
+		// u (unbound s3) -> (0, 0, 0, 0)
 		avg_rg := (rg_img[0] + rg_img[1] + rg_img[2] + rg_img[3]) * 0.25
 		avg_rgba := (rgba_img[0] + rgba_img[1] + rgba_img[2] + rgba_img[3]) * 0.25
-		want0 := [4]f32{2.0, 0, 0, 1} + [4]f32{avg_rg.x, avg_rg.y, 0, 1} + avg_rgba + [4]f32{0.25, 0.5, 1.0, 3.0} + [4]f32{2, 2, 0, 0}
+		want0 := [4]f32{2.0, 0, 0, 1} + [4]f32{avg_rg.x, avg_rg.y, 0, 1} + avg_rgba + [4]f32{2, 2, 0, 0}
 		for k in 0 ..< 4 {
 			testing.expectf(t, abs(v4[0][k] - want0[k]) <= 1e-6, "compute lane 0[%d]: got %v, want %v", k, v4[0][k], want0[k])
 		}
@@ -7293,17 +7064,17 @@ void main() {
 		if gok {
 			GW, GH :: 6, 4
 			buf_a := make([][4]f32, GW * GH, context.temp_allocator)
-			blk_a := make([]u8, g.passes[0].module.block_size, context.temp_allocator)
+			blk_a := alloc_block(g.passes[0].module.block_size)
 			write_builtins(blk_a, {resolution = {GW, GH, 1}})
-			run_f32(&g.passes[0].module.program, blk_a, GW, GH, buf_a, temp_scratch())
+			run_f32_fixed(g.passes[0].module, blk_a, GW, GH, buf_a)
 
-			blk_i := make([]u8, g.passes[1].module.block_size, context.temp_allocator)
+			blk_i := alloc_block(g.passes[1].module.block_size)
 			write_builtins(blk_i, {resolution = {GW, GH, 1}})
 			img_j := make([][4]f32, GW * GH, context.temp_allocator)
 			img_v := make([][4]f32, GW * GH, context.temp_allocator)
-			iopts := Run_Options{channel_images = {channel_image(buf_a, GW, GH, .Linear)}}
-			run_f32(&g.passes[1].module.program, blk_i, GW, GH, img_j, temp_scratch(), iopts)
-			run_f32_interp(&g.passes[1].module.program, blk_i, GW, GH, img_v, temp_scratch(), iopts)
+			itexs := [1]Channel_Image{channel_image(buf_a, GW, GH, .Linear)}
+			run_f32_fixed(g.passes[1].module, blk_i, GW, GH, img_j, itexs[:])
+			run_f32_interp_fixed(g.passes[1].module, blk_i, GW, GH, img_v, itexs[:])
 			testing.expect(t, slice.equal(slice.reinterpret([]u32, img_j), slice.reinterpret([]u32, img_v)))
 			testing.expect_value(t, img_j[0], [4]f32{0.5 / 1.0, 0, 1, 1})
 		}
@@ -7331,8 +7102,8 @@ void main() {
 				}
 				bc_j := make([][4]f32, 64 * 36, context.temp_allocator)
 				bc_v := make([][4]f32, 64 * 36, context.temp_allocator)
-				run_f32(&bcm.program, nil, 64, 36, bc_j, temp_scratch(), {channel_images = bc_cimgs[:]})
-				run_f32_interp(&bcm.program, nil, 64, 36, bc_v, temp_scratch(), {channel_images = bc_cimgs[:]})
+				run_f32_fixed(bcm, nil, 64, 36, bc_j, bc_cimgs[:])
+				run_f32_interp_fixed(bcm, nil, 64, 36, bc_v, bc_cimgs[:])
 				testing.expect(t, slice.equal(slice.reinterpret([]u32, bc_j), slice.reinterpret([]u32, bc_v)))
 			}
 		}
@@ -7354,7 +7125,7 @@ test_channel_image_ensure_array :: proc(t: ^testing.T) {
 	im := channel_image(px[:], 1, 1)
 	im.layers = 2
 	testing.expect_assert_message(t, "oksl: a Channel_Image with layers binds to a sampler2DArray channel")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {im}})
+	run_f32_fixed(m, nil, 0, 0, nil, {im})
 }
 
 @(test)
@@ -7362,7 +7133,7 @@ test_channel_image_ensure_comps_zero :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [4]f32{1, 2, 3, 4}
 	testing.expect_assert_message(t, "oksl: Channel_Image.components must be 1, 2 or 4")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{data = px[:], width = 1, height = 1, components = 0}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{data = px[:], width = 1, height = 1, components = 0}})
 }
 
 @(test)
@@ -7370,15 +7141,18 @@ test_channel_image_ensure_comps_three :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [4]f32{1, 2, 3, 4}
 	testing.expect_assert_message(t, "oksl: Channel_Image.components must be 1, 2 or 4")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{data = px[:], width = 1, height = 1, components = 3}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{data = px[:], width = 1, height = 1, components = 3}})
 }
 
 @(test)
 test_channel_image_ensure_filter :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [1]f32{1}
+	texs := [1]Channel_Image{{data = px[:], width = 1, height = 1, components = 1}}
+	smps := [1]Gpu_Sampler{{filter = Channel_Filter(5), wrap = {.Clamp, .Clamp}}}
+	push := [4]u32{0, 0, 0, 0}
 	testing.expect_assert_message(t, "oksl: invalid Channel_Image.filter")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{data = px[:], width = 1, height = 1, components = 1, filter = Channel_Filter(5)}}})
+	run_f32(&m.program, slice.to_bytes(push[:]), 0, 0, nil, temp_scratch(), {textures = texs[:], samplers = smps[:]})
 }
 
 @(test)
@@ -7386,7 +7160,7 @@ test_channel_image_ensure_width :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [1]f32{1}
 	testing.expect_assert_message(t, "oksl: Channel_Image dimensions out of range")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{data = px[:], width = 0, height = 1, components = 1}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{data = px[:], width = 0, height = 1, components = 1}})
 }
 
 @(test)
@@ -7394,7 +7168,7 @@ test_channel_image_ensure_height :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [1]f32{1}
 	testing.expect_assert_message(t, "oksl: Channel_Image dimensions out of range")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{data = px[:], width = 1, height = 0, components = 1}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{data = px[:], width = 1, height = 0, components = 1}})
 }
 
 @(test)
@@ -7402,7 +7176,7 @@ test_channel_image_ensure_px_overflow :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [1]f32{1}
 	testing.expect_assert_message(t, "oksl: Channel_Image dimensions out of range")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{data = px[:], width = 1 << 32, height = 1 << 32, components = 1}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{data = px[:], width = 1 << 32, height = 1 << 32, components = 1}})
 }
 
 @(test)
@@ -7410,7 +7184,7 @@ test_channel_image_ensure_need_overflow :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [1]f32{1}
 	testing.expect_assert_message(t, "oksl: Channel_Image dimensions out of range")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{data = px[:], width = 1 << 31, height = 1 << 31, components = 4}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{data = px[:], width = 1 << 31, height = 1 << 31, components = 4}})
 }
 
 @(test)
@@ -7418,7 +7192,7 @@ test_channel_image_ensure_max_i32 :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [1]f32{1}
 	testing.expect_assert_message(t, "oksl: Channel_Image dimensions out of range")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{data = px[:], width = 65536, height = 32768, components = 1}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{data = px[:], width = 65536, height = 32768, components = 1}})
 }
 
 // An F32 row of 2^31 bytes fits the 31-bit float index but not a row.
@@ -7427,7 +7201,7 @@ test_channel_image_ensure_f32_row :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [1]f32{1}
 	testing.expect_assert_message(t, "oksl: Channel_Image dimensions out of range")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{format = .F32, data = px[:], components = 1, width = 1 << 29, height = 1}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{format = .F32, data = px[:], components = 1, width = 1 << 29, height = 1}})
 }
 
 @(test)
@@ -7435,17 +7209,17 @@ test_channel_image_ensure_short :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [23]f32{}
 	testing.expect_assert_message(t, "oksl: Channel_Image texels are shorter than its rows")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {{data = px[:], width = 4, height = 3, components = 2}}})
+	run_f32_fixed(m, nil, 0, 0, nil, {{data = px[:], width = 4, height = 3, components = 2}})
 }
 
 @(test)
 test_channel_image_ensure_vertex :: proc(t: ^testing.T) {
-	m, _, ok := compile("#version 310 es\nvoid main() { gl_Position = vec4(0.0); }", {profile = .Glsl, stage = .Vertex})
+	m, _, ok := compile("#version 310 es\nuniform sampler2D s;\nvoid main() { gl_Position = textureLod(s, vec2(0.0), 0.0); }", {profile = .Glsl, stage = .Vertex})
 	testing.cleanup(t, proc(p: rawptr) { destroy((^Module)(p)) }, m)
 	testing.expect(t, ok)
 	px := [1]f32{1}
 	testing.expect_assert_message(t, "oksl: Channel_Image texels are shorter than its rows")
-	run_vertex(&m.program, nil, nil, 0, nil, nil, temp_scratch(), {channel_images = {{data = px[:], width = 2, height = 2, components = 1}}})
+	run_vertex_fixed(m, nil, 0, nil, nil, temp_scratch(), {{data = px[:], width = 2, height = 2, components = 1}})
 }
 
 @(test)
@@ -7453,26 +7227,26 @@ test_channel_image_ensure_fragment :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	px := [1]f32{1}
 	testing.expect_assert_message(t, "oksl: Channel_Image texels are shorter than its rows")
-	run_fragment(&m.program, nil, {}, nil, nil, temp_scratch(), {channel_images = {{data = px[:], width = 2, height = 2, components = 1}}})
+	run_fragment_fixed(m, nil, {}, nil, nil, temp_scratch(), {{data = px[:], width = 2, height = 2, components = 1}})
 }
 
 @(test)
 test_channel_image_ensure_compute :: proc(t: ^testing.T) {
-	m, _, ok := compile("#version 310 es\nlayout(local_size_x = 1) in;\nvoid main() {}", {profile = .Glsl, stage = .Compute})
+	m, _, ok := compile("#version 310 es\nlayout(local_size_x = 1) in;\nuniform sampler2D s;\nvoid main() { vec4 v = textureLod(s, vec2(0.0), 0.0); }", {profile = .Glsl, stage = .Compute})
 	testing.cleanup(t, proc(p: rawptr) { destroy((^Module)(p)) }, m)
 	testing.expect(t, ok)
 	px := [1]f32{1}
 	testing.expect_assert_message(t, "oksl: Channel_Image texels are shorter than its rows")
-	run_compute(&m.program, nil, {0, 1, 1}, temp_scratch(), {channel_images = {{data = px[:], width = 2, height = 2, components = 1}}})
+	fp: Fixed_Push
+	push, ro := fixed_push(&fp, m, nil, {{data = px[:], width = 2, height = 2, components = 1}})
+	run_compute(&m.program, push, {0, 1, 1}, temp_scratch(), ro)
 }
 
 @(test)
 test_texel_fetch_taps_and_eval :: proc(t: ^testing.T) {
-	// 1. Vertex shader with a tap, a texelFetch helper called twice, and side-effecting p and lod.
+	// 1. Vertex shader with texelFetch helper called twice, and side-effecting p and lod.
 	{
-		PRELUDE :: "in vec3 open0;\nout vec4 tap0;\n"
 		VS :: `#version 310 es
-in vec3 position;
 uniform sampler2D map;
 vec4 fetch(int i) {
     return texelFetch(map, ivec2(i, 0), 0);
@@ -7483,129 +7257,49 @@ void main() {
     float a = fetch(1).x;
     float b = fetch(3).x;
     float c = texelFetch(map, ivec2(idx_p++, 0), idx_l++).x;
-    gl_Position = vec4(a + position.x, b, float(idx_p * 100 + idx_l * 1000) + c, 1.0);
+    gl_Position = vec4(a + float(gl_VertexID), b, float(idx_p * 100 + idx_l * 1000) + c, 1.0);
 }`
-		m, errs, ok := compile(VS, {
-			profile = .Glsl,
-			stage   = .Vertex,
-			prelude = PRELUDE,
-			taps    = {{position = "tap0", attributes = {{"position", "open0"}}}},
-		})
+		m, errs, ok := compile(VS, {profile = .Glsl, stage = .Vertex})
 		defer destroy(m)
-		if testing.expectf(t, ok, "tap vs compile failed:\n%s", format_errors(errs, context.temp_allocator)) {
+		if testing.expectf(t, ok, "vs compile failed:\n%s", format_errors(errs, context.temp_allocator)) {
 			if have_spirv_val() {
-				expect_valid_spirv(t, "tap_texel_fetch", m.spirv)
+				expect_valid_spirv(t, "vs_texel_fetch", m.spirv)
 			}
-			testing.expect_value(t, strings.count(m.msl, "idx_p++"), 2)
-			testing.expect_value(t, strings.count(m.msl, "idx_l++"), 2)
+			testing.expect_value(t, strings.count(m.msl, "idx_p++"), 1)
+			testing.expect_value(t, strings.count(m.msl, "idx_l++"), 1)
 			testing.expect(t, strings.contains(m.msl, ".get_width(") && !strings.contains(m.msl, "float2(1.0f, -1.0f)"))
 
 			tex := [4]f32{10, 20, 30, 40}
-			Tap_Map :: struct {
-				tex:   [4]f32,
-				calls: int,
-			}
-			tap_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-				tm := (^Tap_Map)(user)
-				tm.calls += 1
-				x := clamp(int(math.floor(uv.x * 4.0)), 0, 3)
-				return {tm.tex[x], 0, 0, 1}
-			}
-			tm := Tap_Map{tex = tex}
-			sizes := [1][3]i32{{4, 1, 1}}
-			tap_off := 0
-			for o in m.stage_outputs {
-				if o.name == "tap0" {
-					tap_off = o.offset
+			texs := [1]Channel_Image{channel_image(tex[:], 4, 1, .Nearest)}
+			for interp in ([2]bool{false, true}) {
+				sb, si := m.program.jit_body, m.program.jit_init
+				if interp {
+					m.program.jit_body, m.program.jit_init = nil, nil
 				}
-			}
-
-			// Distinct attribute twin: position.x = 1.0, open0.x = 1.5.
-			pos_attr := [1][3]f32{{1.0, 0, 0}}
-			open_attr := [1][3]f32{{1.5, 0, 0}}
-			attrs: [8]Attribute
-			for a in m.stage_inputs {
-				ptr := &open_attr[0] if a.name == "open0" else &pos_attr[0]
-				attrs[a.location] = {ptr, size_of([3]f32), .Float3}
-			}
-			opts_list := [2]Run_Options {
-				{channel_images = {channel_image(tex[:], 4, 1, .Nearest)}},
-				{sampler = tap_cb, user = &tm, channel_sizes = sizes[:]},
-			}
-			for ropts, mode in opts_list {
-				for interp in ([2]bool{false, true}) {
-					sb, si := m.program.jit_body, m.program.jit_init
-					if interp {
-						m.program.jit_body, m.program.jit_init = nil, nil
-					}
-					tm.calls = 0
-					gp: [1][4]f32
-					vary := make([]f32, m.varying_floats, context.temp_allocator)
-					run_vertex(&m.program, nil, attrs[:], 1, gp[:], vary, temp_scratch(), ropts)
-					m.program.jit_body, m.program.jit_init = sb, si
-					got_tap := [4]f32{vary[tap_off], vary[tap_off + 1], vary[tap_off + 2], vary[tap_off + 3]}
-					testing.expectf(t, gp[0] == {21.0, 40.0, 1110.0, 1.0}, "mode=%d interp=%v gl_Position=%v", mode, interp, gp[0])
-					testing.expectf(t, got_tap == {21.5, 40.0, 1110.0, 1.0}, "mode=%d interp=%v tap0=%v", mode, interp, got_tap)
-					testing.expect_value(t, tm.calls, 0 if mode == 0 else 6)
-				}
-			}
-
-			// Identical attribute twin across LANES + 3 vertices: tap0 == gl_Position bit-for-bit.
-			VN :: LANES + 3
-			vpos: [VN][3]f32
-			for &v, i in vpos {
-				v = {f32(i) * 0.5 - 2.0, 0, 0}
-			}
-			for a in m.stage_inputs {
-				attrs[a.location] = {&vpos[0], size_of([3]f32), .Float3}
-			}
-			for ropts in opts_list {
-				for interp in ([2]bool{false, true}) {
-					sb, si := m.program.jit_body, m.program.jit_init
-					if interp {
-						m.program.jit_body, m.program.jit_init = nil, nil
-					}
-					gp: [VN][4]f32
-					vary := make([]f32, VN * m.varying_floats, context.temp_allocator)
-					run_vertex(&m.program, nil, attrs[:], VN, gp[:], vary, temp_scratch(), ropts)
-					m.program.jit_body, m.program.jit_init = sb, si
-					for i in 0 ..< VN {
-						r := vary[i * m.varying_floats + tap_off:]
-						testing.expect_value(t, [4]f32{r[0], r[1], r[2], r[3]}, gp[i])
-					}
-				}
+				gp: [1][4]f32
+				run_vertex_fixed(m, nil, 1, gp[:], nil, temp_scratch(), texs[:])
+				m.program.jit_body, m.program.jit_init = sb, si
+				testing.expectf(t, gp[0] == {20.0, 40.0, 1110.0, 1.0}, "interp=%v gl_Position=%v", interp, gp[0])
 			}
 		}
 	}
 
-	// 2. Buffer-backed p and lod (trim_buffer_loads), unsigned vs signed lod, mip size, nil sampler/sizes,
+	// 2. Buffer-backed p and lod (trim_buffer_loads), unsigned vs signed lod, mip size,
 	//    masked quads/lanes, channel 15, and ternary short-circuiting (can_select_expr).
 	{
-		Rec :: struct {
-			calls: int,
-			uv:    [2]f32,
-			lods:  [2]f32,
-		}
-		rec_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-			r := (^Rec)(user)
-			idx := min(r.calls, 1)
-			r.uv = uv
-			r.lods[idx] = lod
-			r.calls += 1
-			return {uv.x, uv.y, f32(channel), lod * 0 + 1}
-		}
-
 		FS_BUF :: `#version 310 es
 precision highp float;
-layout(std430) readonly buffer B { ivec4 w[]; } b;
-layout(std430) readonly buffer U { uvec4 w[]; } ub;
-uniform sampler2D s;
+push P {
+    readonly ivec4* b;
+    readonly uvec4* ub;
+    texture2D s;
+} p;
 out vec4 o;
 void main() {
-    vec4 skip = false ? texelFetch(s, ivec2(0), 0) : vec4(7.0);
+    vec4 skip = false ? texelFetch(p.s, ivec2(0), 0) : vec4(7.0);
     if (gl_FragCoord.x < 2.0 && gl_FragCoord.y < 2.0) {
-        vec4 u = texelFetch(s, b.w[0].xy, ub.w[0].x);
-        vec4 sgn = texelFetch(s, b.w[0].xy, b.w[1].x);
+        vec4 u = texelFetch(p.s, p.b[0].xy, p.ub[0].x);
+        vec4 sgn = texelFetch(p.s, p.b[0].xy, p.b[1].x);
         o = u + sgn + skip;
     } else {
         o = skip;
@@ -7617,149 +7311,141 @@ void main() {
 			if have_spirv_val() {
 				expect_valid_spirv(t, "fs_buf_texel_fetch", fm.spirv)
 			}
-			// b.w[0].xy = (1, 1), ub.w[0].x = 1u, b.w[1].x = 0: texel (1, 1) of
+			// p.b[0].xy = (1, 1), p.ub[0].x = 1u, p.b[1].x = 0: texel (1, 1) of
 			// the 4x2 level 1 and of the 8x4 level 0.
+			im := make_test_image(.F32, 4, 8, 4, true, 3)
 			b_words := [8]u32{1, 1, 99, 99, 0, 99, 99, 99}
 			u_words := [4]u32{1, 99, 99, 99}
-			sizes := [1][3]i32{{8, 4, 1}}
+			bp, bsp := span_of(b_words[:])
+			up, usp := span_of(u_words[:])
+			Fs_Push :: struct { b, ub: u64, s: u32 }
+			fpush := Fs_Push{b = bp, ub = up, s = 0}
 			for interp in ([2]bool{false, true}) {
-				run_rec :: proc(fm: ^Module, interp: bool, w, h: int, out: [][4]f32, opts: Run_Options) {
+				run_rec :: proc(fm: ^Module, fpush: ^Fs_Push, interp: bool, w, h: int, out: [][4]f32, opts: Run_Options) {
 					if interp {
-						run_f32_interp(&fm.program, nil, w, h, out, temp_scratch(), opts)
+						run_f32_interp(&fm.program, mem.ptr_to_bytes(fpush), w, h, out, temp_scratch(), opts)
 					} else {
-						run_f32(&fm.program, nil, w, h, out, temp_scratch(), opts)
+						run_f32(&fm.program, mem.ptr_to_bytes(fpush), w, h, out, temp_scratch(), opts)
 					}
 				}
-				rec: Rec
 				out := make([][4]f32, 4 * 4, context.temp_allocator)
-				run_rec(fm, interp, 4, 4, out, {sampler = rec_cb, user = &rec, channel_sizes = sizes[:], buffers = {b_words[:], u_words[:]}})
-				// 4x4 target with x < 2 && y < 2: only top-left quad active (4 lanes * 2 fetches = 8 calls),
-				// top-right quad idle within the same 8-lane batch (0 calls), bottom quads idle, and `?:` skipped.
-				testing.expect_value(t, rec.calls, 8)
-				testing.expect_value(t, rec.lods, [2]f32{1, 0})
-				testing.expect_value(t, rec.uv, [2]f32{1.5 / 8, 1.5 / 4})
-				testing.expect_value(t, out[0], [4]f32{1.5 / 4 + 1.5 / 8 + 7, 1.5 / 2 + 1.5 / 4 + 7, 7, 9})
+				run_rec(fm, &fpush, interp, 4, 4, out, {textures = {im}, spans = {bsp, usp}})
+				want1 := ref_bound_fetch_texel(&im, 1, 1, 1)
+				want0 := ref_bound_fetch_texel(&im, 1, 1, 0)
+				testing.expect_value(t, out[0], want1 + want0 + [4]f32{7, 7, 7, 7})
 				testing.expect_value(t, out[2], [4]f32{7, 7, 7, 7})
 
-				// Nil sampler writes 0 on fetched lanes.
+				// Unbound texture writes 0 on fetched lanes.
 				out_nil := make([][4]f32, 4, context.temp_allocator)
-				run_rec(fm, interp, 2, 1, out_nil, {buffers = {b_words[:], u_words[:]}})
+				run_rec(fm, &fpush, interp, 2, 1, out_nil, {spans = {bsp, usp}})
 				testing.expect_value(t, out_nil[0], [4]f32{7, 7, 7, 7})
 
-				// Out of range, no call and 0: a uint lod of 2^32 - 1 and an
-				// int one of -1 (the same bits), 4 and 2^31 past the 8x4
-				// chain's 4 levels; texel (1, 2) at the 4x2 level 1, (1, 0)
-				// at the 1x1 level 3 (the chain's last), texel (8, 0) and
-				// (-1, 0) at level 0; any texel without channel_sizes.
-				Range_Case :: struct {
-					x, y, lod: u32,
-					sizes:     [][3]i32,
-				}
-				none := [1][3]i32{}
+				// Out of range reads 0: uint lod 2^32 - 1 and int -1, 4, 2^31 past the
+				// 8x4 chain's 4 levels; texel (1, 2) at 4x2 level 1, (1, 0) at 1x1 level 3,
+				// texel (8, 0) and (-1, 0) at level 0.
+				Range_Case :: struct { x, y, lod: u32 }
 				cases := [?]Range_Case {
-					{1, 1, 0xffffffff, sizes[:]}, {1, 1, 4, sizes[:]}, {1, 1, 1 << 31, sizes[:]}, {1, 2, 1, sizes[:]},
-					{1, 0, 3, sizes[:]}, {8, 0, 0, sizes[:]}, {0xffffffff, 0, 0, sizes[:]}, {0, 0, 0, nil}, {0, 0, 0, none[:]},
+					{1, 1, 0xffffffff}, {1, 1, 4}, {1, 1, 1 << 31}, {1, 2, 1},
+					{1, 0, 3}, {8, 0, 0}, {0xffffffff, 0, 0},
 				}
 				for c in cases {
 					rb := [8]u32{c.x, c.y, 0, 0, c.lod, 0, 0, 0}
 					ru := [4]u32{c.lod, 0, 0, 0}
-					rec_out: Rec
+					rbp, rbsp := span_of(rb[:])
+					rup, rusp := span_of(ru[:])
+					rpush := Fs_Push{b = rbp, ub = rup, s = 0}
 					out_r := make([][4]f32, 1, context.temp_allocator)
-					run_rec(fm, interp, 1, 1, out_r, {sampler = rec_cb, user = &rec_out, channel_sizes = c.sizes, buffers = {rb[:], ru[:]}})
-					testing.expectf(t, rec_out.calls == 0 && out_r[0] == {7, 7, 7, 7}, "interp=%v %v: %d calls, %v", interp, c, rec_out.calls, out_r[0])
+					run_rec(fm, &rpush, interp, 1, 1, out_r, {textures = {im}, spans = {rbsp, rusp}})
+					testing.expectf(t, out_r[0] == {7, 7, 7, 7}, "interp=%v %v: %v", interp, c, out_r[0])
 				}
 
-				// In range at each level of the 8x4 chain (8x4, 4x2, 2x1, 1x1)
-				// and of 4x8's, the centre of its last texel (the quad's
-				// four lanes, twice).
-				for fsz in ([2][3]i32{{8, 4, 1}, {4, 8, 1}}) {
-					for l in u32(0) ..< 4 {
-						lw, lh := max(u32(fsz.x) >> l, 1), max(u32(fsz.y) >> l, 1)
-						rb := [8]u32{lw - 1, lh - 1, 0, 0, l, 0, 0, 0}
-						ru := [4]u32{l, 0, 0, 0}
-						sz := [1][3]i32{fsz}
-						rec_in: Rec
-						out_i := make([][4]f32, 1, context.temp_allocator)
-						run_rec(fm, interp, 1, 1, out_i, {sampler = rec_cb, user = &rec_in, channel_sizes = sz[:], buffers = {rb[:], ru[:]}})
-						want := [2]f32{(f32(lw) - 0.5) / f32(lw), (f32(lh) - 0.5) / f32(lh)}
-						testing.expectf(t, rec_in.calls == 8 && rec_in.uv == want && rec_in.lods == {f32(l), f32(l)}, "interp=%v %v level %d: %v", interp, fsz, l, rec_in)
-					}
+				// In range at each level of the 8x4 chain (8x4, 4x2, 2x1, 1x1).
+				for l in u32(0) ..< 4 {
+					lw, lh := max(u32(8) >> l, 1), max(u32(4) >> l, 1)
+					rb := [8]u32{lw - 1, lh - 1, 0, 0, l, 0, 0, 0}
+					ru := [4]u32{l, 0, 0, 0}
+					rbp, rbsp := span_of(rb[:])
+					rup, rusp := span_of(ru[:])
+					rpush := Fs_Push{b = rbp, ub = rup, s = 0}
+					out_i := make([][4]f32, 1, context.temp_allocator)
+					run_rec(fm, &rpush, interp, 1, 1, out_i, {textures = {im}, spans = {rbsp, rusp}})
+					w_in := ref_bound_fetch_texel(&im, int(lw) - 1, int(lh) - 1, int(l))
+					testing.expectf(t, out_i[0] == w_in + w_in + [4]f32{7, 7, 7, 7}, "interp=%v level %d: %v", interp, l, out_i[0])
 				}
 			}
 		}
 
-		// Compute unbound texelFetch with masked lanes and unsigned/signed lod.
+		// Compute texelFetch with masked lanes and unsigned/signed lod.
 		CS_BUF :: `#version 310 es
 layout(local_size_x = 8) in;
-layout(std430) readonly buffer In { ivec4 w[]; } b;
-layout(std430) readonly buffer UIn { uvec4 w[]; } ub;
-layout(std430) writeonly buffer Out { vec4 v[]; } outBuf;
-uniform sampler2D s;
+push P {
+    readonly ivec4* b;
+    readonly uvec4* ub;
+    writeonly vec4* out_v;
+    texture2D s;
+} p;
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i < 3u) {
-        outBuf.v[i] = texelFetch(s, b.w[0].xy, ub.w[0].x) + texelFetch(s, b.w[0].xy, b.w[1].x);
+        p.out_v[i] = texelFetch(p.s, p.b[0].xy, p.ub[0].x) + texelFetch(p.s, p.b[0].xy, p.b[1].x);
     }
 }`
 		cm, cerrs, cok := compile(CS_BUF, {profile = .Glsl, stage = .Compute})
 		defer destroy(cm)
 		if testing.expectf(t, cok, "cs_buf failed:\n%s", format_errors(cerrs, context.temp_allocator)) {
 			// Texel (1, 2) at the uint lod 0, and at the int lod -1, out of range.
+			im := make_test_image(.F32, 4, 8, 4, false, 7)
 			b_words := [8]u32{1, 2, 0, 0, transmute(u32)i32(-1), 0, 0, 0}
 			u_words := [4]u32{0, 0, 0, 0}
 			out_w := make([]u32, 8 * 4, context.temp_allocator)
-			sizes := [1][3]i32{{8, 4, 1}}
+			bp, bsp := span_of(b_words[:])
+			up, usp := span_of(u_words[:])
+			op, osp := span_of(out_w)
+			Cs_Push :: struct { b, ub, out_v: u64, s: u32 }
+			cpush := Cs_Push{b = bp, ub = up, out_v = op, s = 0}
+			want := ref_bound_fetch_texel(&im, 1, 2, 0)
 			for interp in ([2]bool{false, true}) {
-				rec: Rec
-				opts := Run_Options {
-					sampler       = rec_cb,
-					user          = &rec,
-					channel_sizes = sizes[:],
-					buffers       = {b_words[:], u_words[:], out_w},
-				}
+				opts := Run_Options{textures = {im}, spans = {bsp, usp, osp}}
 				if interp {
-					cjit_interp(&cm.program, nil, {1, 1, 1}, opts)
+					cjit_interp(&cm.program, mem.ptr_to_bytes(&cpush), {1, 1, 1}, opts)
 				} else {
-					run_compute(&cm.program, nil, {1, 1, 1}, temp_scratch(), opts)
+					run_compute(&cm.program, mem.ptr_to_bytes(&cpush), {1, 1, 1}, temp_scratch(), opts)
 				}
-				testing.expect_value(t, rec.calls, 3)
-				testing.expect_value(t, rec.lods[0], 0)
-				testing.expect_value(t, rec.uv, [2]f32{1.5 / 8, 2.5 / 4})
 				for i in 0 ..< 8 {
 					v := slice.reinterpret([]f32, out_w[i * 4:][:4])
-					want := [4]f32{1.5 / 8, 2.5 / 4, 0, 1} if i < 3 else {}
-					testing.expectf(t, v[0] == want[0] && v[1] == want[1] && v[2] == want[2] && v[3] == want[3], "interp=%v lane %d: %v", interp, i, v)
+					w_lane := want if i < 3 else {}
+					testing.expectf(t, v[0] == w_lane[0] && v[1] == w_lane[1] && v[2] == w_lane[2] && v[3] == w_lane[3], "interp=%v lane %d: %v", interp, i, v)
 				}
 				slice.zero(out_w)
 			}
 		}
 
-		// Channel 15 (SAMPLER_COUNT - 1) boundary check.
-		CH15 :: `#version 310 es
+		// Channel 14 (fixed-rule 15-channel 128-byte push boundary check).
+		CH14 :: `#version 310 es
 precision highp float;
-uniform sampler2D s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15;
+uniform sampler2D s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14;
 out vec4 o;
 void main() {
     o = texelFetch(s0, ivec2(0), 0) + texelFetch(s1, ivec2(0), 0) + texelFetch(s2, ivec2(0), 0) + texelFetch(s3, ivec2(0), 0) +
         texelFetch(s4, ivec2(0), 0) + texelFetch(s5, ivec2(0), 0) + texelFetch(s6, ivec2(0), 0) + texelFetch(s7, ivec2(0), 0) +
         texelFetch(s8, ivec2(0), 0) + texelFetch(s9, ivec2(0), 0) + texelFetch(s10, ivec2(0), 0) + texelFetch(s11, ivec2(0), 0) +
-        texelFetch(s12, ivec2(0), 0) + texelFetch(s13, ivec2(0), 0) + texelFetch(s14, ivec2(0), 0) + texelFetch(s15, ivec2(0), 0);
+        texelFetch(s12, ivec2(0), 0) + texelFetch(s13, ivec2(0), 0) + texelFetch(s14, ivec2(0), 0);
 }`
-		m15, e15, ok15 := compile(CH15, {profile = .Glsl, stage = .Fragment})
-		defer destroy(m15)
-		if testing.expectf(t, ok15, "ch15 failed:\n%s", format_errors(e15, context.temp_allocator)) {
+		m14, e14, ok14 := compile(CH14, {profile = .Glsl, stage = .Fragment})
+		defer destroy(m14)
+		if testing.expectf(t, ok14, "ch14 failed:\n%s", format_errors(e14, context.temp_allocator)) {
 			px := [1]f32{3.0}
-			cimgs: [SAMPLER_COUNT]Channel_Image
+			cimgs: [15]Channel_Image
 			for &ci in cimgs {
 				ci = channel_image(px[:], 1, 1)
 			}
-			out15 := make([][4]f32, 1, context.temp_allocator)
-			run_f32(&m15.program, nil, 1, 1, out15, temp_scratch(), {channel_images = cimgs[:]})
-			testing.expect_value(t, out15[0], [4]f32{48, 0, 0, 16})
+			out14 := make([][4]f32, 1, context.temp_allocator)
+			run_f32_fixed(m14, nil, 1, 1, out14, cimgs[:])
+			testing.expect_value(t, out14[0], [4]f32{45, 0, 0, 15})
 		}
 	}
 
-	// 3. Shadertoy texelFetch: dynamic lod, side-effecting p and lod, flip_y from the level's height (channel_sizes', not iChannelResolution).
+	// 3. Shadertoy texelFetch: dynamic lod, side-effecting p and lod, flip_y from the level's height.
 	{
 		ST :: `void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     int idx_p = 1;
@@ -7773,7 +7459,7 @@ void main() {
 			if have_spirv_val() {
 				expect_valid_spirv(t, "st_texel_fetch", sm.spirv)
 			}
-			call := sm.msl[strings.index(sm.msl, "oksl_fetch_flip(ok_"):]
+			call := sm.msl[strings.index(sm.msl, "oksl_fetch_flip(tables.tex2d["):]
 			testing.expect(
 				t,
 				!strings.contains(call[:strings.index_byte(call, '\n')], "iChannelResolution") &&
@@ -7781,34 +7467,17 @@ void main() {
 				strings.count(sm.msl, "idx_p++") == 1 &&
 				strings.count(sm.msl, "idx_l++") == 1,
 			)
-			// iChannelResolution has no part in texelFetch (the channel's
-			// size is channel_sizes').
-			blk := make([]u8, sm.block_size, context.temp_allocator)
+			blk := alloc_block(sm.block_size)
 			write_builtins(blk, {resolution = {2, 1, 1}, channel_resolution = {0 = {7, 9, 1}}})
-
-			// The unbound callback receives texel (1, 1)'s centre, flipped, at
-			// its level: lod 0 of 5x4, ((1 + 0.5) / 5, 1 - (1 + 0.5) / 4) =
-			// (0.3, 0.625), and lod 1 of 2x2, (0.75, 0.25).
-			st_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-				return {uv.x, uv.y + lod * 10.0, 0, 1}
-			}
-			st_sizes := [1][3]i32{{5, 4, 1}}
-			oj := make([][4]f32, 2, context.temp_allocator)
-			ov := make([][4]f32, 2, context.temp_allocator)
-			run_f32(&sm.program, blk, 2, 1, oj, temp_scratch(), {sampler = st_cb, channel_sizes = st_sizes[:]})
-			run_f32_interp(&sm.program, blk, 2, 1, ov, temp_scratch(), {sampler = st_cb, channel_sizes = st_sizes[:]})
-			testing.expect(t, slice.equal(slice.reinterpret([]u32, oj), slice.reinterpret([]u32, ov)))
-			near(t, oj[0], {0.3, 0.625, 0.5, 0.25})
-			near(t, oj[1], {0.75, 10.25, 0.5, 0.5})
 
 			// Bound 5x4 image: Shadertoy flip_y maps p=(1, 1) to row (4 - 1 - 1) = 2, col 1 -> index 11.
 			st_img: [20]f32
 			st_img[2 * 5 + 1] = 9.5
 			bj := make([][4]f32, 2, context.temp_allocator)
 			bv := make([][4]f32, 2, context.temp_allocator)
-			bopts := Run_Options{channel_images = {channel_image(st_img[:], 5, 4)}}
-			run_f32(&sm.program, blk, 2, 1, bj, temp_scratch(), bopts)
-			run_f32_interp(&sm.program, blk, 2, 1, bv, temp_scratch(), bopts)
+			st_texs := [1]Channel_Image{channel_image(st_img[:], 5, 4)}
+			run_f32_fixed(sm, blk, 2, 1, bj, st_texs[:])
+			run_f32_interp_fixed(sm, blk, 2, 1, bv, st_texs[:])
 			testing.expect(t, slice.equal(slice.reinterpret([]u32, bj), slice.reinterpret([]u32, bv)))
 			near(t, bj[0], {9.5, 0.0, 0.5, 0.25})
 		}
@@ -7823,20 +7492,16 @@ test_scratch_reuse_clears_channel_images :: proc(t: ^testing.T) {
 	img_a := [2]f32{10, 10}
 	img_b := [3]f32{7, 7, 7}
 	empty_imgs := [1]Channel_Image{{}}
-	sizes := [1][3]i32{{5, 1, 1}}
-	cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		return {99, 0, 0, 1}
-	}
-	runs := [4]Run_Options {
-		{channel_images = {channel_image(img_a[:], 2, 1)}},
-		{sampler = cb, channel_sizes = sizes[:]},
-		{sampler = cb, channel_sizes = sizes[:], channel_images = empty_imgs[:]},
-		{channel_images = {channel_image(img_b[:], 3, 1)}},
+	runs := [4][]Channel_Image {
+		{channel_image(img_a[:], 2, 1)},
+		nil,
+		empty_imgs[:],
+		{channel_image(img_b[:], 3, 1)},
 	}
 	wants := [4][4]f32 {
 		{10, 2, 0, 1},
-		{99, 5, 0, 1},
-		{99, 5, 0, 1},
+		{0, 1, 0, 1},
+		{0, 1, 0, 1},
 		{7, 3, 0, 1},
 	}
 
@@ -7846,9 +7511,9 @@ test_scratch_reuse_clears_channel_images :: proc(t: ^testing.T) {
 		vm, verrs, vok := compile(VS, {profile = .Glsl, stage = .Vertex})
 		defer destroy(vm)
 		if testing.expectf(t, vok, "vs failed:\n%s", format_errors(verrs, context.temp_allocator)) {
-			for ropts, r in runs {
+			for texs, r in runs {
 				gp: [1][4]f32
-				run_vertex(&vm.program, nil, nil, 1, gp[:], nil, &scratch, ropts)
+				run_vertex_fixed(vm, nil, 1, gp[:], nil, &scratch, texs)
 				testing.expectf(t, gp[0] == wants[r], "run_vertex[%d]: got %v, want %v", r, gp[0], wants[r])
 			}
 		}
@@ -7862,16 +7527,18 @@ test_scratch_reuse_clears_channel_images :: proc(t: ^testing.T) {
 		if testing.expectf(t, fok, "fs failed:\n%s", format_errors(ferrs, context.temp_allocator)) {
 			origins := [1][2]i32{{0, 0}}
 			quads := Fragment_Quads{count = 1, origin = origins[:]}
-			for ropts, r in runs {
+			for texs, r in runs {
 				t0: [4][4]f32
 				targets := [1][][4]f32{t0[:]}
 				shaded: [1]Quad_Lanes
-				run_fragment(&fm.program, nil, quads, targets[:], shaded[:], &scratch, ropts)
+				run_fragment_fixed(fm, nil, quads, targets[:], shaded[:], &scratch, texs)
 				testing.expectf(t, t0[0] == wants[r], "run_fragment[%d]: got %v, want %v", r, t0[0], wants[r])
 			}
-			for ropts, r in runs {
+			for texs, r in runs {
 				px: [1][4]f32
-				run_f32(&fm.program, nil, 1, 1, px[:], &scratch, ropts)
+				fp: Fixed_Push
+				push, ro := fixed_push(&fp, fm, nil, texs)
+				run_f32(&fm.program, push, 1, 1, px[:], &scratch, ro)
 				testing.expectf(t, px[0] == wants[r], "run_f32[%d]: got %v, want %v", r, px[0], wants[r])
 			}
 		}
@@ -7879,32 +7546,17 @@ test_scratch_reuse_clears_channel_images :: proc(t: ^testing.T) {
 }
 
 when !ODIN_DISABLE_ASSERT {
-	@(private = "file")
-	lower_with_channel_binding :: proc(t: ^testing.T, bad_binding: i32) {
+	@(test)
+	test_lower_sampler_channel_assert_unset :: proc(t: ^testing.T) {
 		context.allocator = context.temp_allocator
 		src :: "#version 310 es\nprecision highp float;\nuniform sampler2D s;\nout vec4 o;\nvoid main() { o = textureLod(s, vec2(0.5), 0.0); }"
 		u, toks, front_ok := module_front(src, {profile = .Glsl, stage = .Fragment}, .Main, .Prelude)
 		testing.expect(t, front_ok)
 		checked, check_ok := module_check(u, toks)
 		testing.expect(t, check_ok)
-		for &row in checked.interface {
-			if row.kind == .Channel {
-				row.binding = bad_binding
-			}
-		}
+		checked.channels[0] = 0
+		testing.expect_assert_message(t, "oksl: sampler channel out of range")
 		_ = build_program(u, &checked)
-	}
-
-	@(test)
-	test_lower_sampler_channel_assert_neg :: proc(t: ^testing.T) {
-		testing.expect_assert_message(t, "oksl: sampler channel out of range")
-		lower_with_channel_binding(t, -1)
-	}
-
-	@(test)
-	test_lower_sampler_channel_assert_hi :: proc(t: ^testing.T) {
-		testing.expect_assert_message(t, "oksl: sampler channel out of range")
-		lower_with_channel_binding(t, SAMPLER_COUNT)
 	}
 }
 
@@ -8076,9 +7728,9 @@ void main() {
 	expect_err(t, "#version 310 es\nlayout(local_size_x = 4) in;\nvoid main() { atomicAdd(1, 1); }", .Atomic_Target)
 	expect_err(t, "#version 310 es\nlayout(local_size_x = 4) in;\nshared int s;\nvoid main() { atomicAdd(s + 1, 1); }", .Atomic_Target)
 	expect_err(t, "#version 310 es\nlayout(local_size_x = 4) in;\nshared ivec2 s;\nvoid main() { atomicAdd(s.xx[0], 1); }", .Swizzle_Repeat)
-	expect_err(t, "#version 310 es\nlayout(local_size_x = 4) in;\nreadonly buffer B { int a[]; } b;\nvoid main() { atomicAdd(b.a[0], 1); }", .Read_Only)
+	expect_err(t, "#version 310 es\nlayout(local_size_x = 4) in;\npush B { readonly int* a; } b;\nvoid main() { atomicAdd(b.a[0], 1); }", .Read_Only)
 	{
-		m_wo, e_wo, ok_wo := compile("#version 310 es\nlayout(local_size_x = 4) in;\nwriteonly buffer B { int a[]; } b;\nvoid main() { atomicAdd(b.a[0], 1); }", {profile = .Glsl, stage = .Compute})
+		m_wo, e_wo, ok_wo := compile("#version 310 es\nlayout(local_size_x = 4) in;\npush B { writeonly int* a; } b;\nvoid main() { atomicAdd(b.a[0], 1); }", {profile = .Glsl, stage = .Compute})
 		defer destroy(m_wo)
 		testing.expect(t, !ok_wo && len(e_wo) == 1 && e_wo[0].code == .Write_Only)
 	}
@@ -8091,7 +7743,7 @@ void main() {
 		expect_err(t, fmt.tprintf("#version 310 es\nlayout(local_size_x = 4) in;\nvoid main() {{ %s(); }}", fn_name), .Unsupported_Atomic_Counter)
 	}
 	for fn_name in ([?]string{"imageAtomicAdd", "imageAtomicMin", "imageAtomicMax", "imageAtomicAnd", "imageAtomicOr", "imageAtomicXor", "imageAtomicExchange", "imageAtomicCompSwap"}) {
-		expect_err(t, fmt.tprintf("#version 310 es\nlayout(local_size_x = 4) in;\nlayout(r32ui) uniform uimage2D im;\nvoid main() {{ %s(im, ivec2(0), 1u); }}", fn_name), .Unsupported_Image_Atomic)
+		expect_err(t, fmt.tprintf("#version 310 es\nlayout(local_size_x = 4) in;\npush P {{ layout(rgba16f) image2D im; }} p;\nvoid main() {{ %s(p.im, ivec2(0), 1u); }}", fn_name), .Unsupported_Image_Atomic)
 	}
 }
 
@@ -8123,7 +7775,7 @@ shared mat2 sh_m2;
 shared Outer sh_arr[8];
 shared uint sh_guard_cnt;
 
-layout(std430) writeonly buffer Out { uvec4 out_v[]; } dst;
+push Out { writeonly uvec4* out_v; } dst;
 
 void write_out_vec2(out vec2 dst_v, float seed) {
     dst_v = vec2(seed + 10.0, seed + 20.0);
@@ -8184,7 +7836,8 @@ void main() {
 		}
 		testing.expect(t, strings.contains(mt.msl, "threadgroup uint oksl_sh["))
 		out_words := make([]u32, 8 * 4, context.temp_allocator)
-		run_compute(&mt.program, nil, {1, 1, 1}, temp_scratch(), {buffers = {out_words}})
+		op, osp := span_of(out_words)
+		run_compute(&mt.program, mem.ptr_to_bytes(&op), {1, 1, 1}, temp_scratch(), {spans = {osp}})
 		for tid in u32(0) ..< 8 {
 			peer := (tid + 3) & 7
 			want_flags := u32(1 | 2 | (4 if (peer & 1) == 0 else 0))
@@ -8208,7 +7861,7 @@ void main() {
 layout(local_size_x = %d) in;
 shared uint sh_uninit[%d];
 shared uint sh_sum;
-layout(std430) writeonly buffer Out {{ uint sums[]; }} dst;
+push Out {{ writeonly uint* sums; }} dst;
 void main() {{
     uint tid = gl_LocalInvocationIndex;
     uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
@@ -8228,7 +7881,8 @@ void main() {{
 			resize(&sc.shared, 256)
 			slice.fill(sc.shared[:], 0xdeadbeef)
 			sums := make([]u32, 6, context.temp_allocator)
-			run_compute(&mz.program, nil, {3, 2, 1}, sc, {buffers = {sums}})
+			sp_p, sp_span := span_of(sums)
+			run_compute(&mz.program, mem.ptr_to_bytes(&sp_p), {3, 2, 1}, sc, {spans = {sp_span}})
 			for g in 0 ..< 6 {
 				testing.expect_value(t, sums[g], u32((g + 1) * lsx))
 			}
@@ -8243,10 +7897,12 @@ test_compute_barriers_chunks_and_pool :: proc(t: ^testing.T) {
 	for lsx in ([4]int{64, 96, 256, 1024}) {
 		bsrc := fmt.tprintf(`#version 310 es
 layout(local_size_x = %d) in;
-uniform float uScale;
-uniform int uRounds;
 shared float sh_ring[%d];
-layout(std430) writeonly buffer Out {{ float v[]; }} dst;
+push Out {{
+    writeonly float* v;
+    float uScale;
+    int uRounds;
+}} dst;
 
 void step_barrier(uint tid, int r, float gain) {{
     float peer = sh_ring[(tid + uint(r * 19 + 65)) %% %du];
@@ -8258,14 +7914,14 @@ void step_barrier(uint tid, int r, float gain) {{
 void main() {{
     uint tid = gl_LocalInvocationIndex;
     uint wg = gl_WorkGroupID.x;
-    float hoisted = uScale * 2.0 + 1.0;
+    float hoisted = dst.uScale * 2.0 + 1.0;
     float live_local = float(tid) * 0.5 + float(wg) * 10.0;
     sh_ring[tid] = float(tid + wg * 100u);
     barrier();
     if ((tid & 1u) == 0u) {{
         live_local += 3.0;
     }}
-    for (int r = 0; r < uRounds; r++) {{
+    for (int r = 0; r < dst.uRounds; r++) {{
         step_barrier(tid, r, hoisted);
     }}
     dst.v[wg * %du + tid] = sh_ring[tid] + live_local;
@@ -8280,12 +7936,16 @@ void main() {{
 			expect_valid_spirv(t, "barrier_chunks", mb.spirv)
 		}
 		testing.expect(t, mb.program.init_len > 0)
-		ublock := make([]u8, mb.block_size, context.temp_allocator)
-		set_uniform(mb, ublock, "uScale", {1.5})  // hoisted = 4.0
-		set_uniform(mb, ublock, "uRounds", {3})
 		NG :: 5
 		out_single := make([]u32, NG * lsx, context.temp_allocator)
-		run_compute(&mb.program, ublock, {NG, 1, 1}, temp_scratch(), {buffers = {out_single}})
+		op, osp := span_of(out_single)
+		Barrier_Push :: struct {
+			v:       u64,
+			uScale:  f32,
+			uRounds: i32,
+		}
+		bpush := Barrier_Push{v = op, uScale = 1.5, uRounds = 3}
+		run_compute(&mb.program, mem.ptr_to_bytes(&bpush), {NG, 1, 1}, temp_scratch(), {spans = {osp}})
 
 		// Verify exact expected values across all chunks and lanes.
 		// Over 3 rounds, shift mod lsx is (0*19+65) + (1*19+65) + (2*19+65) = 65 + 84 + 103 = 252.
@@ -8304,8 +7964,8 @@ void main() {{
 		if lsx == 256 {
 			Pool_Task :: struct {
 				prog:        ^Program,
-				ublock:      []u8,
-				out_words:   []u32,
+				bpush:       Barrier_Push,
+				span:        Gpu_Span,
 				first_group: int,
 				group_count: int,
 			}
@@ -8313,14 +7973,15 @@ void main() {{
 				task := (^Pool_Task)(th.data)
 				sc: Scratch
 				defer scratch_destroy(&sc)
-				run_compute(task.prog, task.ublock, {NG, 1, 1}, &sc, {buffers = {task.out_words}}, task.first_group, task.group_count)
+				run_compute(task.prog, mem.ptr_to_bytes(&task.bpush), {NG, 1, 1}, &sc, {spans = {task.span}}, task.first_group, task.group_count)
 			}
 			out_pool := make([]u32, NG * lsx, context.temp_allocator)
+			pp, psp := span_of(out_pool)
 			ranges := [4][2]int{{0, 1}, {1, 2}, {3, 1}, {4, 1}}
 			tasks: [4]Pool_Task
 			threads: [4]^thread.Thread
 			for i in 0 ..< 4 {
-				tasks[i] = {prog = &mb.program, ublock = ublock, out_words = out_pool, first_group = ranges[i][0], group_count = ranges[i][1]}
+				tasks[i] = {prog = &mb.program, bpush = {v = pp, uScale = 1.5, uRounds = 3}, span = psp, first_group = ranges[i][0], group_count = ranges[i][1]}
 				threads[i] = thread.create(worker_proc)
 				threads[i].data = &tasks[i]
 				thread.start(threads[i])
@@ -8363,7 +8024,7 @@ void main() {{
 		RET_SRC :: `#version 310 es
 layout(local_size_x = 160) in;
 shared uint sh_data[160];
-layout(std430) writeonly buffer Out { uint out_v[]; } dst;
+push Out { writeonly uint* out_v; } dst;
 void main() {
     uint tid = gl_LocalInvocationIndex;
     uint wg = gl_WorkGroupID.x;
@@ -8388,7 +8049,8 @@ void main() {
 				expect_valid_spirv(t, "early_ret_barrier", mr.spirv)
 			}
 			out_r := make([]u32, 3 * 160, context.temp_allocator)
-			run_compute(&mr.program, nil, {3, 1, 1}, temp_scratch(), {buffers = {out_r}})
+			rp, rsp := span_of(out_r)
+			run_compute(&mr.program, mem.ptr_to_bytes(&rp), {3, 1, 1}, temp_scratch(), {spans = {rsp}})
 			for tid in u32(0) ..< 160 {
 				testing.expect_value(t, out_r[0 * 160 + tid], ((tid + 64) % 160) + 10 + 1000)
 				testing.expect_value(t, out_r[1 * 160 + tid], 9000 + tid)
@@ -8432,8 +8094,10 @@ shared uint sh_masked;
 shared uint sh_side_a;
 shared uint sh_side_b;
 
-layout(std430) buffer IBuf { int iw[]; } ib;
-layout(std430) buffer UBuf { uint uw[]; } ub;
+push P {
+    int* iw;
+    uint* uw;
+} p;
 
 uint helper_write_sh() {
     sh_side_a = 40u;
@@ -8470,8 +8134,8 @@ void main() {
     }
     barrier();
 
-    ub.uw[16u + tid] = atomicAdd(sh_seq, 1u);
-    ub.uw[176u + tid] = atomicAdd(ub.uw[0], 1u);
+    p.uw[16u + tid] = atomicAdd(sh_seq, 1u);
+    p.uw[176u + tid] = atomicAdd(p.uw[0], 1u);
 
     if (tid < 3u) {
         atomicAdd(sh_masked, 1u);
@@ -8486,23 +8150,23 @@ void main() {
         atomicMin(sh_imin_flip, 3);
         atomicMax(sh_imax_flip, -10);
         atomicMax(sh_imax_neg, -2);
-        atomicMin(ib.iw[0], -10);
-        atomicMax(ib.iw[1], 3);
-        atomicMin(ib.iw[12], 3);
-        atomicMax(ib.iw[13], -10);
-        atomicMax(ib.iw[14], -2);
+        atomicMin(p.iw[0], -10);
+        atomicMax(p.iw[1], 3);
+        atomicMin(p.iw[12], 3);
+        atomicMax(p.iw[13], -10);
+        atomicMax(p.iw[14], -2);
         atomicMin(sh_umin, 5u);
         atomicMax(sh_umax, 0x80000020u);
-        atomicMin(ub.uw[1], 5u);
-        atomicMax(ub.uw[2], 0x80000020u);
+        atomicMin(p.uw[1], 5u);
+        atomicMax(p.uw[2], 0x80000020u);
 
         // atomicCompSwap evaluation order: compare is captured before data mutates it.
         int cmp_sh = 12;
         int cas_ord_sh = atomicCompSwap(sh_cas_ord, cmp_sh, (cmp_sh = 99) + 1);
         int cmp_buf = 34;
-        int cas_ord_buf = atomicCompSwap(ib.iw[15], cmp_buf, (cmp_buf = 88) + 1);
-        ib.iw[16] = cas_ord_sh * 1000 + cmp_sh;
-        ib.iw[17] = cas_ord_buf * 1000 + cmp_buf;
+        int cas_ord_buf = atomicCompSwap(p.iw[15], cmp_buf, (cmp_buf = 88) + 1);
+        p.iw[16] = cas_ord_sh * 1000 + cmp_sh;
+        p.iw[17] = cas_ord_buf * 1000 + cmp_buf;
 
         int prev_iand = atomicAnd(sh_iand, 0x3c);
         int prev_ior  = atomicOr(sh_ior, 0x05);
@@ -8510,15 +8174,15 @@ void main() {
         int prev_iex  = atomicExchange(sh_iexch, 42);
         int miss_icas = atomicCompSwap(sh_icas, 99, 100);
         int hit_icas  = atomicCompSwap(sh_icas, -12, 73);
-        ib.iw[4] = prev_iand + prev_ior + prev_ixor + prev_iex + miss_icas + hit_icas;
+        p.iw[4] = prev_iand + prev_ior + prev_ixor + prev_iex + miss_icas + hit_icas;
 
-        int bp_iand = atomicAnd(ib.iw[5], 0x3c);
-        int bp_ior  = atomicOr(ib.iw[6], 0x05);
-        int bp_ixor = atomicXor(ib.iw[7], 0x0f);
-        int bp_iex  = atomicExchange(ib.iw[8], 42);
-        int bm_icas = atomicCompSwap(ib.iw[9], 99, 100);
-        int bh_icas = atomicCompSwap(ib.iw[9], -12, 73);
-        ib.iw[10] = bp_iand + bp_ior + bp_ixor + bp_iex + bm_icas + bh_icas;
+        int bp_iand = atomicAnd(p.iw[5], 0x3c);
+        int bp_ior  = atomicOr(p.iw[6], 0x05);
+        int bp_ixor = atomicXor(p.iw[7], 0x0f);
+        int bp_iex  = atomicExchange(p.iw[8], 42);
+        int bm_icas = atomicCompSwap(p.iw[9], 99, 100);
+        int bh_icas = atomicCompSwap(p.iw[9], -12, 73);
+        p.iw[10] = bp_iand + bp_ior + bp_ixor + bp_iex + bm_icas + bh_icas;
 
         uint prev_uand = atomicAnd(sh_uand, 0x3cu);
         uint prev_uor  = atomicOr(sh_uor, 0x05u);
@@ -8526,42 +8190,42 @@ void main() {
         uint prev_uex  = atomicExchange(sh_uexch, 91u);
         uint miss_ucas = atomicCompSwap(sh_ucas, 99u, 100u);
         uint hit_ucas  = atomicCompSwap(sh_ucas, 34u, 67u);
-        ub.uw[7] = prev_uand + prev_uor + prev_uxor + prev_uex + miss_ucas + hit_ucas;
+        p.uw[7] = prev_uand + prev_uor + prev_uxor + prev_uex + miss_ucas + hit_ucas;
 
-        uint bp_uand = atomicAnd(ub.uw[8], 0x3cu);
-        uint bp_uor  = atomicOr(ub.uw[9], 0x05u);
-        uint bp_uxor = atomicXor(ub.uw[10], 0x0fu);
-        uint bp_uex  = atomicExchange(ub.uw[11], 91u);
-        uint bm_ucas = atomicCompSwap(ub.uw[12], 99u, 100u);
-        uint bh_ucas = atomicCompSwap(ub.uw[12], 34u, 67u);
-        ub.uw[13] = bp_uand + bp_uor + bp_uxor + bp_uex + bm_ucas + bh_ucas;
+        uint bp_uand = atomicAnd(p.uw[8], 0x3cu);
+        uint bp_uor  = atomicOr(p.uw[9], 0x05u);
+        uint bp_uxor = atomicXor(p.uw[10], 0x0fu);
+        uint bp_uex  = atomicExchange(p.uw[11], 91u);
+        uint bm_ucas = atomicCompSwap(p.uw[12], 99u, 100u);
+        uint bh_ucas = atomicCompSwap(p.uw[12], 34u, 67u);
+        p.uw[13] = bp_uand + bp_uor + bp_uxor + bp_uex + bm_ucas + bh_ucas;
 
         // Left-to-right sequencing when a helper or direct atomic updates shared.
         uint seq1 = sh_side_a * 100u + helper_write_sh() + sh_side_a;
         uint seq2 = sh_side_b * 100u + helper_atomic_sh() + sh_side_b + atomicAdd(sh_side_b, 4u);
-        ub.uw[14] = seq1;
-        ub.uw[15] = seq2 + sh_side_b;
+        p.uw[14] = seq1;
+        p.uw[15] = seq2 + sh_side_b;
 
         // Out-of-bounds buffer atomics return 0 and leave valid elements intact.
         int hi_idx = int(tid) + 99999;
         int neg_idx = int(tid) - 10;
-        uint oob1 = atomicAdd(ub.uw[hi_idx], 7u);
-        int oob2 = atomicCompSwap(ib.iw[neg_idx], 0, 99);
-        ub.uw[3] = oob1 + uint(oob2);
+        uint oob1 = atomicAdd(p.uw[hi_idx], 7u);
+        int oob2 = atomicCompSwap(p.iw[neg_idx], 0, 99);
+        p.uw[3] = oob1 + uint(oob2);
     }
     barrier();
     if (tid == 0u) {
-        ib.iw[2] = sh_imin;
-        ib.iw[3] = sh_imax;
-        ib.iw[18] = sh_imin_flip;
-        ib.iw[19] = sh_imax_flip;
-        ib.iw[20] = sh_imax_neg;
-        ib.iw[21] = sh_cas_ord;
-        ib.iw[11] = sh_iand + sh_ior * 100 + sh_ixor * 10000 + sh_iexch + sh_icas;
-        ub.uw[4] = sh_umin;
-        ub.uw[5] = sh_umax;
-        ub.uw[6] = sh_masked;
-        ub.uw[336] = sh_uand + sh_uor * 100u + sh_uxor * 10000u + sh_uexch + sh_ucas;
+        p.iw[2] = sh_imin;
+        p.iw[3] = sh_imax;
+        p.iw[18] = sh_imin_flip;
+        p.iw[19] = sh_imax_flip;
+        p.iw[20] = sh_imax_neg;
+        p.iw[21] = sh_cas_ord;
+        p.iw[11] = sh_iand + sh_ior * 100 + sh_ixor * 10000 + sh_iexch + sh_icas;
+        p.uw[4] = sh_umin;
+        p.uw[5] = sh_umax;
+        p.uw[6] = sh_masked;
+        p.uw[336] = sh_uand + sh_uor * 100u + sh_uxor * 10000u + sh_uexch + sh_ucas;
     }
 }`
 	mo, eo, oko := compile(ORDER_SRC, {profile = .Glsl, stage = .Compute})
@@ -8586,9 +8250,11 @@ void main() {
 		uw[2] = 5
 		uw[3] = 0xdead
 		uw[8], uw[9], uw[10], uw[11], uw[12] = 0xff, 0x10, 0x55, 88, 34
-		run_compute(&mo.program, nil, {1, 1, 1}, temp_scratch(), {
-			buffers = {slice.reinterpret([]u32, iw[:]), uw},
-		})
+		ip, isp := span_of(iw[:])
+		up, usp := span_of(uw)
+		Order_Push :: struct { iw, uw: u64 }
+		opush := Order_Push{iw = ip, uw = up}
+		run_compute(&mo.program, mem.ptr_to_bytes(&opush), {1, 1, 1}, temp_scratch(), {spans = {isp, usp}})
 		testing.expect_value(t, uw[0], u32(160))
 		testing.expect_value(t, iw[0], i32(-10))
 		testing.expect_value(t, iw[1], i32(3))
@@ -8711,8 +8377,8 @@ void main() {
 				"threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup | mem_flags::mem_texture)",
 				"(threadgroup atomic_int*)&oksl_sh[",
 				"(threadgroup atomic_uint*)&oksl_sh[",
-				"(device atomic_int*)&oksl_buf_",
-				"(device atomic_uint*)&oksl_buf_",
+				"(device atomic_int*)&(",
+				"(device atomic_uint*)&(",
 				"atomic_fetch_add_explicit(",
 				"atomic_fetch_min_explicit(",
 				"atomic_fetch_max_explicit(",
@@ -8744,20 +8410,35 @@ void main() {
 		}
 
 		// Dispatch a small run on CPU to exercise every instruction path.
-		bufs := make([][]u32, len(m.storage_buffers), context.temp_allocator)
-		for sb, bi in m.storage_buffers {
-			bufs[bi] = make([]u32, 8192, context.temp_allocator)
-			if sb.readonly {
-				for &w, wi in bufs[bi] {
-					w = u32((wi * 73 + 19) & 255)
+		push_bytes := alloc_block(max(m.push.size, 1))
+		spans := make([dynamic]Gpu_Span, context.temp_allocator)
+		for f in m.push.fields {
+			#partial switch f.kind {
+			case .Pointer:
+				b := make([]u32, 8192, context.temp_allocator)
+				if f.readonly {
+					for &w, wi in b {
+						w = u32((wi * 73 + 19) & 255)
+					}
+				}
+				ptr, sp := span_of(b)
+				mem.copy(&push_bytes[f.offset], &ptr, 8)
+				append(&spans, sp)
+			case .Value:
+				switch f.name {
+				case "uSize":
+					v := [2]u32{32, 32}
+					mem.copy(&push_bytes[f.offset], &v, 8)
+				case "uCount":
+					v := u32(64)
+					mem.copy(&push_bytes[f.offset], &v, 4)
+				case "uGridSize":
+					v := [2]u32{4, 4}
+					mem.copy(&push_bytes[f.offset], &v, 8)
 				}
 			}
 		}
-		ublk := make([]u8, m.block_size, context.temp_allocator)
-		set_uniform(m, ublk, "uSize", {32, 32})
-		set_uniform(m, ublk, "uCount", {64})
-		set_uniform(m, ublk, "uGridSize", {4, 4})
-		run_compute(&m.program, ublk, {2, 2, 1}, temp_scratch(), {buffers = bufs})
+		run_compute(&m.program, push_bytes[:m.push.size], {2, 2, 1}, temp_scratch(), {spans = spans[:]})
 	}
 }
 
@@ -8830,7 +8511,7 @@ void main() {
 			}
 		}
 
-		ublk := make([]u8, m.block_size, context.temp_allocator)
+		ublk := alloc_block(m.block_size)
 		q_counts := [?]int{0, 1, 2, 3, 5, 17}
 		discard_masks := [?]i32{
 			0,
@@ -8897,8 +8578,10 @@ void main() {
 									sm_j[p] = MASK_SENTINEL
 									sm_i[p] = MASK_SENTINEL
 								}
-								run_fragment(&m.program, ublk, quads, tj if nt > 0 else nil, shaded_j[:qc], temp_scratch(), {}, sm_j[:total] if use_smask else nil)
-								run_fragment(&p_int, ublk, quads, ti if nt > 0 else nil, shaded_i[:qc], temp_scratch(), {}, sm_i[:total] if use_smask else nil)
+								fp: Fixed_Push
+								push, ro := fixed_push(&fp, m, ublk)
+								run_fragment(&m.program, push, quads, tj if nt > 0 else nil, shaded_j[:qc], temp_scratch(), ro, sm_j[:total] if use_smask else nil)
+								run_fragment(&p_int, push, quads, ti if nt > 0 else nil, shaded_i[:qc], temp_scratch(), ro, sm_i[:total] if use_smask else nil)
 								if !slice.equal(shaded_j[:], shaded_i[:]) {
 									testing.expectf(t, false, "shaded mismatch qc=%d mode=%d h=%v df=%v sm=%v d=%x", qc, mode, use_helpers, use_depth_ff, use_smask, dmask)
 									return
@@ -9054,7 +8737,7 @@ void main() {
 		}
 	}
 
-	// 4. Odd quad counts (1 and 3 quads) execute only the 4 real lanes on the trailing quad for both texture() and texelFetch().
+	// 4. Odd quad counts (1 and 3 quads) execute only active lanes on the trailing quad for both texture() and texelFetch().
 	{
 		src := `#version 310 es
 precision highp float;
@@ -9073,81 +8756,46 @@ void main() {
 		p_int := m.program
 		p_int.jit_body, p_int.jit_init = nil, nil
 
-		Odd_Sampler_State :: struct {
-			n_pixels: int,
-			calls:    [2]int,
-			bad_uv:   int,
-			expected: [2][12][2]f32,
-			seen:     [2][12]int,
-		}
-		odd_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-			st := (^Odd_Sampler_State)(user)
-			if channel < 0 || channel >= 2 {
-				st.bad_uv += 1
-				return {}
-			}
-			st.calls[channel] += 1
-			matched := false
-			for p in 0 ..< st.n_pixels {
-				if st.expected[channel][p] == uv {
-					st.seen[channel][p] += 1
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				st.bad_uv += 1
-			}
-			return {uv.x, uv.y, f32(channel), 1}
-		}
-
 		origins := [3][2]i32{{2, 0}, {4, 0}, {6, 2}}
-		sizes := [2][3]i32{{16, 16, 1}, {16, 16, 1}}
+		texs := [2]Channel_Image{make_uv_channel(16, 16, 0), make_uv_channel(16, 16, 1)}
+		fp: Fixed_Push
+		push, ro := fixed_push(&fp, m, nil, texs[:])
 		scratch := temp_scratch()
 		for count in ([2]int{1, 3}) {
 			n_px := count * 4
 			vars := make([]f32, 2 * n_px, context.temp_allocator)
-			st: Odd_Sampler_State
-			st.n_pixels = n_px
 			for q in 0 ..< count {
 				for i in 0 ..< 4 {
 					p := q * 4 + i
-					u := (f32(p) + 1.5) / 16.0
-					v := f32(0.375)
-					vars[0 * n_px + p] = u
-					vars[1 * n_px + p] = v
-					st.expected[0][p] = {u, v}
-					px := origins[q].x + i32(i & 1)
-					py := origins[q].y + i32((i >> 1) & 1)
-					st.expected[1][p] = {(f32(px) + 0.5) / 16.0, (f32(py) + 0.5) / 16.0}
+					vars[0 * n_px + p] = (f32(p) + 0.5) / 16.0
+					vars[1 * n_px + p] = 0.375
 				}
 			}
-			tj_buf, ti_buf: [12][4]f32
+			tj_buf, ti_buf: [16][4]f32
+			for p in 0 ..< 16 {
+				tj_buf[p], ti_buf[p] = SENTINEL, SENTINEL
+			}
 			sh_j, sh_i: [3]Quad_Lanes
 			tj := [1][][4]f32{tj_buf[:n_px]}
 			ti := [1][][4]f32{ti_buf[:n_px]}
 			quads := Fragment_Quads{count = count, origin = origins[:count], varyings = vars}
-			opts := Run_Options{sampler = odd_cb, user = &st, channel_sizes = sizes[:]}
-			run_fragment(&m.program, nil, quads, tj[:], sh_j[:count], scratch, opts)
-			testing.expect_value(t, st.calls[0], n_px)
-			testing.expect_value(t, st.calls[1], n_px)
-			testing.expect_value(t, st.bad_uv, 0)
-			for p in 0 ..< n_px {
-				testing.expect_value(t, st.seen[0][p], 1)
-				testing.expect_value(t, st.seen[1][p], 1)
-			}
-
-			st_int := st
-			st_int.calls = {}
-			st_int.bad_uv = 0
-			st_int.seen = {}
-			opts_int := Run_Options{sampler = odd_cb, user = &st_int, channel_sizes = sizes[:]}
-			run_fragment(&p_int, nil, quads, ti[:], sh_i[:count], scratch, opts_int)
-			testing.expect_value(t, st_int.calls[0], n_px)
-			testing.expect_value(t, st_int.calls[1], n_px)
-			testing.expect_value(t, st_int.bad_uv, 0)
+			run_fragment(&m.program, push, quads, tj[:], sh_j[:count], scratch, ro)
+			run_fragment(&p_int, push, quads, ti[:], sh_i[:count], scratch, ro)
 			testing.expect(t, slice.equal(sh_j[:count], sh_i[:count]))
-			testing.expect(t, slice.equal(slice.reinterpret([]u32, tj_buf[:n_px]), slice.reinterpret([]u32, ti_buf[:n_px])))
+			testing.expect(t, slice.equal(slice.reinterpret([]u32, tj_buf[:]), slice.reinterpret([]u32, ti_buf[:])))
+			for q in 0 ..< count {
+				for i in 0 ..< 4 {
+					p := q * 4 + i
+					u := (f32(p) + 0.5) / 16.0
+					px := origins[q].x + i32(i & 1)
+					py := origins[q].y + i32((i >> 1) & 1)
+					want := [4]f32{u + (f32(px) + 0.5) / 16.0, 0.375 + (f32(py) + 0.5) / 16.0, 0, 1}
+					testing.expectf(t, tj_buf[p] == want, "count=%d p=%d: got %v, want %v", count, p, tj_buf[p], want)
+				}
+			}
+			for p in n_px ..< 16 {
+				testing.expect_value(t, tj_buf[p], SENTINEL)
+			}
 		}
 	}
 }
@@ -9176,17 +8824,19 @@ void main() {
 		testing.expect(t, slice.equal(slice.reinterpret([]u32, oj[:]), slice.reinterpret([]u32, oi[:])))
 	}
 
-	// 2. Mixed constant + uniform/buffer dynamic init reused across multiple draws on the same Scratch.
+	// 2. Mixed constant + push/buffer dynamic init reused across multiple draws on the same Scratch.
 	{
 		src := `#version 310 es
 precision highp float;
-uniform vec2 uScale;
-layout(std430, binding = 0) readonly buffer B { float b[]; };
+push P {
+    vec2 uScale;
+    readonly float* b;
+} p;
 layout(location = 0) out vec4 o;
 void main() {
     float c = sin(0.75) * 4.0 + 2.5;
-    vec2 u = uScale * 3.0 + vec2(c, -c);
-    float h = b[0] * uScale.x + b[1];
+    vec2 u = p.uScale * 3.0 + vec2(c, -c);
+    float h = p.b[0] * p.uScale.x + p.b[1];
     o = vec4(u + gl_FragCoord.xy * 0.125, h, c);
 }`
 		m, errs, ok := compile(src, {profile = .Glsl, stage = .Fragment})
@@ -9195,20 +8845,22 @@ void main() {
 		when JIT_ENABLED {
 			testing.expect(t, m.program.jit_init != nil)
 		}
-		ublk := make([]u8, m.block_size, context.temp_allocator)
+		Init_Push :: struct {
+			uScale: [2]f32,
+			b:      u64,
+		}
 		for step in 0 ..< 4 {
-			set_uniform(m, ublk, "uScale", {f32(step) * 1.5 - 1.0, f32(step) * -0.75 + 2.0})
 			bdata := [2]f32{f32(step * 3 + 1) * 0.5, f32(step * 5 - 2) * 0.25}
-			buf_u32 := slice.reinterpret([]u32, bdata[:])
-			bufs := [1][]u32{buf_u32}
+			bp, bsp := span_of(bdata[:])
+			ipush := Init_Push{uScale = {f32(step) * 1.5 - 1.0, f32(step) * -0.75 + 2.0}, b = bp}
 			oj, oi: [12][4]f32
-			run_f32(&m.program, ublk, 4, 3, oj[:], scratch, {buffers = bufs[:]})
-			run_f32_interp(&m.program, ublk, 4, 3, oi[:], scratch, {buffers = bufs[:]})
+			run_f32(&m.program, mem.ptr_to_bytes(&ipush), 4, 3, oj[:], scratch, {spans = {bsp}})
+			run_f32_interp(&m.program, mem.ptr_to_bytes(&ipush), 4, 3, oi[:], scratch, {spans = {bsp}})
 			testing.expectf(t, slice.equal(slice.reinterpret([]u32, oj[:]), slice.reinterpret([]u32, oi[:])), "mixed init mismatch at step %d", step)
 		}
 	}
 
-	// 3. Reusing the same Scratch from bound channel_images -> unbound callback sampler -> partial bound channel_images.
+	// 3. Reusing the same Scratch from bound textures -> unbound -> partial bound textures.
 	{
 		src := `#version 310 es
 precision highp float;
@@ -9224,10 +8876,6 @@ void main() {
 
 		tex0 := [4]f32{1, 2, 3, 4}
 		tex1 := [4]f32{10, 20, 30, 40}
-		cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-			f := f32(channel + 1) * 100.0
-			return {f, f + 1, f + 2, 1}
-		}
 		both_imgs := [2]Channel_Image{
 			{data = tex0[:], width = 1, height = 1, components = 4},
 			{data = tex1[:], width = 1, height = 1, components = 4},
@@ -9235,14 +8883,12 @@ void main() {
 		one_img := [1]Channel_Image{
 			{data = tex0[:], width = 1, height = 1, components = 4},
 		}
-		for opts in ([3]Run_Options{
-			{sampler = cb, channel_images = both_imgs[:]},
-			{sampler = cb},
-			{sampler = cb, channel_images = one_img[:]},
-		}) {
+		for texs in ([3][]Channel_Image{both_imgs[:], nil, one_img[:]}) {
 			oj, oi: [1][4]f32
-			run_f32(&m.program, nil, 1, 1, oj[:], scratch, opts)
-			run_f32_interp(&m.program, nil, 1, 1, oi[:], scratch, opts)
+			fp: Fixed_Push
+			push, ro := fixed_push(&fp, m, nil, texs)
+			run_f32(&m.program, push, 1, 1, oj[:], scratch, ro)
+			run_f32_interp(&m.program, push, 1, 1, oi[:], scratch, ro)
 			testing.expect_value(t, oj[0], oi[0])
 		}
 	}
@@ -9353,8 +8999,10 @@ test_jit_idiv_irem :: proc(t: ^testing.T) {
 	src := `#version 310 es
 precision highp float;
 precision highp int;
-uniform ivec2 uInit;
-layout(std430, binding = 0) readonly buffer In { uint ab[]; };
+push P {
+    ivec2 uInit;
+    readonly uint* ab;
+} p;
 layout(location = 0) out vec4 o0;
 layout(location = 1) out vec4 o1;
 layout(location = 2) out vec4 o2;
@@ -9365,14 +9013,14 @@ vec2 pack32(uint v) {
 
 void main() {
     uint idx = uint(int(gl_FragCoord.y) * 512 + int(gl_FragCoord.x));
-    uint ua = ab[idx * 2u + 0u];
-    uint ub = ab[idx * 2u + 1u];
+    uint ua = p.ab[idx * 2u + 0u];
+    uint ub = p.ab[idx * 2u + 1u];
     int ia = int(ua);
     int ib = int(ub);
 
     // Uniform-only divisions hoist into jit_init.
-    uint init_mix = uint(uInit.x / uInit.y) ^ (uint(uInit.x % uInit.y) << 8u)
-        ^ (uint(uInit.x) / uint(uInit.y)) ^ ((uint(uInit.x) % uint(uInit.y)) << 16u);
+    uint init_mix = uint(p.uInit.x / p.uInit.y) ^ (uint(p.uInit.x % p.uInit.y) << 8u)
+        ^ (uint(p.uInit.x) / uint(p.uInit.y)) ^ ((uint(p.uInit.x) % uint(p.uInit.y)) << 16u);
 
     // Keep live values around the divisions to stress the BB register cache (ymm8..15).
     uint keep0 = ua ^ 0x13579BDFu;
@@ -9412,9 +9060,12 @@ void main() {
 	p_int := m.program
 	p_int.jit_body, p_int.jit_init = nil, nil
 
-	ublk := make([]u8, m.block_size, context.temp_allocator)
-	set_uniform(m, ublk, "uInit", {-100_003, 37})
-	bufs := [1][]u32{in_ab}
+	Idiv_Push :: struct {
+		uInit: [2]i32,
+		ab:    u64,
+	}
+	abp, absp := span_of(in_ab)
+	ipush := Idiv_Push{uInit = {-100_003, 37}, ab = abp}
 
 	t0_j := make([][4]f32, TOTAL, context.temp_allocator)
 	t1_j := make([][4]f32, TOTAL, context.temp_allocator)
@@ -9425,8 +9076,8 @@ void main() {
 	tj := [3][][4]f32{t0_j, t1_j, t2_j}
 	ti := [3][][4]f32{t0_i, t1_i, t2_i}
 
-	run_targets(&m.program, ublk, W, H, tj[:], temp_scratch(), {buffers = bufs[:]})
-	run_targets(&p_int, ublk, W, H, ti[:], temp_scratch(), {buffers = bufs[:]})
+	run_targets(&m.program, mem.ptr_to_bytes(&ipush), W, H, tj[:], temp_scratch(), {spans = {absp}})
+	run_targets(&p_int, mem.ptr_to_bytes(&ipush), W, H, ti[:], temp_scratch(), {spans = {absp}})
 
 	unpack32 :: #force_inline proc(lo, hi: f32) -> u32 {
 		return u32(lo) | (u32(hi) << 16)
@@ -9634,18 +9285,17 @@ test_region_targets_ensure_no_region_w :: proc(t: ^testing.T) {
 	buf: [16][4]f32
 	targets := [1][][4]f32{buf[:]}
 	testing.expect_assert_message(t, "oksl: region_targets requires opts.w > 0 and opts.h > 0")
-	run_targets(&m.program, nil, 8, 8, targets[:], temp_scratch(), {w = 0, h = 4, region_targets = true})
+	run_targets_fixed(m, nil, 8, 8, targets[:], nil, {w = 0, h = 4, region_targets = true})
 }
 
 @(test)
 test_region_targets_ensure_no_region_h :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
-	p_int := m.program
-	p_int.jit_body, p_int.jit_init = nil, nil
+	m.program.jit_body, m.program.jit_init = nil, nil
 	buf: [16][4]f32
 	targets := [1][][4]f32{buf[:]}
 	testing.expect_assert_message(t, "oksl: region_targets requires opts.w > 0 and opts.h > 0")
-	run_targets(&p_int, nil, 8, 8, targets[:], temp_scratch(), {w = 4, h = 0, region_targets = true})
+	run_targets_fixed(m, nil, 8, 8, targets[:], nil, {w = 4, h = 0, region_targets = true})
 }
 
 @(test)
@@ -9654,7 +9304,7 @@ test_region_targets_ensure_neg_x :: proc(t: ^testing.T) {
 	buf: [16][4]f32
 	targets := [1][][4]f32{buf[:]}
 	testing.expect_assert_message(t, "oksl: region_targets region lies outside the layer")
-	run_targets(&m.program, nil, 8, 8, targets[:], temp_scratch(), {x = -1, y = 0, w = 4, h = 4, region_targets = true})
+	run_targets_fixed(m, nil, 8, 8, targets[:], nil, {x = -1, y = 0, w = 4, h = 4, region_targets = true})
 }
 
 @(test)
@@ -9663,7 +9313,7 @@ test_region_targets_ensure_neg_y :: proc(t: ^testing.T) {
 	buf: [16][4]f32
 	targets := [1][][4]f32{buf[:]}
 	testing.expect_assert_message(t, "oksl: region_targets region lies outside the layer")
-	run_targets(&m.program, nil, 8, 8, targets[:], temp_scratch(), {x = 0, y = -1, w = 4, h = 4, region_targets = true})
+	run_targets_fixed(m, nil, 8, 8, targets[:], nil, {x = 0, y = -1, w = 4, h = 4, region_targets = true})
 }
 
 @(test)
@@ -9672,7 +9322,7 @@ test_region_targets_ensure_outside_x :: proc(t: ^testing.T) {
 	buf: [16][4]f32
 	targets := [1][][4]f32{buf[:]}
 	testing.expect_assert_message(t, "oksl: region_targets region lies outside the layer")
-	run_targets(&m.program, nil, 8, 8, targets[:], temp_scratch(), {x = 5, y = 0, w = 4, h = 4, region_targets = true})
+	run_targets_fixed(m, nil, 8, 8, targets[:], nil, {x = 5, y = 0, w = 4, h = 4, region_targets = true})
 }
 
 @(test)
@@ -9681,7 +9331,7 @@ test_region_targets_ensure_outside_y :: proc(t: ^testing.T) {
 	buf: [16][4]f32
 	targets := [1][][4]f32{buf[:]}
 	testing.expect_assert_message(t, "oksl: region_targets region lies outside the layer")
-	run_targets(&m.program, nil, 8, 8, targets[:], temp_scratch(), {x = 0, y = 5, w = 4, h = 4, region_targets = true})
+	run_targets_fixed(m, nil, 8, 8, targets[:], nil, {x = 0, y = 5, w = 4, h = 4, region_targets = true})
 }
 
 @(test)
@@ -9690,7 +9340,7 @@ test_region_targets_ensure_short_target :: proc(t: ^testing.T) {
 	buf: [15][4]f32
 	targets := [2][][4]f32{nil, buf[:]}
 	testing.expect_assert_message(t, "oksl: target is shorter than opts.w * opts.h")
-	run_targets(&m.program, nil, 8, 8, targets[:], temp_scratch(), {x = 2, y = 2, w = 4, h = 4, region_targets = true})
+	run_targets_fixed(m, nil, 8, 8, targets[:], nil, {x = 2, y = 2, w = 4, h = 4, region_targets = true})
 }
 
 @(test)
@@ -9698,14 +9348,14 @@ test_region_targets_ensure_short_run_f32 :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	buf: [15][4]f32
 	testing.expect_assert_message(t, "oksl: target is shorter than opts.w * opts.h")
-	run_f32(&m.program, nil, 8, 8, buf[:], temp_scratch(), {x = 0, y = 0, w = 4, h = 4, region_targets = true})
+	run_f32_fixed(m, nil, 8, 8, buf[:], nil, {x = 0, y = 0, w = 4, h = 4, region_targets = true})
 }
 
 @(test)
 test_region_targets_ensure_nil_run_f32 :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	testing.expect_assert_message(t, "oksl: target is shorter than opts.w * opts.h")
-	run_f32(&m.program, nil, 8, 8, nil, temp_scratch(), {x = 0, y = 0, w = 4, h = 4, region_targets = true})
+	run_f32_fixed(m, nil, 8, 8, nil, nil, {x = 0, y = 0, w = 4, h = 4, region_targets = true})
 }
 
 @(test)
@@ -9713,7 +9363,7 @@ test_region_targets_ensure_run_rgba8 :: proc(t: ^testing.T) {
 	m := compile_simple_frag_for_ensure(t)
 	buf: [64]u8
 	testing.expect_assert_message(t, "oksl: region_targets applies to float targets (run_f32 and run_targets), not run")
-	run(&m.program, nil, 8, 8, buf[:], 16, temp_scratch(), {x = 0, y = 0, w = 4, h = 4, region_targets = true})
+	run_fixed(m, nil, 8, 8, buf[:], 16, nil, {x = 0, y = 0, w = 4, h = 4, region_targets = true})
 }
 
 // A bounds check failing: ud2 (SIGILL, 4 on POSIX and in Windows' C
@@ -9776,84 +9426,32 @@ void main() {
 	p_int := m.program
 	p_int.jit_body, p_int.jit_init = nil, nil
 
-	Region_Sampler_State :: struct {
-		lw, lh:                  int,
-		start_x, start_y:        int,
-		end_x, end_y:            int,
-		calls:                   [2]int,
-		bad_uv:                  int,
-	}
-	region_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		st := (^Region_Sampler_State)(user)
-		if channel < 0 || channel >= 2 {
-			st.bad_uv += 1
-			return {}
-		}
-		st.calls[channel] += 1
-		fx := uv.x * f32(st.lw) - 0.5
-		fy := uv.y * f32(st.lh) - 0.5
-		px := int(math.round(fx))
-		py := int(math.round(fy))
-		if abs(fx - f32(px)) > 1e-4 || abs(fy - f32(py)) > 1e-4 {
-			st.bad_uv += 1
-			return {}
-		}
-		qx, qy := px &~ 1, py &~ 1
-		if !(qx + 1 >= st.start_x && qx < st.end_x && qy + 1 >= st.start_y && qy < st.end_y) {
-			st.bad_uv += 1
-		}
-		return {uv.x, uv.y, f32(channel), 1}
-	}
-
 	SENTINEL :: [4]f32{-77.0, 88.0, -99.0, 11.0}
 	scratch := temp_scratch()
 
 	Rect :: struct {
 		x, y, w, h: int,
 	}
-	// Powers-of-two denominators aren't needed because `region_cb` checks within 1e-4, so odd layer sizes work directly.
 	for dims in ([4][2]int{{5, 5}, {9, 7}, {13, 11}, {12, 10}}) {
 		LW, LH := dims[0], dims[1]
-		sizes := [2][3]i32{{i32(LW), i32(LH), 1}, {i32(LW), i32(LH), 1}}
+		texs := [2]Channel_Image{make_uv_channel(LW, LH, 0), make_uv_channel(LW, LH, 1)}
+		fp: Fixed_Push
+		push, base_ro := fixed_push(&fp, m, nil, texs[:])
 		rects := [?]Rect {
-			{0, 0, LW, LH},       // full odd/even layer
-			{1, 1, 4, 2},         // odd start (1,1), odd end (5,3) -> 3x2 quads (hits exec == 0x0F on right batch!)
-			{1, 1, 1, 1},         // 1x1 at odd (1,1) -> 1x1 quad (hits exec == 0x0F!)
-			{1, 1, 2, 3},         // odd start (1,1), odd end x=3, even end y=4 -> 2x2 quads
-			{3, 1, LW - 4, LH - 2}, // odd start (3,1) to (LW-1, LH-1)
-			{0, 1, 5, 3},         // 5 wide (3 quad cols -> exec == 0x0F!), odd y
+			{0, 0, LW, LH},
+			{1, 1, 4, 2},
+			{1, 1, 1, 1},
+			{1, 1, 2, 3},
+			{3, 1, LW - 4, LH - 2},
+			{0, 1, 5, 3},
 		}
 		for rc in rects {
 			if rc.w <= 0 || rc.h <= 0 || rc.x + rc.w > LW || rc.y + rc.h > LH {
 				continue
 			}
-			sx, sy := rc.x, rc.y
-			ex, ey := rc.x + rc.w, rc.y + rc.h
-			nq_x, nq_y := 0, 0
-			for qx := sx &~ 1; qx < ex; qx += 2 {
-				if qx + 1 >= sx {nq_x += 1}
-			}
-			for qy := sy &~ 1; qy < ey; qy += 2 {
-				if qy + 1 >= sy {nq_y += 1}
-			}
-			want_calls := 4 * nq_x * nq_y
-			// texelFetch calls only for the quads' lanes inside the
-			// channel (an odd side's last quad has lanes past it).
-			want_fetches := 0
-			for qy := sy &~ 1; qy < ey; qy += 2 {
-				for qx := sx &~ 1; qx < ex; qx += 2 {
-					if qx + 1 >= sx && qy + 1 >= sy {
-						want_fetches += (min(qx + 2, LW) - qx) * (min(qy + 2, LH) - qy)
-					}
-				}
-			}
-
 			full_j := make([][4]f32, LW * LH, context.temp_allocator)
 			full_i := make([][4]f32, LW * LH, context.temp_allocator)
 			for use_reg in ([2]bool{false, true}) {
-				st_j := Region_Sampler_State{lw = LW, lh = LH, start_x = sx, start_y = sy, end_x = ex, end_y = ey}
-				st_i := st_j
-
 				n_out := rc.w * rc.h if use_reg else LW * LH
 				bj := make([][4]f32, n_out, context.temp_allocator)
 				bi := make([][4]f32, n_out, context.temp_allocator)
@@ -9862,31 +9460,24 @@ void main() {
 				tj := [1][][4]f32{bj}
 				ti := [1][][4]f32{bi}
 
-				opts_j := Run_Options{
-					sampler        = region_cb,
-					user           = &st_j,
-					x              = rc.x,
-					y              = rc.y,
-					w              = rc.w,
-					h              = rc.h,
-					region_targets = use_reg,
-					channel_sizes  = sizes[:],
-				}
-				opts_i := opts_j
-				opts_i.user = &st_i
+				opts := base_ro
+				opts.x, opts.y, opts.w, opts.h = rc.x, rc.y, rc.w, rc.h
+				opts.region_targets = use_reg
 
-				run_targets(&m.program, nil, LW, LH, tj[:], scratch, opts_j)
-				run_targets(&p_int, nil, LW, LH, ti[:], scratch, opts_i)
+				run_targets(&m.program, push, LW, LH, tj[:], scratch, opts)
+				run_targets(&p_int, push, LW, LH, ti[:], scratch, opts)
 
-				testing.expect_value(t, st_j.calls[0], want_calls)
-				testing.expect_value(t, st_j.calls[1], want_fetches)
-				testing.expect_value(t, st_j.bad_uv, 0)
-				testing.expect_value(t, st_i.calls[0], want_calls)
-				testing.expect_value(t, st_i.calls[1], want_fetches)
-				testing.expect_value(t, st_i.bad_uv, 0)
 				testing.expect(t, slice.equal(slice.reinterpret([]u32, bj), slice.reinterpret([]u32, bi)))
-
 				if !use_reg {
+					for py in 0 ..< LH {
+						for px in 0 ..< LW {
+							in_rc := px >= rc.x && px < rc.x + rc.w && py >= rc.y && py < rc.y + rc.h
+							got := bj[py * LW + px]
+							if !in_rc {
+								testing.expect_value(t, got, SENTINEL)
+							}
+						}
+					}
 					copy(full_j, bj)
 					copy(full_i, bi)
 				} else {
@@ -9976,20 +9567,6 @@ void main() {
     b = vec4(gl_FragCoord.x * 0.002, 1.0 / gl_FragCoord.y, -2.0, 0.25);
 }`,
 	}
-	Counter :: struct {
-		calls: int,
-		sum:   u64,
-	}
-	counting :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		st := (^Counter)(user)
-		st.calls += 1
-		h := u64(channel + 1) * 0x9E37_79B9_7F4A_7C15
-		h ~= u64(transmute(u32)uv.x) * 0xC2B2_AE3D_27D4_EB4F
-		h ~= u64(transmute(u32)uv.y) * 0x1656_67B1_9E37_79F9
-		h ~= u64(transmute(u32)lod) * 0x27D4_EB2F_1656_67C5
-		st.sum += h ~ (h >> 29)
-		return {uv.x * 2 - 0.5, uv.y, lod, f32(channel)}
-	}
 	Region :: struct {
 		x, y, w, h: int,
 	}
@@ -10025,7 +9602,7 @@ void main() {
 		p_int := m.program
 		p_int.jit_body, p_int.jit_init = nil, nil
 		progs := [2]^Program{&m.program, &p_int}
-		block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+		block := alloc_block(max(m.block_size, 16))
 		set_uniform(m, block, "uSpecial", {transmute(f32)u32(0x7fc0_0000), math.inf_f32(1)})
 
 		for layer in layers {
@@ -10080,19 +9657,17 @@ void main() {
 										nt = k + 1
 									}
 								}
-								counters: [2]Counter
 								for e in 0 ..< 2 {
-									opts := Run_Options {
+									base_opts := Run_Options {
 										x              = rg.x,
 										y              = rg.y,
 										w              = rg.w,
 										h              = rg.h,
 										region_targets = rt,
 										varyings       = varyings[:] if use_vars else nil,
-										sampler        = counting,
-										user           = &counters[e],
-										channel_images = imgs[:] if use_img else nil,
 									}
+									fp: Fixed_Push
+									push, opts := fixed_push(&fp, m, block, imgs[:] if use_img else nil, base_opts)
 									targets: [5][][4]f32
 									for k in 0 ..< 5 {
 										if k in set {
@@ -10103,17 +9678,14 @@ void main() {
 									switch {
 									case is_rgba8:
 										slice.fill(bytes[e], BYTE_SENTINEL)
-										run(progs[e], block, W, H, bytes[e][PAD:][:H * stride], stride, scratch[e], opts)
+										run(progs[e], push, W, H, bytes[e][PAD:][:H * stride], stride, scratch[e], opts)
 									case is_f32:
-										run_f32(progs[e], block, W, H, targets[0], scratch[e], opts)
+										run_f32(progs[e], push, W, H, targets[0], scratch[e], opts)
 									case:
-										run_targets(progs[e], block, W, H, targets[:nt], scratch[e], opts)
+										run_targets(progs[e], push, W, H, targets[:nt], scratch[e], opts)
 									}
 								}
 								what := fmt.tprintf("src %d layer %dx%d vars %v img %v region %v rt %v cfg %d", si, W, H, use_vars, use_img, rg, rt, cfg)
-								if !testing.expectf(t, counters[0] == counters[1], "%s: sampler calls %v against %v", what, counters[0], counters[1]) {
-									return
-								}
 								if is_rgba8 {
 									if !testing.expectf(t, slice.equal(bytes[0], bytes[1]), "%s: RGBA8 differs", what) {
 										return
@@ -10239,7 +9811,7 @@ void main() {{
 	p_int := m_dyn.program
 	p_int.jit_body, p_int.jit_init = nil, nil
 	scratch := temp_scratch()
-	ublk := make([]u8, max(m_dyn.block_size, 16), context.temp_allocator)
+	ublk := alloc_block(max(m_dyn.block_size, 16))
 	for base_val in ([3]f32{0, 1, 2}) {
 		set_uniform(m_dyn, ublk, "uBase", {base_val})
 		oj: [32][4]f32
@@ -10682,14 +10254,14 @@ void main() {
 	}
 	p_int := m.program
 	p_int.jit_body, p_int.jit_init = nil, nil
-	ublk := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	ublk := alloc_block(max(m.block_size, 16))
 	set_uniform(m, ublk, "uZero", {0.0})
 
 	W, H :: 8, 4
 	oj: [W * H][4]f32
 	oi: [W * H][4]f32
-	run_f32(&m.program, ublk, W, H, oj[:], temp_scratch())
-	run_f32(&p_int, ublk, W, H, oi[:], temp_scratch())
+	run_f32_fixed(m, ublk, W, H, oj[:], nil)
+	run_f32_interp_fixed(m, ublk, W, H, oi[:], nil)
 	for px in 0 ..< W * H {
 		testing.expectf(t, oj[px] == oi[px], "px %d: jit=%v interp=%v", px, oj[px], oi[px])
 	}
@@ -10951,7 +10523,7 @@ test_jit_store_exec_ymask_cache :: proc(t: ^testing.T) {
 	//    Load_Buf, dynamic array Load_Dyn, scalar-RHS F_Mul(k=2), and nested narrowing branches.
 	src := `#version 310 es
 precision highp float;
-layout(std430, binding = 0) readonly buffer Buf { float data[]; } buf;
+push P { readonly float* data; } buf;
 out vec4 o;
 void main() {
 	int ix = int(floor(gl_FragCoord.x));
@@ -10993,12 +10565,12 @@ void main() {
 		transmute(u32)f32(33.0),
 		transmute(u32)f32(44.0),
 	}
-	bview := [1][]u32{bwords[:]}
-	opts := Run_Options{buffers = bview[:]}
+	bptr, bsp := span_of(bwords[:])
+	opts := Run_Options{spans = {bsp}}
 	oj2: [32][4]f32
 	oi2: [32][4]f32
-	run_f32(&m2.program, nil, 8, 4, oj2[:], temp_scratch(), opts)
-	run_f32(&p_int2, nil, 8, 4, oi2[:], temp_scratch(), opts)
+	run_f32(&m2.program, mem.ptr_to_bytes(&bptr), 8, 4, oj2[:], temp_scratch(), opts)
+	run_f32(&p_int2, mem.ptr_to_bytes(&bptr), 8, 4, oi2[:], temp_scratch(), opts)
 	for px in 0 ..< 32 {
 		testing.expectf(t, jit_vec4_bits_eq(oj2[px], oi2[px]), "px %d: jit=%v interp=%v", px, oj2[px], oi2[px])
 	}
@@ -11039,13 +10611,6 @@ void main() {
 		if !okt {
 			return
 		}
-		tex_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-			// Actively overwrite SIMD registers (including ymm7) with all-zeros / non-mask values.
-			z := #simd[8]f32{0, 0, 0, 0, 0, 0, 0, 0}
-			arr := transmute([8]f32)z
-			b := f32(channel + 1) + arr[0]
-			return {uv.x + b, uv.y + b, lod + b * 0.5, 1.0}
-		}
 		tdata: [16 * 4]f32
 		for i in 0 ..< 16 {
 			tdata[i * 4 + 0] = f32(i + 1) * 0.5
@@ -11053,19 +10618,15 @@ void main() {
 			tdata[i * 4 + 2] = f32(i + 3) * 0.75
 			tdata[i * 4 + 3] = 1.0
 		}
-		sizes := [3][3]i32{{4, 4, 1}, {4, 4, 1}, {4, 4, 1}}
 		imgs_bound := [3]Channel_Image {
 			{data = tdata[:], width = 4, height = 4, components = 4, filter = .Linear},
 			{data = tdata[:], width = 4, height = 4, components = 4, filter = .Nearest},
 			{data = tdata[:], width = 4, height = 4, components = 4, filter = .Nearest},
 		}
-		for opts_t, ti in ([2]Run_Options {
-			{sampler = tex_cb, channel_sizes = sizes[:], channel_images = imgs_bound[:]},
-			{sampler = tex_cb, channel_sizes = sizes[:]},
-		}) {
+		for texs, ti in ([2][]Channel_Image{imgs_bound[:], nil}) {
 			ojt, oit: [32][4]f32
-			run_f32(&mt.program, nil, 8, 4, ojt[:], temp_scratch(), opts_t)
-			run_f32_interp(&mt.program, nil, 8, 4, oit[:], temp_scratch(), opts_t)
+			run_f32_fixed(mt, nil, 8, 4, ojt[:], texs)
+			run_f32_interp_fixed(mt, nil, 8, 4, oit[:], texs)
 			for px in 0 ..< 32 {
 				testing.expectf(t, jit_vec4_bits_eq(ojt[px], oit[px]), "tex case %d px %d: jit=%v interp=%v", ti, px, ojt[px], oit[px])
 			}
@@ -11361,14 +10922,12 @@ void main() {
 			testing.expectf(t, hits >= 3, "expected >=3 runtime r13d==0xFF store checks, found %d", hits)
 		}
 	}
-	p_int := m.program
-	p_int.jit_body, p_int.jit_init = nil, nil
 	for mode in ([2]i32{0, 1}) {
-		blk := [4]u8{}
+		blk := alloc_block(4)
 		(^i32)(&blk[0])^ = mode
 		oj, oi: [30][4]f32
-		run_f32(&m.program, blk[:], 10, 3, oj[:], temp_scratch())
-		run_f32(&p_int, blk[:], 10, 3, oi[:], temp_scratch())
+		run_f32_fixed(m, blk[:], 10, 3, oj[:], nil)
+		run_f32_interp_fixed(m, blk[:], 10, 3, oi[:], nil)
 		for px in 0 ..< 30 {
 			testing.expectf(t, jit_vec4_bits_eq(oj[px], oi[px]), "mode=%d px=%d: jit=%v interp=%v", mode, px, oj[px], oi[px])
 		}
@@ -11401,11 +10960,11 @@ void main() {
 		defer destroy(mm)
 		testing.expectf(t, okm, "src_mat3 compile failed:\n%s", format_errors(em, context.temp_allocator))
 		if okm {
-			blk: [4]u8
+			blk := alloc_block(4)
 			(^i32)(&blk[0])^ = 2
 			oj, oi: [64][4]f32
-			run_f32(&mm.program, blk[:], 16, 4, oj[:], temp_scratch())
-			run_f32_interp(&mm.program, blk[:], 16, 4, oi[:], temp_scratch(), {})
+			run_f32_fixed(mm, blk[:], 16, 4, oj[:], nil)
+			run_f32_interp_fixed(mm, blk[:], 16, 4, oi[:], nil)
 			testing.expect_value(t, oj[0], [4]f32{0, 1, 1, 1})
 			for px in 0 ..< 64 {
 				testing.expectf(t, jit_vec4_bits_eq(oj[px], oi[px]), "mat3 repro px %d: jit=%v interp=%v", px, oj[px], oi[px])
@@ -11443,11 +11002,11 @@ void main() {
 		defer destroy(ms)
 		testing.expectf(t, oks, "src_struct compile failed:\n%s", format_errors(es, context.temp_allocator))
 		if oks {
-			blk: [4]u8
+			blk := alloc_block(4)
 			(^i32)(&blk[0])^ = 2
 			oj, oi: [64][4]f32
-			run_f32(&ms.program, blk[:], 16, 4, oj[:], temp_scratch())
-			run_f32_interp(&ms.program, blk[:], 16, 4, oi[:], temp_scratch(), {})
+			run_f32_fixed(ms, blk[:], 16, 4, oj[:], nil)
+			run_f32_interp_fixed(ms, blk[:], 16, 4, oi[:], nil)
 			for px in 0 ..< 64 {
 				testing.expectf(t, jit_vec4_bits_eq(oj[px], oi[px]), "struct repro px %d: jit=%v interp=%v", px, oj[px], oi[px])
 			}
@@ -11744,16 +11303,6 @@ void main() {
 			return
 		}
 
-		clobber_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-			// Clobber wide SIMD registers inside the callback to verify ymm8..15 save/restore.
-			v0 := #simd[8]f32{uv.x, uv.y, lod, f32(layer), f32(channel), 1.25, 2.5, 3.75}
-			v1 := v0 * #simd[8]f32{3, 5, 7, 11, 13, 17, 19, 23} + #simd[8]f32{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8}
-			v2 := v1 * v0 - v1
-			arr := transmute([8]f32)v2
-			base := f32(channel + 1) + arr[0] * 0.01 + lod * 0.5 + f32(layer) * 2.0
-			return {base + uv.x, base + uv.y * 2.0, base - lod * 0.25, 1.0}
-		}
-
 		img0_data: [16 * 4]f32
 		img1_data: [16 * 4]f32
 		for i in 0 ..< 16 {
@@ -11766,7 +11315,6 @@ void main() {
 			img1_data[i * 4 + 2] = f32(i & 3) * 2.0
 			img1_data[i * 4 + 3] = 0.75
 		}
-		sizes := [3][3]i32{{4, 4, 1}, {4, 4, 1}, {4, 4, 3}}
 		imgs_both := [2]Channel_Image {
 			{data = img0_data[:], width = 4, height = 4, components = 4, filter = .Linear},
 			{data = img1_data[:], width = 4, height = 4, components = 4, filter = .Nearest},
@@ -11780,15 +11328,10 @@ void main() {
 			{data = img1_data[:], width = 4, height = 4, components = 4, filter = .Nearest},
 		}
 
-		for opts, case_idx in ([4]Run_Options {
-			{sampler = clobber_cb, channel_sizes = sizes[:]},
-			{sampler = clobber_cb, channel_sizes = sizes[:], channel_images = imgs_both[:]},
-			{sampler = clobber_cb, channel_sizes = sizes[:], channel_images = imgs_only0[:]},
-			{sampler = clobber_cb, channel_sizes = sizes[:], channel_images = imgs_only1[:]},
-		}) {
+		for texs, case_idx in ([4][]Channel_Image{nil, imgs_both[:], imgs_only0[:], imgs_only1[:]}) {
 			oj, oi: [32][4]f32
-			run_f32(&m.program, nil, 8, 4, oj[:], temp_scratch(), opts)
-			run_f32_interp(&m.program, nil, 8, 4, oi[:], temp_scratch(), opts)
+			run_f32_fixed(m, nil, 8, 4, oj[:], texs)
+			run_f32_interp_fixed(m, nil, 8, 4, oi[:], texs)
 			for px in 0 ..< 32 {
 				for c in 0 ..< 4 {
 					diff := abs(oj[px][c] - oi[px][c])
@@ -11911,13 +11454,6 @@ void main() {
 			return
 		}
 
-		count_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-			cnt := (^int)(user)
-			cnt^ += 1
-			b := f32(channel + 1) * 0.5
-			return {b + uv.x, b + uv.y, b * 0.25 + lod, 0.875}
-		}
-
 		tex1: [16 * 1]f32
 		tex2: [16 * 2]f32
 		tex4: [16 * 4]f32
@@ -11929,10 +11465,6 @@ void main() {
 			tex4[i * 4 + 1] = f32(i % 5) * 0.3 + 0.2
 			tex4[i * 4 + 2] = f32(i & 3) * 0.4 + 0.3
 			tex4[i * 4 + 3] = f32(i % 3) * 0.25 + 0.25
-		}
-		sizes: [8][3]i32
-		for &sz in sizes {
-			sz = {4, 4, 1}
 		}
 
 		for comps in ([3]int{1, 2, 4}) {
@@ -11946,24 +11478,9 @@ void main() {
 							imgs[ch] = {data = data, width = 4, height = 4, components = comps, filter = filt}
 						}
 					}
-					cnt_j, cnt_i := 0, 0
 					oj, oi: [24][4]f32
-					opts_j := Run_Options {
-						sampler        = count_cb,
-						user           = &cnt_j,
-						channel_sizes  = sizes[:],
-						channel_images = imgs[:],
-					}
-					opts_i := opts_j
-					opts_i.user = &cnt_i
-					run_f32(&m.program, nil, 6, 4, oj[:], temp_scratch(), opts_j)
-					run_f32_interp(&m.program, nil, 6, 4, oi[:], temp_scratch(), opts_i)
-					testing.expectf(
-						t,
-						cnt_j == cnt_i,
-						"comps=%d filt=%v mode=%d: callback count jit=%d interp=%d",
-						comps, filt, mode, cnt_j, cnt_i,
-					)
+					run_f32_fixed(m, nil, 6, 4, oj[:], imgs[:])
+					run_f32_interp_fixed(m, nil, 6, 4, oi[:], imgs[:])
 					for px in 0 ..< 24 {
 						for c in 0 ..< 4 {
 							diff := abs(oj[px][c] - oi[px][c])
@@ -12007,13 +11524,14 @@ test_jit_load_buf_bounds_and_cold :: proc(t: ^testing.T) {
 		}
 		append(&code_f1, Instr{op = .Splat, n = 4, dst = 4, a = 4})
 
+		ptr_offsets_sz := [1]int{8}
 		p_v4 := Program {
 			code        = code_v4[:],
 			fills       = fills_sz[:],
 			outputs     = outputs_sz[:],
 			num_slots   = 16,
 			num_masks   = 2,
-			num_buffers = 1,
+			ptr_offsets = ptr_offsets_sz[:],
 			stage       = .Fragment,
 		}
 		jit_compile(&p_v4)
@@ -12025,7 +11543,7 @@ test_jit_load_buf_bounds_and_cold :: proc(t: ^testing.T) {
 			outputs     = outputs_sz[:],
 			num_slots   = 16,
 			num_masks   = 2,
-			num_buffers = 1,
+			ptr_offsets = ptr_offsets_sz[:],
 			stage       = .Fragment,
 		}
 		jit_compile(&p_f1)
@@ -12050,28 +11568,30 @@ test_jit_load_buf_bounds_and_cold :: proc(t: ^testing.T) {
 	//    (catches off-by-one `lea [rax + (n - 2)]` and `ja` vs `jae` overreads!).
 	src := `#version 310 es
 precision highp float;
-layout(std430, binding = 0) readonly buffer B0 { float f[]; } b0;
-layout(std430, binding = 1) readonly buffer B1 { vec2  v2[]; } b1;
-layout(std430, binding = 2) readonly buffer B2 { vec4  v4[]; } b2;
-uniform uint uMode;
-uniform uint uIdx;
+push P {
+    uint uMode;
+    uint uIdx;
+    readonly float* f;
+    readonly vec2*  v2;
+    readonly vec4*  v4;
+} p;
 layout(location = 0) out vec4 o0;
 layout(location = 1) out vec4 o1;
 void main() {
 	uint lane = uint(int(gl_FragCoord.y) * 4 + int(gl_FragCoord.x));
-	uint w = uIdx;
-	if (uMode == 1u) {
+	uint w = p.uIdx;
+	if (p.uMode == 1u) {
 		if      (lane == 0u) w = 0u;
-		else if (lane == 1u) w = uIdx;
-		else if (lane == 2u) w = uIdx + 1u;
-		else if (lane == 3u) w = uIdx + 2u;
-		else if (lane == 4u) w = uIdx + 3u;
+		else if (lane == 1u) w = p.uIdx;
+		else if (lane == 2u) w = p.uIdx + 1u;
+		else if (lane == 3u) w = p.uIdx + 2u;
+		else if (lane == 4u) w = p.uIdx + 3u;
 		else if (lane == 5u) w = 0x7fffffffu;
 		else if (lane == 6u) w = 0xfffffffeu;
 		else                 w = 0xffffffffu;
 	}
-	o0 = b2.v4[w];
-	o1 = vec4(b1.v2[w], b0.f[w], b0.f[w + 3u]);
+	o0 = p.v4[w];
+	o1 = vec4(p.v2[w], p.f[w], p.f[w + 3u]);
 }
 `
 	// Direct stride=1, off=0 IR program emitting separate outputs for n = 4 (t0.xyzw),
@@ -12097,6 +11617,7 @@ void main() {
 		{op = .Load_Buf, n = 3, k = 0, dst = 8,  a = 6, b = 1, c = 0}, // n = 3 -> t1.w = slot 10
 		{op = .Mov, n = 1, dst = 23, a = 10},
 	}
+	ptr_offs := [1]int{8}
 	p_ir := Program {
 		code        = code_ir[:],
 		fills       = fills[:],
@@ -12105,7 +11626,7 @@ void main() {
 		consts      = consts[:],
 		num_slots   = 28,
 		num_masks   = 2,
-		num_buffers = 1,
+		ptr_offsets = ptr_offs[:],
 		stage       = .Fragment,
 	}
 	jit_compile(&p_ir)
@@ -12145,17 +11666,18 @@ void main() {
 			}
 		}
 		sub := backing_words[:sub_len]
+		sub_ptr, sub_sp := span_of(sub)
 		for mode in u32(0) ..= 1 {
 			for u_idx in test_indices {
-				unif_ir: [8]u8
+				unif_ir: [16]u8
 				(^u32)(&unif_ir[0])^ = u_idx
 				(^u32)(&unif_ir[4])^ = mode
-				bufs1 := [1][]u32{sub}
+				(^u64)(&unif_ir[8])^ = sub_ptr
 				tj0, tj1, ti0, ti1: [16][4]f32
 				tjs := [2][][4]f32{tj0[:], tj1[:]}
 				tis := [2][][4]f32{ti0[:], ti1[:]}
-				run_targets(&p_ir, unif_ir[:], 8, 2, tjs[:], temp_scratch(), {buffers = bufs1[:]})
-				run_targets(&p_ir_int, unif_ir[:], 8, 2, tis[:], temp_scratch(), {buffers = bufs1[:]})
+				run_targets(&p_ir, unif_ir[:], 8, 2, tjs[:], temp_scratch(), {spans = {sub_sp}})
+				run_targets(&p_ir_int, unif_ir[:], 8, 2, tis[:], temp_scratch(), {spans = {sub_sp}})
 				for px in 0 ..< 16 {
 					testing.expectf(
 						t,
@@ -12171,20 +11693,13 @@ void main() {
 					)
 				}
 
-				unif: [16]u8
-				for u in m2.uniforms {
-					if u.name == "uMode" {
-						(^u32)(&unif[u.offset])^ = mode
-					} else if u.name == "uIdx" {
-						(^u32)(&unif[u.offset])^ = u_idx
-					}
-				}
-				bufs3 := [3][]u32{sub, sub, sub}
+				Lb_Push :: struct { uMode, uIdx: u32, f, v2, v4: u64 }
+				lbpush := Lb_Push{uMode = mode, uIdx = u_idx, f = sub_ptr, v2 = sub_ptr, v4 = sub_ptr}
 				gj0, gj1, gi0, gi1: [8][4]f32
 				gjs := [2][][4]f32{gj0[:], gj1[:]}
 				gis := [2][][4]f32{gi0[:], gi1[:]}
-				run_targets(&m2.program, unif[:], 4, 2, gjs[:], temp_scratch(), {buffers = bufs3[:]})
-				run_targets(&p_m2_int, unif[:], 4, 2, gis[:], temp_scratch(), {buffers = bufs3[:]})
+				run_targets(&m2.program, mem.ptr_to_bytes(&lbpush), 4, 2, gjs[:], temp_scratch(), {spans = {sub_sp}})
+				run_targets(&p_m2_int, mem.ptr_to_bytes(&lbpush), 4, 2, gis[:], temp_scratch(), {spans = {sub_sp}})
 				for px in 0 ..< 8 {
 					testing.expectf(
 						t,
@@ -12223,7 +11738,8 @@ void main() {
 			for i in 6 ..< 16 {
 				big_backing[(int(1) << 31) + i] = transmute(u32)f32(700 + i * 19)
 			}
-			big_slice := big_backing[:BIG_WORDS]
+			big_ptr := u64(uintptr(raw_data(reserved)))
+			big_sp := Gpu_Span{base = big_ptr, bytes = reserved[:BIG_WORDS * 4]}
 			big_indices := [?]u32 {
 				0,
 				2,
@@ -12235,17 +11751,17 @@ void main() {
 				0x8000_0006, // index == len above 2^31 (n=1 sentinel!)
 				0xFFFF_FFFE, // wraps 0xFFFF_FFFE, 0xFFFF_FFFF (OOB), 0, 1 (in bounds at page 0!)
 			}
-			bufs_big := [1][]u32{big_slice}
 			for mode in u32(0) ..= 1 {
 				for u_idx in big_indices {
-					unif_ir: [8]u8
+					unif_ir: [16]u8
 					(^u32)(&unif_ir[0])^ = u_idx
 					(^u32)(&unif_ir[4])^ = mode
+					(^u64)(&unif_ir[8])^ = big_ptr
 					tj0, tj1, ti0, ti1: [16][4]f32
 					tjs := [2][][4]f32{tj0[:], tj1[:]}
 					tis := [2][][4]f32{ti0[:], ti1[:]}
-					run_targets(&p_ir, unif_ir[:], 8, 2, tjs[:], temp_scratch(), {buffers = bufs_big[:]})
-					run_targets(&p_ir_int, unif_ir[:], 8, 2, tis[:], temp_scratch(), {buffers = bufs_big[:]})
+					run_targets(&p_ir, unif_ir[:], 8, 2, tjs[:], temp_scratch(), {spans = {big_sp}})
+					run_targets(&p_ir_int, unif_ir[:], 8, 2, tis[:], temp_scratch(), {spans = {big_sp}})
 					for px in 0 ..< 16 {
 						testing.expectf(t, jit_vec4_bits_eq(tj0[px], ti0[px]), "IR >2^31 mode=%d uIdx=0x%x t0 px=%d: jit=%v interp=%v", mode, u_idx, px, tj0[px], ti0[px])
 						testing.expectf(t, jit_vec4_bits_eq(tj1[px], ti1[px]), "IR >2^31 mode=%d uIdx=0x%x t1 px=%d: jit=%v interp=%v", mode, u_idx, px, tj1[px], ti1[px])
@@ -12254,68 +11770,6 @@ void main() {
 			}
 		}
 	}
-}
-
-
-// Options.num_work_groups_uniform: gl_NumWorkGroups is a uvec3
-// oksl_NumWorkGroups in every GPU backend while the CPU reads run_compute's
-// groups, whatever the block holds.
-@(test)
-test_num_work_groups_uniform :: proc(t: ^testing.T) {
-	num := "#version 310 es\nlayout(local_size_x = 4) in;\nbuffer B { uint w[]; } b;\nvoid main() {\n    b.w[0] = gl_NumWorkGroups.x;\n}"
-	m, errs, ok := compile(num, {profile = .Glsl, stage = .Compute})
-	testing.expectf(t, ok, "without option: %v", errs)
-	destroy(m)
-	// The option's uvec3 is not the shader's: one of its own named
-	// oksl_NumWorkGroups keeps its name, offset and field everywhere.
-	uni := "#version 310 es\nlayout(local_size_x = 4) in;\nuniform float uK;\nuniform uvec3 oksl_NumWorkGroups;\nbuffer B { uint w[]; } b;\nvoid main() {\n    uint i = gl_LocalInvocationIndex;\n    b.w[i] = gl_NumWorkGroups[i % 3u] + uint(uK) + oksl_NumWorkGroups[i % 3u] * 100u;\n}"
-	m, errs, ok = compile(uni, {profile = .Glsl, stage = .Compute, num_work_groups_uniform = true})
-	testing.expectf(t, ok, "with the uniform: %v", errs)
-	if ok {
-		if have_spirv_val() {
-			expect_valid_spirv(t, "num_work_groups_uniform", m.spirv)
-		}
-		// Reflection: the shader's two uniforms, and the option's offset
-		// after them.
-		testing.expectf(t, len(m.uniforms) == 2 && m.uniforms[1].name == "oksl_NumWorkGroups" && m.uniforms[1].offset == 16, "uniforms %v", m.uniforms)
-		uoff, ut, found := uniform_offset(m, "oksl_NumWorkGroups")
-		testing.expectf(t, found && ut == vec_type(.Uint, 3) && uoff == 16, "the shader's oksl_NumWorkGroups at %d, %v", uoff, ut)
-		off := m.num_work_groups_offset
-		testing.expectf(t, off == 32 && m.block_size >= off + 12, "num_work_groups_offset %d in %d bytes", off, m.block_size)
-		// MSL: one field each, the option's outside the ok_ prefix.
-		st := m.msl[strings.index(m.msl, "struct Oksl_Uniforms {"):]
-		st = st[:strings.index(st, "};")]
-		testing.expectf(t, strings.count(st, "ok_oksl_NumWorkGroups;") == 1 && strings.count(st, "oksl_num_work_groups;") == 1 && !strings.contains(m.msl, "$"), "MSL uniforms %s", st)
-		testing.expect(t, !strings.contains(m.msl, "threadgroups_per_grid"))
-		for w, k in m.spirv {
-			// OpDecorate ... BuiltIn NumWorkgroups.
-			testing.expect(t, !(w == 0x0004_0047 && k + 3 < len(m.spirv) && m.spirv[k + 2] == 11 && m.spirv[k + 3] == BUILTIN_NUM_WORKGROUPS))
-		}
-		// The CPU reads the groups, not the block's garbage there, and the
-		// shader's own uniform from the block.
-		block := make([]u8, m.block_size, context.temp_allocator)
-		set_uniform(m, block, "uK", {1})
-		set_uniform(m, block, "oksl_NumWorkGroups", {4, 5, 6})
-		bad := [3]u32{1000, 2000, 3000}
-		copy(block[off:], slice.to_bytes(bad[:]))
-		words := make([]u32, 4, context.temp_allocator)
-		bufs := [1][]u32{words}
-		scratch: Scratch
-		run_compute(&m.program, block, {1, 5, 7}, &scratch, {buffers = bufs[:]})
-		scratch_destroy(&scratch)
-		testing.expectf(t, slice.equal(words, []u32{402, 506, 608, 402}), "the CPU read %v", words)
-	}
-	destroy(m)
-	// The option off is the old interface (the built-in), and an unused
-	// one reflects -1.
-	m, errs, ok = compile(uni, {profile = .Glsl, stage = .Compute})
-	if testing.expectf(t, ok, "%v", errs) {
-		testing.expect(t, m.num_work_groups_offset == -1 && len(m.uniforms) == 2 && strings.contains(m.msl, "threadgroups_per_grid"))
-	}
-	destroy(m)
-	m, errs, ok = compile("#version 310 es\nlayout(local_size_x = 1) in;\nbuffer B { uint w[]; } b;\nvoid main() { b.w[0] = 1u; }", {profile = .Glsl, stage = .Compute, num_work_groups_uniform = true})
-	testing.expectf(t, ok && m.num_work_groups_offset == -1 && m.block_size == 0, "unused: %v %d", errs, m.num_work_groups_offset)
-	destroy(m)
 }
 
 // ---- compute in the JIT ---------------------------------------------------------------
@@ -12352,17 +11806,54 @@ Cjit_Image :: struct {
 
 @(private = "file")
 Cjit_Run :: struct {
-	bufs:    [][]u32, // backing arrays, CJIT_PAD words longer than given
-	imgs:    [][]u8,
-	opts:    Run_Options,
+	mod:      ^Module,
+	bufs:     [][]u32, // backing arrays, CJIT_PAD words longer than given
+	given:    [][]u32,
+	imgs:     [][]u8,
+	push:     []u8,
+	spans:    []Gpu_Span,
+	textures: []Channel_Image,
+	opts:     Run_Options,
 }
 
 @(private = "file")
-cjit_make_run :: proc(m: ^Module, buf_words: []int, imgs: []Cjit_Image, seed: u32, init: proc(bi: int, words: []u32) = nil) -> Cjit_Run {
+cjit_pack_push :: proc(m: ^Module, r: ^Cjit_Run) {
+	bi, imi, ti, si := 0, 0, 0, 0
+	for f in m.push.fields {
+		#partial switch f.kind {
+		case .Pointer:
+			if bi < len(r.given) {
+				ptr := u64(uintptr(raw_data(r.given[bi])))
+				mem.copy(&r.push[f.offset], &ptr, 8)
+				r.spans[bi] = {base = ptr, bytes = slice.to_bytes(r.given[bi])}
+			} else {
+				zero := u64(0)
+				mem.copy(&r.push[f.offset], &zero, 8)
+			}
+			bi += 1
+		case .Image:
+			idx := u32(imi)
+			mem.copy(&r.push[f.offset], &idx, 4)
+			imi += 1
+		case .Texture:
+			idx := u32(ti)
+			mem.copy(&r.push[f.offset], &idx, 4)
+			ti += 1
+		case .Sampler:
+			h := oplat_sampler_index(r.textures[si].filter, r.textures[si].wrap) if si < len(r.textures) else u32(0)
+			mem.copy(&r.push[f.offset], &h, 4)
+			si += 1
+		}
+	}
+}
+
+@(private = "file")
+cjit_make_run :: proc(m: ^Module, block: []u8, buf_words: []int, imgs: []Cjit_Image, seed: u32, init: proc(bi: int, words: []u32) = nil, textures: []Channel_Image = nil) -> Cjit_Run {
 	r: Cjit_Run
+	r.mod = m
 	st := seed | 1
 	r.bufs = make([][]u32, len(buf_words), context.temp_allocator)
-	given := make([][]u32, len(buf_words), context.temp_allocator)
+	r.given = make([][]u32, len(buf_words), context.temp_allocator)
 	for n, i in buf_words {
 		r.bufs[i] = make([]u32, n + CJIT_PAD, context.temp_allocator)
 		for &w in r.bufs[i] {
@@ -12371,7 +11862,7 @@ cjit_make_run :: proc(m: ^Module, buf_words: []int, imgs: []Cjit_Image, seed: u3
 		if init != nil {
 			init(i, r.bufs[i][:n])
 		}
-		given[i] = r.bufs[i][:n]
+		r.given[i] = r.bufs[i][:n]
 	}
 	r.imgs = make([][]u8, len(imgs), context.temp_allocator)
 	sims := make([]Storage_Image, len(imgs), context.temp_allocator)
@@ -12385,7 +11876,19 @@ cjit_make_run :: proc(m: ^Module, buf_words: []int, imgs: []Cjit_Image, seed: u3
 		}
 		sims[i] = {data = r.imgs[i][:size], width = im.w, height = im.h, stride = im.stride, format = im.format}
 	}
-	r.opts = {buffers = given, images = sims}
+	r.push = alloc_block(max(m.push.size, 1))
+	if len(block) > 0 {
+		copy(r.push, block[:min(len(block), len(r.push))])
+	}
+	r.spans = make([]Gpu_Span, len(buf_words), context.temp_allocator)
+	r.textures = textures
+	cjit_pack_push(m, &r)
+	r.opts = {
+		images   = sims,
+		spans    = r.spans,
+		textures = textures,
+		samplers = OPLAT_SAMPLERS[:] if len(textures) > 0 else nil,
+	}
 	return r
 }
 
@@ -12393,10 +11896,10 @@ cjit_make_run :: proc(m: ^Module, buf_words: []int, imgs: []Cjit_Image, seed: u3
 cjit_clone_run :: proc(r: Cjit_Run) -> Cjit_Run {
 	c := r
 	c.bufs = make([][]u32, len(r.bufs), context.temp_allocator)
-	given := make([][]u32, len(r.bufs), context.temp_allocator)
+	c.given = make([][]u32, len(r.bufs), context.temp_allocator)
 	for b, i in r.bufs {
 		c.bufs[i] = slice.clone(b, context.temp_allocator)
-		given[i] = c.bufs[i][:len(r.opts.buffers[i])]
+		c.given[i] = c.bufs[i][:len(r.given[i])]
 	}
 	c.imgs = make([][]u8, len(r.imgs), context.temp_allocator)
 	sims := slice.clone(r.opts.images, context.temp_allocator)
@@ -12404,8 +11907,11 @@ cjit_clone_run :: proc(r: Cjit_Run) -> Cjit_Run {
 		c.imgs[i] = slice.clone(b, context.temp_allocator)
 		sims[i].data = c.imgs[i][:len(r.opts.images[i].data)]
 	}
-	c.opts.buffers = given
+	c.push = slice.clone(r.push, context.temp_allocator)
+	c.spans = make([]Gpu_Span, len(r.spans), context.temp_allocator)
+	cjit_pack_push(r.mod, &c)
 	c.opts.images = sims
+	c.opts.spans = c.spans
 	return c
 }
 
@@ -12417,7 +11923,7 @@ cjit_expect_same :: proc(t: ^testing.T, what: string, a, b: Cjit_Run, words_same
 	for _, i in a.bufs {
 		for w, j in a.bufs[i] {
 			if w != b.bufs[i][j] && (words_same == nil || !words_same(i, j, w, b.bufs[i][j])) {
-				testing.expectf(t, false, "%s: buffer %d word %d (of %d): jit %08x interp %08x", what, i, j, len(a.opts.buffers[i]), w, b.bufs[i][j], loc = loc)
+				testing.expectf(t, false, "%s: buffer %d word %d (of %d): jit %08x interp %08x", what, i, j, len(a.given[i]), w, b.bufs[i][j], loc = loc)
 				same = false
 				break
 			}
@@ -12449,18 +11955,14 @@ cjit_interp :: proc(p: ^Program, uniforms: []u8, groups: [3]int, opts: Run_Optio
 // expects identical memory; also that the JIT compiled it (`want_jit`) when
 // this machine has one.
 @(private = "file")
-cjit_compare :: proc(t: ^testing.T, what: string, m: ^Module, block: []u8, groups: [3]int, buf_words: []int, imgs: []Cjit_Image = nil, seed: u32 = 1, extra: Run_Options = {}, want_jit := true, first_group := 0, group_count := -1, init: proc(bi: int, words: []u32) = nil, words_same: proc(buf, word: int, a, b: u32) -> bool = nil, loc := #caller_location) -> bool {
+cjit_compare :: proc(t: ^testing.T, what: string, m: ^Module, block: []u8, groups: [3]int, buf_words: []int, imgs: []Cjit_Image = nil, seed: u32 = 1, want_jit := true, first_group := 0, group_count := -1, init: proc(bi: int, words: []u32) = nil, words_same: proc(buf, word: int, a, b: u32) -> bool = nil, textures: []Channel_Image = nil, loc := #caller_location) -> bool {
 	if cjit_available() {
 		testing.expectf(t, (m.program.jit_body != nil) == want_jit, "%s: jit compiled %v, want %v", what, m.program.jit_body != nil, want_jit, loc = loc)
 	}
-	ra := cjit_make_run(m, buf_words, imgs, seed, init)
-	ra.opts.sampler = extra.sampler
-	ra.opts.user = extra.user
-	ra.opts.channel_sizes = extra.channel_sizes
-	ra.opts.channel_images = extra.channel_images
+	ra := cjit_make_run(m, block, buf_words, imgs, seed, init, textures)
 	rb := cjit_clone_run(ra)
-	run_compute(&m.program, block, groups, temp_scratch(), ra.opts, first_group, group_count)
-	cjit_interp(&m.program, block, groups, rb.opts, first_group, group_count)
+	run_compute(&m.program, ra.push[:m.push.size], groups, temp_scratch(), ra.opts, first_group, group_count)
+	cjit_interp(&m.program, rb.push[:m.push.size], groups, rb.opts, first_group, group_count)
 	return cjit_expect_same(t, what, ra, rb, words_same, loc)
 }
 
@@ -12477,6 +11979,10 @@ cjit_compile :: proc(t: ^testing.T, src: string, loc := #caller_location) -> (^M
 
 @(private = "file")
 cjit_set_u32 :: proc(m: ^Module, block: []u8, name: string, v: u32, index := 0) {
+	if f, ok := find_push_field(m, name); ok {
+		(^u32)(&block[f.offset + index * 4])^ = v
+		return
+	}
 	u, ok := find_uniform(m, name)
 	if ok {
 		(^u32)(&block[u.offset + index * u.stride])^ = v
@@ -12508,7 +12014,7 @@ test_compute_jit_eligibility :: proc(t: ^testing.T) {
 		{"local_size_x = 16", "memoryBarrierShared(); memoryBarrierBuffer(); o.w[gl_LocalInvocationIndex] = 1u;", true},
 	}
 	for c in cases {
-		src := fmt.tprintf("#version 310 es\nlayout(%s) in;\nbuffer O {{ uint w[]; }} o;\nshared uint s[16];\nvoid main() {{ %s }}\n", c.size, c.body)
+		src := fmt.tprintf("#version 310 es\nlayout(%s) in;\npush O {{ uint* w; }} o;\nshared uint s[16];\nvoid main() {{ %s }}\n", c.size, c.body)
 		m, ok := cjit_compile(t, src)
 		if !ok {
 			continue
@@ -12551,7 +12057,7 @@ test_compute_jit_workgroup_shapes :: proc(t: ^testing.T) {
 	for sh in shapes {
 		src := fmt.tprintf(`#version 310 es
 layout(local_size_x = %d, local_size_y = %d, local_size_z = %d) in;
-buffer O {{ uint w[]; }} o;
+push O {{ uint* w; }} o;
 void main() {{
     uint wg = (gl_WorkGroupID.z * gl_NumWorkGroups.y + gl_WorkGroupID.y) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     uint n = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
@@ -12591,56 +12097,60 @@ test_compute_jit_buffer_stores :: proc(t: ^testing.T) {
 	srcs := [?]string {
 		`#version 310 es
 layout(local_size_x = 12) in;
-readonly buffer R { uint idx[]; } r;
-buffer B0 { uint w[]; } b0;
-buffer B1 { uvec2 v[]; } b1;
-buffer B2 { vec3 v[]; } b2;
-buffer B3 { uint w[]; } b3;
-buffer B4 { uvec2 v[]; } b4;
-uniform uint uMode;
+push P {
+    readonly uint* idx;
+    uint* w0;
+    uvec2* v1;
+    vec3* v2;
+    uint* w3;
+    uvec2* v4;
+    uint uMode;
+} p;
 void main() {
     uint i = gl_LocalInvocationIndex;
     uint g = gl_GlobalInvocationID.x;
-    uint j = r.idx[(g + uMode * 5u) % 24u];
+    uint j = p.idx[(g + p.uMode * 5u) % 24u];
     if ((i & 3u) != 3u) {
-        b0.w[j] = g * 3u + 1u;
+        p.w0[j] = g * 3u + 1u;
     }
-    b1.v[j] = uvec2(g, g ^ 0xabcdu);
-    b2.v[j] = vec3(float(g), -0.0, uintBitsToFloat(0x7fc00001u + g));
+    p.v1[j] = uvec2(g, g ^ 0xabcdu);
+    p.v2[j] = vec3(float(g), -0.0, uintBitsToFloat(0x7fc00001u + g));
     if (i > 7u) {
-        b4.v[j + 1u].y = g + 100u;
+        p.v4[j + 1u].y = g + 100u;
     }
-    b4.v[5].x = g;
-    b3.w[g] = g * 7u;
-    b3.w[g] += r.idx[g % 24u] + b3.w[g];
+    p.v4[5].x = g;
+    p.w3[g] = g * 7u;
+    p.w3[g] += p.idx[g % 24u] + p.w3[g];
 }
 `,
 		`#version 310 es
 layout(local_size_x = 12) in;
-readonly buffer R { uint idx[]; } r;
-buffer B0 { vec4 v[]; } b0;
 struct S { uint a; vec2 b; uvec3 c; };
-buffer B1 { S s[]; } b1;
-buffer B2 { uint w[]; } b2;
-buffer B3 { uint w[]; } b3;
-buffer B4 { uvec2 v[]; } b4;
-buffer B5 { vec4 v[]; } b5;
-uniform uint uMode;
+push P {
+    readonly uint* idx;
+    vec4* v0;
+    S* s1;
+    uint* w2;
+    uint* w3;
+    uvec2* v4;
+    vec4* v5;
+    uint uMode;
+} p;
 void main() {
     uint i = gl_LocalInvocationIndex;
     uint g = gl_GlobalInvocationID.x;
-    uint j = r.idx[(g + uMode * 5u) % 24u];
-    b0.v[j] = vec4(float(g), float(i), -1.5, float(j));
-    b1.s[j].c.y = g;
-    b1.s[j].b = vec2(float(g) * 0.5);
-    b1.s[j].a = j;
-    b4.v[j] = uvec2(g, j);
-    b5.v[j] = vec4(float(g));
+    uint j = p.idx[(g + p.uMode * 5u) % 24u];
+    p.v0[j] = vec4(float(g), float(i), -1.5, float(j));
+    p.s1[j].c.y = g;
+    p.s1[j].b = vec2(float(g) * 0.5);
+    p.s1[j].a = j;
+    p.v4[j] = uvec2(g, j);
+    p.v5[j] = vec4(float(g));
     if ((i & 1u) == 0u) {
-        b3.w[j] = g;
+        p.w3[j] = g;
     }
-    b5.v[g + 60u].zw = vec2(float(i), 2.0);
-    b2.w[g] = floatBitsToUint(b5.v[g + 60u].z) + b2.w[g];
+    p.v5[g + 60u].zw = vec2(float(i), 2.0);
+    p.w2[g] = floatBitsToUint(p.v5[g + 60u].z) + p.w2[g];
 }
 `,
 	}
@@ -12651,7 +12161,7 @@ void main() {
 			continue
 		}
 		defer destroy(m)
-		block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+		block := alloc_block(max(m.push.size, 16))
 		init := proc(bi: int, words: []u32) {
 			if bi == 0 {
 				table := [24]u32{0, 1, 2, 8, 9, 10, 11, 40, 41, 42, 0xffff_ffff, 0xffff_fffe, 0x7fff_ffff, 0x8000_0000, 0x4000_0000, 3, 3, 3, 5, 7, 17, 18, 22, 4}
@@ -12673,42 +12183,36 @@ void main() {
 test_compute_jit_images :: proc(t: ^testing.T) {
 	src := `#version 310 es
 layout(local_size_x = 8, local_size_y = 3) in;
-layout(rgba8) readonly uniform highp image2D i8;
-layout(rgba16f) readonly uniform highp image2D i16;
-layout(rgba32f) readonly uniform highp image2D i32f;
-layout(r32f) uniform highp image2D rf;
-layout(r32ui) uniform highp uimage2D ru;
-layout(r32i) uniform highp iimage2D ri;
-layout(rgba8) writeonly uniform highp image2D o8;
-layout(rgba16f) writeonly uniform highp image2D o16;
-layout(rgba32f) writeonly uniform highp image2D o32;
-layout(r32f) writeonly uniform highp image2D e0;
-readonly buffer V { vec4 v[]; } vals;
-buffer O { uvec4 w[]; } o;
-uniform ivec2 uOff;
+push P {
+    layout(rgba8) image2D i8;
+    layout(rgba16f) image2D i16;
+    layout(rgba8) writeonly image2D o8;
+    layout(rgba16f) writeonly image2D o16;
+    layout(rgba8) writeonly image2D e0;
+    readonly vec4* vals;
+    uvec4* o;
+    ivec2 uOff;
+} p;
+vec4 load_ro(readonly image2D im, ivec2 q) { return imageLoad(im, q); }
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
     uint k = gl_GlobalInvocationID.y * 24u + gl_GlobalInvocationID.x;
-    ivec2 q = ivec2(g.x * 3 - 7, g.y * 2 - 3) + uOff;
-    vec4 v = vals.v[k % 61u];
-    o.w[k * 8u] = floatBitsToUint(imageLoad(i8, q));
-    o.w[k * 8u + 1u] = floatBitsToUint(imageLoad(i16, q));
-    o.w[k * 8u + 2u] = floatBitsToUint(imageLoad(i32f, q));
-    o.w[k * 8u + 3u] = floatBitsToUint(imageLoad(rf, q)) ^ imageLoad(ru, q) ^ uvec4(imageLoad(ri, q));
-    o.w[k * 8u + 4u] = uvec4(imageSize(i8), imageSize(o16)) ^ uvec4(imageSize(e0), imageSize(ri));
-    o.w[k * 8u + 5u] = floatBitsToUint(imageLoad(i32f, q.yx).wzyx);
-    imageStore(rf, q, v.zyxw);
-    imageStore(ru, q + ivec2(1, 0), uvec4(k * 7u, 1u, 2u, 3u));
-    imageStore(ri, q.yx, ivec4(-int(k), 0, 0, 0));
+    ivec2 q = ivec2(g.x * 3 - 7, g.y * 2 - 3) + p.uOff;
+    vec4 v = p.vals[k % 61u];
+    p.o[k * 8u] = floatBitsToUint(load_ro(p.i8, q));
+    p.o[k * 8u + 1u] = floatBitsToUint(imageLoad(p.i16, q));
+    p.o[k * 8u + 2u] = floatBitsToUint(imageLoad(p.i16, q.yx).wzyx);
+    p.o[k * 8u + 3u] = floatBitsToUint(imageLoad(p.i8, q)) ^ floatBitsToUint(imageLoad(p.i16, q));
+    p.o[k * 8u + 4u] = uvec4(imageSize(p.i8), imageSize(p.o16)) ^ uvec4(imageSize(p.e0), imageSize(p.o8));
+    imageStore(p.i8, q, v.zyxw);
+    imageStore(p.i16, q.yx, v * 0.5);
     if ((k & 3u) != 1u) {
-        imageStore(o8, q, v);
+        imageStore(p.o8, q, v);
     }
-    imageStore(o8, ivec2(g.x / 2, 5), v.wxyz);
-    imageStore(o16, q, v * 3.0);
-    imageStore(o32, q, v.yxwz);
-    imageStore(o32, ivec2(1, 1), vec4(float(k)));
-    imageStore(e0, q, v);
-    o.w[k * 8u + 6u] = floatBitsToUint(imageLoad(rf, q)) ^ imageLoad(ru, q + ivec2(1, 0));
+    imageStore(p.o8, ivec2(g.x / 2, 5), v.wxyz);
+    imageStore(p.o16, q, v * 3.0);
+    imageStore(p.e0, q, v);
+    p.o[k * 8u + 5u] = floatBitsToUint(imageLoad(p.i8, q)) ^ floatBitsToUint(imageLoad(p.i16, q.yx));
 }
 `
 	m, ok := cjit_compile(t, src)
@@ -12716,18 +12220,13 @@ void main() {
 		return
 	}
 	defer destroy(m)
-	// Binding order: readonly first (i8, i16, i32f), then read-write and writeonly.
+	// Handle order: push declaration order (i8, i16, o8, o16, e0).
 	imgs := [?]Cjit_Image {
 		{11, 7, 0, .Rgba8},
 		{9, 6, 9 * 8 + 24, .Rgba16f},
-		{10, 8, 10 * 16 + 4, .Rgba32f},
-		{13, 9, 0, .R32f},
-		{12, 9, 12 * 4 + 12, .R32ui},
-		{9, 13, 0, .R32i},
 		{12, 8, 12 * 4 + 8, .Rgba8},
 		{12, 9, 0, .Rgba16f},
-		{9, 9, 9 * 16 + 16, .Rgba32f},
-		{0, 0, 0, .R32f},
+		{0, 0, 0, .Rgba8},
 	}
 	init := proc(bi: int, words: []u32) {
 		if bi != 0 {
@@ -12745,13 +12244,10 @@ void main() {
 			}
 		}
 	}
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(m.push.size, 16))
 	offs := [?][2]i32{{0, 0}, {2, 1}, {-3, 4}, {7, -2}, {-20, -20}, {1 << 30, 0}, {0, -(1 << 30)}}
 	for off, oi in offs {
-		u, uok := find_uniform(m, "uOff")
-		if uok {
-			(^[2]i32)(&block[u.offset])^ = off
-		}
+		set_push_raw(m, block, "uOff", off)
 		cjit_compare(t, fmt.tprintf("images off %v", off), m, block, {3, 2, 1}, {61 * 4, 48 * 8 * 4}, imgs[:], seed = 11 + u32(oi), init = init)
 	}
 }
@@ -12765,11 +12261,13 @@ test_jit_image_load_rgba8_lut :: proc(t: ^testing.T) {
 	}
 	src := `#version 310 es
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(rgba8) readonly uniform highp image2D src;
-buffer O { uvec4 w[]; } o;
+push P {
+    layout(rgba8) image2D src;
+    uvec4* w;
+} p;
 void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    o.w[p.y * 8 + p.x] = floatBitsToUint(imageLoad(src, p));
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    p.w[pos.y * 8 + pos.x] = floatBitsToUint(imageLoad(p.src, pos));
 }
 `
 	m, ok := cjit_compile(t, src)
@@ -12781,9 +12279,9 @@ void main() {
 	for &b, i in init_px {
 		b = u8(i)
 	}
-	ra := cjit_make_run(m, {8 * 8 * 4}, {{8, 8, 0, .Rgba8}}, 3)
+	ra := cjit_make_run(m, nil, {8 * 8 * 4}, {{8, 8, 0, .Rgba8}}, 3)
 	copy(ra.imgs[0], init_px)
-	run_compute(&m.program, nil, {1, 1, 1}, temp_scratch(), ra.opts)
+	run_compute(&m.program, ra.push[:m.push.size], {1, 1, 1}, temp_scratch(), ra.opts)
 	for i in 0 ..< 256 {
 		testing.expectf(t, ra.bufs[0][i] == transmute(u32)UNORM8_TO_F32[i], "byte %d: %08x", i, ra.bufs[0][i])
 	}
@@ -12800,28 +12298,30 @@ struct P { vec2 a; uint b[3]; };
 shared uint sa[64];
 shared vec4 sv[24];
 shared P sp[20];
-buffer O { uint w[]; } o;
-readonly buffer I { uint v[]; } inp;
+push B {
+    uint* w;
+    readonly uint* v;
+} p;
 void main() {
     uint i = gl_LocalInvocationIndex;
     uint wg = gl_WorkGroupID.x;
     uint base = (wg * 20u + i) * 8u;
     uint before = sa[i] + sa[i + 20u] + floatBitsToUint(sv[i].w) + sp[i].b[2];
-    sa[i] = inp.v[(wg + i) % 32u];
+    sa[i] = p.v[(wg + i) % 32u];
     sa[i + 40u] = i * 3u;
     sv[i] = vec4(float(i), float(wg), 0.5, -2.0);
     sv[i].y += 1.0;
     sv[i][int(i % 4u)] = 9.0;
     sp[i].a = vec2(float(i));
     sp[i].b[i % 3u] = wg + 7u;
-    uint d = inp.v[i] % 80u;
-    o.w[base] = before;
-    o.w[base + 1u] = sa[i] + sa[i + 40u];
-    o.w[base + 2u] = sa[60u + (d & 7u)];
-    o.w[base + 3u] = floatBitsToUint(sv[i].x + sv[i].y + sv[i].z + sv[i].w);
-    o.w[base + 4u] = sp[i].b[0] + sp[i].b[1] * 3u + sp[i].b[2] * 5u + floatBitsToUint(sp[i].a.y);
-    o.w[base + 5u] = floatBitsToUint(sv[23u].x) + sa[63u] + sp[i].b[d % 3u];
-    o.w[base + 6u] = sa[max(d, 60u)];
+    uint d = p.v[i] % 80u;
+    p.w[base] = before;
+    p.w[base + 1u] = sa[i] + sa[i + 40u];
+    p.w[base + 2u] = sa[60u + (d & 7u)];
+    p.w[base + 3u] = floatBitsToUint(sv[i].x + sv[i].y + sv[i].z + sv[i].w);
+    p.w[base + 4u] = sp[i].b[0] + sp[i].b[1] * 3u + sp[i].b[2] * 5u + floatBitsToUint(sp[i].a.y);
+    p.w[base + 5u] = floatBitsToUint(sv[23u].x) + sa[63u] + sp[i].b[d % 3u];
+    p.w[base + 6u] = sa[max(d, 60u)];
 }
 `
 	m, ok := cjit_compile(t, src)
@@ -12829,7 +12329,7 @@ void main() {
 		return
 	}
 	defer destroy(m)
-	cjit_compare(t, "shared", m, nil, {7, 1, 1}, {32, 7 * 20 * 8})
+	cjit_compare(t, "shared", m, nil, {7, 1, 1}, {7 * 20 * 8, 32})
 }
 
 // A workgroup of at most 8 invocations is one batch, so barrier(), atomics on
@@ -12842,8 +12342,10 @@ test_compute_jit_small_workgroups :: proc(t: ^testing.T) {
 layout(local_size_x = %d) in;
 shared uint s[16];
 shared int si;
-buffer O {{ uint w[]; }} o;
-buffer A {{ uint w[]; }} a;
+push P {{
+    uint* wo;
+    uint* wa;
+}} p;
 void main() {{
     uint i = gl_LocalInvocationIndex;
     uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
@@ -12855,21 +12357,21 @@ void main() {{
     uint ex = atomicExchange(s[0], i + 100u);
     uint cs = atomicCompSwap(s[1], 4u, i + 200u);
     int mn = atomicMin(si, -int(i) * 7);
-    uint ob = atomicAdd(a.w[wg & 3u], 1u);
-    uint om = atomicMax(a.w[4], i * 5u + wg);
-    uint expect = a.w[5];
+    uint ob = atomicAdd(p.wa[wg & 3u], 1u);
+    uint om = atomicMax(p.wa[4], i * 5u + wg);
+    uint expect = p.wa[5];
     for (int it = 0; it < 16; ++it) {{
-        uint got = atomicCompSwap(a.w[5], expect, expect * 3u + i);
+        uint got = atomicCompSwap(p.wa[5], expect, expect * 3u + i);
         if (got == expect) {{
             break;
         }}
         expect = got;
     }}
     barrier();
-    o.w[base] = old | (ex << 8u) | (cs << 16u);
-    o.w[base + 1u] = uint(mn) ^ ob ^ (om << 4u);
-    o.w[base + 2u] = s[15] + s[14] * 3u + s[0] * 5u + s[1] * 7u;
-    o.w[base + 3u] = s[(i + 1u) %% uint(%d)];
+    p.wo[base] = old | (ex << 8u) | (cs << 16u);
+    p.wo[base + 1u] = uint(mn) ^ ob ^ (om << 4u);
+    p.wo[base + 2u] = s[15] + s[14] * 3u + s[0] * 5u + s[1] * 7u;
+    p.wo[base + 3u] = s[(i + 1u) %% uint(%d)];
 }}
 `, lx, lx)
 		m, ok := cjit_compile(t, src)
@@ -12903,13 +12405,16 @@ void main() {{
 test_compute_jit_divergent :: proc(t: ^testing.T) {
 	src := `#version 310 es
 layout(local_size_x = 16) in;
-readonly buffer I { float f[]; } inp;
-buffer O { uint w[]; } o;
-uniform sampler2D tex;
-uniform uint uSel;
+push P {
+    readonly float* f;
+    uint* w;
+    texture2D tex;
+    sampler smp;
+    uint uSel;
+} p;
 void main() {
     uint g = gl_GlobalInvocationID.x;
-    float x = inp.f[g % 40u];
+    float x = p.f[g % 40u];
     uint arr[5] = uint[5](1u, 2u, 3u, 4u, 5u);
     vec2 pts[3] = vec2[3](vec2(0.0), vec2(1.0), vec2(2.0));
     for (int k = 0; k < int(g % 7u); ++k) {
@@ -12928,7 +12433,7 @@ void main() {
             arr[k] = g * 16u + uint(k);
         }
         if ((g & 2u) == 0u) {
-            arr[int(uSel % 5u)] += 1000u;
+            arr[int(p.uSel % 5u)] += 1000u;
         }
     }
     if (g == 13u || g == 29u) {
@@ -12937,25 +12442,25 @@ void main() {
     uint base = g * 12u;
     switch (int(g % 4u)) {
     case 0:
-        o.w[base] = 10u;
+        p.w[base] = 10u;
         break;
     case 1:
-        o.w[base] = arr[g % 5u];
+        p.w[base] = arr[g % 5u];
     case 2:
-        o.w[base + 1u] = 30u;
+        p.w[base + 1u] = 30u;
         break;
     default:
-        o.w[base] = (g & 8u) != 0u ? 40u : 41u;
+        p.w[base] = (g & 8u) != 0u ? 40u : 41u;
     }
-    o.w[base + 2u] = floatBitsToUint(round(x));
-    o.w[base + 3u] = floatBitsToUint(round(-x * 3.0));
+    p.w[base + 2u] = floatBitsToUint(round(x));
+    p.w[base + 3u] = floatBitsToUint(round(-x * 3.0));
     for (int i = 0; i < 5; ++i) {
-        o.w[base + 4u + uint(i)] = arr[i];
+        p.w[base + 4u + uint(i)] = arr[i];
     }
-    o.w[base + 9u] = floatBitsToUint(pts[g % 3u].y + pts[0].y);
+    p.w[base + 9u] = floatBitsToUint(pts[g % 3u].y + pts[0].y);
     if ((g % 3u) == 1u) {
-        vec4 c = textureLod(tex, vec2(x, 0.25), 0.0) + texelFetch(tex, ivec2(int(g), 1), 0);
-        o.w[base + 10u] = floatBitsToUint(c.x + c.y * 2.0);
+        vec4 c = textureLod(p.tex, p.smp, vec2(x, 0.25), 0.0) + texelFetch(p.tex, ivec2(int(g), 1), 0);
+        p.w[base + 10u] = floatBitsToUint(c.x + c.y * 2.0);
     }
 }
 `
@@ -12977,35 +12482,10 @@ void main() {
 			w = transmute(u32)edges[i % len(edges)]
 		}
 	}
-	Counter :: struct {
-		calls: int,
-		sum:   u64,
-	}
-	cb := proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		c := (^Counter)(user)
-		c.calls += 1
-		c.sum += u64(transmute(u32)uv.x) * 3 + u64(transmute(u32)uv.y) + u64(transmute(u32)lod) * 7
-		return {uv.x * 0.5, uv.y, lod, 1}
-	}
-	sizes := [1][3]i32{{16, 4, 1}}
-	ca, cb_ := Counter{}, Counter{}
-	ra := cjit_make_run(m, {40, 5 * 16 * 12}, nil, 5, init)
-	rb := cjit_clone_run(ra)
-	ra.opts.sampler, ra.opts.user, ra.opts.channel_sizes = cb, &ca, sizes[:]
-	rb.opts.sampler, rb.opts.user, rb.opts.channel_sizes = cb, &cb_, sizes[:]
-	if cjit_available() {
-		testing.expect(t, m.program.jit_body != nil)
-	}
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	texs := [1]Channel_Image{make_uv_channel(16, 4, 0)}
+	block := alloc_block(max(m.push.size, 16))
 	cjit_set_u32(m, block, "uSel", 8)
-	run_compute(&m.program, block, {5, 1, 1}, temp_scratch(), ra.opts)
-	cjit_interp(&m.program, block, {5, 1, 1}, rb.opts)
-	cjit_expect_same(t, "divergent", ra, rb)
-	testing.expect_value(t, ca.calls, cb_.calls)
-	// 26 lanes reach textureLod; their texelFetch calls only inside the
-	// 16-texel row (g 1, 4, 7 and 10; 13 returns first).
-	testing.expect_value(t, ca.calls, 26 + 4)
-	testing.expect_value(t, ca.sum, cb_.sum)
+	cjit_compare(t, "divergent", m, block, {5, 1, 1}, {40, 5 * 16 * 12}, seed = 5, init = init, textures = texs[:])
 }
 
 // Whole-element stores at a dynamic index into local arrays of vec2, vec4,
@@ -13103,13 +12583,15 @@ test_compute_jit_store_dyn_elements :: proc(t: ^testing.T) {
 	fmt.sbprint(&b, `#version 310 es
 layout(local_size_x = 13) in;
 struct S { vec3 a; vec2 b; float c; };
-readonly buffer I { vec4 f[]; } inp;
-buffer O { float w[]; } o;
-uniform uint uSel;
+push P {
+    readonly vec4* f;
+    float* w;
+    uint uSel;
+} p;
 void main() {
     uint g = gl_GlobalInvocationID.x;
-    vec4 x = inp.f[g % 37u];
-    uint u = uSel;
+    vec4 x = p.f[g % 37u];
+    uint u = p.uSel;
     uint v = g * 7u + (g >> 2u);
     uint w = gl_LocalInvocationIndex / 8u + gl_WorkGroupID.x;
     bool cond = (g % 3u) != 1u && (g & 4u) == 0u;
@@ -13117,7 +12599,7 @@ void main() {
 	fmt.sbprint(&b, STORE_DYN_BODY)
 	reads := store_dyn_reads()
 	for r, i in reads {
-		fmt.sbprintf(&b, "    o.w[g * %du + %du] = %s;\n", len(reads), i, r)
+		fmt.sbprintf(&b, "    p.w[g * %du + %du] = %s;\n", len(reads), i, r)
 	}
 	fmt.sbprint(&b, "}\n")
 	m, ok := cjit_compile(t, strings.to_string(b))
@@ -13126,7 +12608,7 @@ void main() {
 	}
 	defer destroy(m)
 	expect_store_dyn_sizes(t, "compute", &m.program)
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(m.push.size, 16))
 	for sel in 0 ..< 6 {
 		cjit_set_u32(m, block, "uSel", u32(sel) * 0x9E37 + u32(sel))
 		cjit_compare(t, fmt.tprintf("store_dyn sel %d", sel), m, block, {4, 1, 1}, {37 * 4, 4 * 13 * len(reads)}, seed = 3 + u32(sel))
@@ -13203,7 +12685,7 @@ void main() {
 	if !testing.expect(t, off >= 0) {
 		return
 	}
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(m.block_size, 16))
 	st := u32(0x1234_5679)
 	for count in ([?]int{1, 2, 3, 5, MAX_Q}) {
 		origin := make([][2]i32, count, context.temp_allocator)
@@ -13228,8 +12710,10 @@ void main() {
 				sj := make([]Quad_Lanes, count, context.temp_allocator)
 				si := make([]Quad_Lanes, count, context.temp_allocator)
 				quads := Fragment_Quads{count = count, origin = origin, helpers = helpers, varyings = varyings}
-				run_fragment(&m.program, block, quads, tj[:], sj, temp_scratch())
-				run_fragment(&p_int, block, quads, ti[:], si, temp_scratch())
+				fp: Fixed_Push
+				push, ro := fixed_push(&fp, m, block)
+				run_fragment(&m.program, push, quads, tj[:], sj, temp_scratch(), ro)
+				run_fragment(&p_int, push, quads, ti[:], si, temp_scratch(), ro)
 				testing.expect(t, slice.equal(sj, si))
 				for o in 0 ..< 8 {
 					for px in 0 ..< count * 4 {
@@ -13253,16 +12737,18 @@ void main() {
 test_compute_jit_image_store_rgba16f_masked :: proc(t: ^testing.T) {
 	src := `#version 310 es
 layout(local_size_x = 7, local_size_y = 3) in;
-layout(rgba16f) writeonly uniform highp image2D oa;
-layout(rgba16f) writeonly uniform highp image2D ob;
-readonly buffer V { vec4 v[]; } vals;
+push P {
+    layout(rgba16f) writeonly image2D oa;
+    layout(rgba16f) writeonly image2D ob;
+    readonly vec4* v;
+} p;
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
     uint i = gl_LocalInvocationIndex;
-    vec4 v = vals.v[(uint(g.x) * 5u + uint(g.y)) % 29u] + vec4(float(i), float(i) * 0.5, -float(i), 1.0);
-    imageStore(oa, g, v);
+    vec4 v = p.v[(uint(g.x) * 5u + uint(g.y)) % 29u] + vec4(float(i), float(i) * 0.5, -float(i), 1.0);
+    imageStore(p.oa, g, v);
     if ((i % 3u) != 1u && g.y != 4) {
-        imageStore(ob, g.yx, v.wzyx);
+        imageStore(p.ob, g.yx, v.wzyx);
     }
 }
 `
@@ -13295,21 +12781,27 @@ test_compute_jit_pool :: proc(t: ^testing.T) {
 	}
 	defer destroy(m)
 	W, H :: 70, 38
-	block := make([]u8, m.block_size, context.temp_allocator)
-	set_uniform(m, block, "ky", {16843, 33030, 6423, 1048576})
-	set_uniform(m, block, "ku", {-9699, -19071, 28770, 33554432})
-	set_uniform(m, block, "kv", {28770, -24117, -4653, 255})
-	set_uniform(m, block, "size", {W, H, 72, 72 * H})
+	block := alloc_block(max(m.push.size, 16))
+	set_push_raw(m, block, "ky", [4]i32{16843, 33030, 6423, 1048576})
+	set_push_raw(m, block, "ku", [4]i32{-9699, -19071, 28770, 33554432})
+	set_push_raw(m, block, "kv", [4]i32{28770, -24117, -4653, 255})
+	set_push_raw(m, block, "size", [4]u32{W, H, 72, 72 * H})
 	groups := [3]int{(72 / 8 + 7) / 8, (H / 2 + 7) / 8, 1}
 	words := 72 * H * 3 / 8
-	imgs := [1]Cjit_Image{{W, H, W * 4 + 12, .Rgba8}}
-	cjit_compare(t, "nv12", m, block, groups, {words}, imgs[:], seed = 9)
+	stride := W * 4 + 12
+	px := make([]u8, H * stride, context.temp_allocator)
+	st := u32(9)
+	for &b in px {
+		b = u8(cjit_rand(&st))
+	}
+	texs := [1]Channel_Image{{format = .Rgba8, pixels = px, width = W, height = H, stride = stride}}
+	cjit_compare(t, "nv12", m, block, groups, {words}, seed = 9, textures = texs[:])
 
-	r_one := cjit_make_run(m, {words}, imgs[:], 9)
+	r_one := cjit_make_run(m, block, {words}, nil, 9, textures = texs[:])
 	r_pool := cjit_clone_run(r_one)
 	r_interp := cjit_clone_run(r_one)
-	run_compute(&m.program, block, groups, temp_scratch(), r_one.opts)
-	cjit_interp(&m.program, block, groups, r_interp.opts)
+	run_compute(&m.program, r_one.push[:m.push.size], groups, temp_scratch(), r_one.opts)
+	cjit_interp(&m.program, r_interp.push[:m.push.size], groups, r_interp.opts)
 	Job :: struct {
 		p:            ^Program,
 		block:        []u8,
@@ -13323,7 +12815,7 @@ test_compute_jit_pool :: proc(t: ^testing.T) {
 	threads: [THREADS]^thread.Thread
 	per := (total + THREADS - 1) / THREADS
 	for i in 0 ..< THREADS {
-		jobs[i] = {&m.program, block, groups, r_pool.opts, i * per, per}
+		jobs[i] = {&m.program, r_pool.push[:m.push.size], groups, r_pool.opts, i * per, per}
 		threads[i] = thread.create_and_start_with_poly_data(&jobs[i], proc(j: ^Job) {
 			sc: Scratch
 			defer scratch_destroy(&sc)
@@ -13453,7 +12945,7 @@ test_jit_signed_zeros :: proc(t: ^testing.T) {
 	sz_fill_inputs()
 	frag_src := `#version 310 es
 precision highp float;
-layout(std430, binding = 0) readonly buffer In { float v[]; } inp;
+push P { readonly float* v; } p;
 layout(location = 0) out vec4 o0;
 layout(location = 1) out vec4 o1;
 layout(location = 2) out vec4 o2;
@@ -13461,8 +12953,8 @@ layout(location = 3) out vec4 o3;
 layout(location = 4) out vec4 o4;
 ` + SZ_BODY + `
 void main() {
-    int p = int(gl_FragCoord.y) * 16 + int(gl_FragCoord.x);
-    zeros(inp.v[p * 3], inp.v[p * 3 + 1], inp.v[p * 3 + 2], o0, o1, o2, o3, o4);
+    int i = int(gl_FragCoord.y) * 16 + int(gl_FragCoord.x);
+    zeros(p.v[i * 3], p.v[i * 3 + 1], p.v[i * 3 + 2], o0, o1, o2, o3, o4);
 }
 `
 	m, errs, ok := compile(frag_src, {profile = .Glsl, stage = .Fragment})
@@ -13474,12 +12966,13 @@ void main() {
 	tj, ti: [5][N][4]f32
 	tsj := [5][][4]f32{tj[0][:], tj[1][:], tj[2][:], tj[3][:], tj[4][:]}
 	tsi := [5][][4]f32{ti[0][:], ti[1][:], ti[2][:], ti[3][:], ti[4][:]}
-	bufs := [1][]u32{sz_inputs[:]}
-	run_targets(&m.program, nil, SZ_W, SZ_H, tsj[:], temp_scratch(), {buffers = bufs[:]})
+	push_ptr, sp := span_of(sz_inputs[:])
+	sps := [1]Gpu_Span{sp}
+	run_targets(&m.program, mem.ptr_to_bytes(&push_ptr), SZ_W, SZ_H, tsj[:], temp_scratch(), {spans = sps[:]})
 	{
 		sb, si := m.program.jit_body, m.program.jit_init
 		m.program.jit_body, m.program.jit_init = nil, nil
-		run_targets(&m.program, nil, SZ_W, SZ_H, tsi[:], temp_scratch(), {buffers = bufs[:]})
+		run_targets(&m.program, mem.ptr_to_bytes(&push_ptr), SZ_W, SZ_H, tsi[:], temp_scratch(), {spans = sps[:]})
 		m.program.jit_body, m.program.jit_init = sb, si
 	}
 	bits :: proc(r: ^[5][N][4]f32, p, k: int) -> u32 {
@@ -13578,7 +13071,7 @@ void main() { zeros(ux, ulo, uhi, o0, o1, o2, o3, o4); }
 				testing.expect(t, um.program.jit_init != nil)
 			}
 		}
-		block := make([]u8, um.block_size, context.temp_allocator)
+		block := alloc_block(um.block_size)
 		vals := [4]u32{NEG0, POS0, NAN, ONE}
 		for x in vals {
 			for lo in vals {
@@ -13589,10 +13082,12 @@ void main() { zeros(ux, ulo, uhi, o0, o1, o2, o3, o4); }
 					uj, ui: [5][4][4]f32
 					usj := [5][][4]f32{uj[0][:], uj[1][:], uj[2][:], uj[3][:], uj[4][:]}
 					usi := [5][][4]f32{ui[0][:], ui[1][:], ui[2][:], ui[3][:], ui[4][:]}
-					run_targets(&um.program, block, 2, 2, usj[:], temp_scratch())
+					fp: Fixed_Push
+					push, ro := fixed_push(&fp, um, block)
+					run_targets(&um.program, push, 2, 2, usj[:], temp_scratch(), ro)
 					sb, si := um.program.jit_body, um.program.jit_init
 					um.program.jit_body, um.program.jit_init = nil, nil
-					run_targets(&um.program, block, 2, 2, usi[:], temp_scratch())
+					run_targets(&um.program, push, 2, 2, usi[:], temp_scratch(), ro)
 					um.program.jit_body, um.program.jit_init = sb, si
 					for k in 0 ..< 20 {
 						a, b := transmute(u32)uj[k / 4][3][k % 4], transmute(u32)ui[k / 4][3][k % 4]
@@ -13610,18 +13105,20 @@ void main() { zeros(ux, ulo, uhi, o0, o1, o2, o3, o4); }
 	for size in ([2]int{8, 64}) {
 		csrc := fmt.tprintf(`#version 310 es
 layout(local_size_x = %d) in;
-layout(std430, binding = 0) readonly buffer In {{ float v[]; }} inp;
-layout(std430, binding = 1) buffer Out {{ vec4 w[]; }} o;
+push P {{
+    readonly float* v;
+    vec4* w;
+}} p;
 %s
 void main() {{
-    uint p = gl_GlobalInvocationID.x;
+    uint tid = gl_GlobalInvocationID.x;
     vec4 a, b, c, d, e;
-    zeros(inp.v[p * 3u], inp.v[p * 3u + 1u], inp.v[p * 3u + 2u], a, b, c, d, e);
-    o.w[p * 5u] = a;
-    o.w[p * 5u + 1u] = b;
-    o.w[p * 5u + 2u] = c;
-    o.w[p * 5u + 3u] = d;
-    o.w[p * 5u + 4u] = e;
+    zeros(p.v[tid * 3u], p.v[tid * 3u + 1u], p.v[tid * 3u + 2u], a, b, c, d, e);
+    p.w[tid * 5u] = a;
+    p.w[tid * 5u + 1u] = b;
+    p.w[tid * 5u + 2u] = c;
+    p.w[tid * 5u + 3u] = d;
+    p.w[tid * 5u + 4u] = e;
 }}
 `, size, SZ_BODY)
 		cm, cok := cjit_compile(t, csrc)
@@ -13638,47 +13135,6 @@ void main() {{
 	}
 }
 
-@(private = "file")
-Sl_Rec :: struct {
-	ch:      int,
-	u, v, l: u32,
-}
-
-@(private = "file")
-sl_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-	append((^[dynamic]Sl_Rec)(user), Sl_Rec{channel, transmute(u32)uv.x, transmute(u32)uv.y, transmute(u32)lod})
-	return {uv.x * 2 + 0.25, uv.y - 0.5, lod, f32(channel)}
-}
-
-@(private = "file")
-sl_less :: proc(a, b: Sl_Rec) -> bool {
-	if a.ch != b.ch {
-		return a.ch < b.ch
-	}
-	if a.u != b.u {
-		return a.u < b.u
-	}
-	if a.v != b.v {
-		return a.v < b.v
-	}
-	return a.l < b.l
-}
-
-// A sampler callback in a fragment shader is called for the lanes of every
-// quad with a running lane (in the JIT and the interpreter alike: the same
-// quads, so the same count), lanes that aren't running included, as a GPU
-// quad's helpers sample. Their coordinates are what the lane computes from
-// its own values, the same in both: temporaries, variables the lane wrote,
-// and the first value (initializer or 0) of every variable, parameter and
-// return value, which lanes that don't run its later writes keep. In a
-// branch, after discard, through texelFetch, with the level from the quad's
-// derivatives (texture), through return values, out parameters, locals
-// without an initializer, a branching ?: and a switch whose label jumps over
-// an earlier case's declaration; most after a block (SKIP) that leaves the
-// two engines' stale bits different, so a first write that kept them would
-// show. Every call is recorded with its arguments
-// and the sorted lists compared, with the results; run_f32 at 16x16 and 13x9
-// (partial batches) and run_fragment with helper lanes.
 @(test)
 test_jit_sampler_lane_args :: proc(t: ^testing.T) {
 	COND :: "(int(gl_FragCoord.x) + int(gl_FragCoord.y) / 2) % 2 == 0"
@@ -13724,7 +13180,9 @@ test_jit_sampler_lane_args :: proc(t: ^testing.T) {
         break;
     }`},
 	}
-	sizes := [?][3]i32{{8, 8, 1}}
+	im := make_uv_channel(8, 8, 0, mip_count = 3)
+	im.filter = .Linear
+	im.wrap = {.Repeat, .Repeat}
 	for c in cases {
 		src := fmt.tprintf("#version 310 es\nprecision highp float;\nuniform sampler2D s0;\nlayout(location = 0) out vec4 o;\nvec2 f(vec2 p) {{ if (p.x > 0.0) return p * 0.25; return vec2(7.0); }}\nvec4 h(out vec2 r, vec2 p) {{ if (p.y > 2.0) r = p * 0.25; return texture(s0, r); }}\nvec2 g(vec2 p) {{ return p; }}\nvec2 k(vec2 p) {{ p *= 0.2; return p; }}\nvec4 io(inout vec2 p) {{ if (p.y > 0.5) p *= 1.5; return texture(s0, p); }}\nvec2 fr(vec2 p) {{ if (p.x > 9.0) return p * 0.25; if (p.y > 12.0) return p; }}\nvec2 nv(vec2 p) {{ }}\nvoid main() {{ o = vec4(-1.0); %s }}\n", c.body)
 		m, errs, ok := compile(src, {profile = .Glsl, stage = .Fragment})
@@ -13732,33 +13190,16 @@ test_jit_sampler_lane_args :: proc(t: ^testing.T) {
 		if !testing.expectf(t, ok, "%s: %s", c.name, format_errors(errs, context.temp_allocator)) {
 			continue
 		}
-		compare :: proc(t: ^testing.T, what: string, c: Case, rj, ri: []Sl_Rec, oj, oi: [][4]f32) {
-			testing.expectf(t, len(rj) == len(ri), "%s / %s: %d calls in the JIT, %d in the interpreter", c.name, what, len(rj), len(ri))
-			testing.expectf(t, len(rj) > 0, "%s / %s: no calls", c.name, what)
-			testing.expectf(t, slice.equal(slice.reinterpret([]u32, oj), slice.reinterpret([]u32, oi)), "%s / %s: results differ", c.name, what)
-			if len(rj) != len(ri) {
-				return
-			}
-			slice.sort_by(rj, sl_less)
-			slice.sort_by(ri, sl_less)
-			for k in 0 ..< len(rj) {
-				if rj[k] != ri[k] {
-					testing.expectf(t, false, "%s / %s: call %d of %d: jit %v interp %v", c.name, what, k, len(rj), rj[k], ri[k])
-					break
-				}
-			}
-		}
-		// run_f32, each engine on its own Scratch reused across the sizes.
 		sj, si := temp_scratch(), temp_scratch()
+		fp: Fixed_Push
+		push, ro := fixed_push(&fp, m, nil, {im})
 		for wh in ([2][2]int{{16, 16}, {13, 9}}) {
 			w, h := wh[0], wh[1]
 			oj := make([][4]f32, w * h, context.temp_allocator)
 			oi := make([][4]f32, w * h, context.temp_allocator)
-			rj := make([dynamic]Sl_Rec, context.temp_allocator)
-			ri := make([dynamic]Sl_Rec, context.temp_allocator)
-			run_f32(&m.program, nil, w, h, oj, sj, {sampler = sl_cb, user = &rj, channel_sizes = sizes[:]})
-			run_f32_interp(&m.program, nil, w, h, oi, si, {sampler = sl_cb, user = &ri, channel_sizes = sizes[:]})
-			compare(t, fmt.tprintf("run_f32 %dx%d", w, h), c, rj[:], ri[:], oj, oi)
+			run_f32(&m.program, push, w, h, oj, sj, ro)
+			run_f32_interp(&m.program, push, w, h, oi, si, ro)
+			testing.expectf(t, slice.equal(slice.reinterpret([]u32, oj), slice.reinterpret([]u32, oi)), "%s / run_f32 %dx%d: results differ", c.name, w, h)
 		}
 		// run_fragment: 7 quads, some with helper lanes.
 		{
@@ -13770,12 +13211,10 @@ test_jit_sampler_lane_args :: proc(t: ^testing.T) {
 			tj := [1][][4]f32{oj[:]}
 			ti := [1][][4]f32{oi[:]}
 			shj, shi: [Q]Quad_Lanes
-			rj := make([dynamic]Sl_Rec, context.temp_allocator)
-			ri := make([dynamic]Sl_Rec, context.temp_allocator)
-			run_fragment(&m.program, nil, fq, tj[:], shj[:], sj, {sampler = sl_cb, user = &rj, channel_sizes = sizes[:]})
+			run_fragment(&m.program, push, fq, tj[:], shj[:], sj, ro)
 			sb, sii := m.program.jit_body, m.program.jit_init
 			m.program.jit_body, m.program.jit_init = nil, nil
-			run_fragment(&m.program, nil, fq, ti[:], shi[:], si, {sampler = sl_cb, user = &ri, channel_sizes = sizes[:]})
+			run_fragment(&m.program, push, fq, ti[:], shi[:], si, ro)
 			m.program.jit_body, m.program.jit_init = sb, sii
 			testing.expectf(t, shj == shi, "%s / run_fragment: shaded %v and %v", c.name, shj, shi)
 			for q in 0 ..< Q {
@@ -13785,7 +13224,7 @@ test_jit_sampler_lane_args :: proc(t: ^testing.T) {
 					}
 				}
 			}
-			compare(t, "run_fragment", c, rj[:], ri[:], oj[:], oi[:])
+			testing.expectf(t, slice.equal(slice.reinterpret([]u32, oj[:]), slice.reinterpret([]u32, oi[:])), "%s / run_fragment: results differ", c.name)
 		}
 	}
 }
@@ -14186,16 +13625,16 @@ NHALF_U32 :: u32(0xbf00_0000)
 test_math_engines :: proc(t: ^testing.T) {
 	src := `#version 310 es
 precision highp float;
-layout(std430, binding = 0) readonly buffer In { float v[]; } inp;
+push P { readonly float* v; } p;
 layout(location = 0) out vec4 o0;
 layout(location = 1) out vec4 o1;
 layout(location = 2) out vec4 o2;
 layout(location = 3) out vec4 o3;
 layout(location = 4) out vec4 o4;
 void main() {
-    int p = int(gl_FragCoord.y) * 64 + int(gl_FragCoord.x);
-    float x = inp.v[p * 2];
-    float y = inp.v[p * 2 + 1];
+    int idx = int(gl_FragCoord.y) * 64 + int(gl_FragCoord.x);
+    float x = p.v[idx * 2];
+    float y = p.v[idx * 2 + 1];
     o0 = vec4(sin(x), cos(x), tan(x), asin(x));
     o1 = vec4(acos(x), atan(x), sinh(x), cosh(x));
     o2 = vec4(tanh(x), asinh(x), acosh(x), atanh(x));
@@ -14239,11 +13678,11 @@ void main() {
 	tj, ti := new([5][N][4]f32, context.temp_allocator), new([5][N][4]f32, context.temp_allocator)
 	tsj := [5][][4]f32{tj[0][:], tj[1][:], tj[2][:], tj[3][:], tj[4][:]}
 	tsi := [5][][4]f32{ti[0][:], ti[1][:], ti[2][:], ti[3][:], ti[4][:]}
-	bufs := [1][]u32{inputs}
-	run_targets(&m.program, nil, W, H, tsj[:], temp_scratch(), {buffers = bufs[:]})
+	ip, isp := span_of(inputs)
+	run_targets(&m.program, mem.ptr_to_bytes(&ip), W, H, tsj[:], temp_scratch(), {spans = {isp}})
 	sb, si := m.program.jit_body, m.program.jit_init
 	m.program.jit_body, m.program.jit_init = nil, nil
-	run_targets(&m.program, nil, W, H, tsi[:], temp_scratch(), {buffers = bufs[:]})
+	run_targets(&m.program, mem.ptr_to_bytes(&ip), W, H, tsi[:], temp_scratch(), {spans = {isp}})
 	m.program.jit_body, m.program.jit_init = sb, si
 	bad := 0
 	for p in 0 ..< N {
@@ -14265,17 +13704,6 @@ void main() {
 	}
 }
 
-@(private = "file")
-Nan_Rec :: struct {
-	u, v, l: u32,
-}
-
-@(private = "file")
-nan_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-	append((^[dynamic]Nan_Rec)(user), Nan_Rec{transmute(u32)uv.x, transmute(u32)uv.y, transmute(u32)lod})
-	return {uv.x, lod, 0, 1}
-}
-
 // Every NaN a host sees is 0x7fc00000 (an f16 one 0x7e00), in the JIT and
 // the interpreter alike, whatever sign and payload the NaN had: a NaN read
 // from a buffer (0xffc01234), 0 / 0 (0xffc00000 on x86) and its negation,
@@ -14283,15 +13711,15 @@ nan_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> 
 // position and varyings, buffer stores (a float, a vec4, a swizzle and a
 // struct's float beside its int), r32f, rgba32f and rgba16f image stores,
 // floatBitsToInt and floatBitsToUint (into an int varying and a uint
-// buffer), and a sampler callback's uv and lod (textureLod and texture's
-// bias). Integers that look like NaNs, infinities, -0 and the largest
-// float are left alone.
+// buffer), and a texture coordinate NaN (textureLod and texture's bias).
+// Integers that look like NaNs, infinities, -0 and the largest float are
+// left alone.
 @(test)
 test_nan_canonical :: proc(t: ^testing.T) {
 	CANON :: u32(0x7fc0_0000)
 	inputs := []u32{0xffc0_1234, 0, 0x7f80_0001, 0x7f80_0000, 0xff80_0000, 0x8000_0000, 0x7f7f_ffff}
 	KEEP :: [4]u32{0x7f80_0000, 0xff80_0000, 0x8000_0000, 0x7f7f_ffff}
-	bufs := [1][]u32{inputs}
+	in_ptr, in_sp := span_of(inputs)
 	interp :: proc(p: ^Program) -> (rawptr, rawptr) {
 		sb, si := p.jit_body, p.jit_init
 		p.jit_body, p.jit_init = nil, nil
@@ -14304,19 +13732,22 @@ test_nan_canonical :: proc(t: ^testing.T) {
 	}
 	frag := `#version 310 es
 precision highp float;
-uniform sampler2D s;
-layout(std430, binding = 0) readonly buffer In { uint w[]; } inp;
+push P {
+    readonly uint* w;
+    texture2D s;
+    sampler smp;
+} p;
 layout(location = 0) out vec4 o0;
 layout(location = 1) out vec4 o1;
 layout(location = 2) out vec4 o2;
 void main() {
-    float a = uintBitsToFloat(inp.w[0]);
-    float z = uintBitsToFloat(inp.w[1]);
+    float a = uintBitsToFloat(p.w[0]);
+    float z = uintBitsToFloat(p.w[1]);
     float n = z / z;
     o0 = vec4(a, -n, n, -a);
-    o2 = vec4(uintBitsToFloat(inp.w[3]), uintBitsToFloat(inp.w[4]), uintBitsToFloat(inp.w[5]), uintBitsToFloat(inp.w[6]));
+    o2 = vec4(uintBitsToFloat(p.w[3]), uintBitsToFloat(p.w[4]), uintBitsToFloat(p.w[5]), uintBitsToFloat(p.w[6]));
     o1 = vec4(intBitsToFloat(floatBitsToInt(a)), uintBitsToFloat(floatBitsToUint(-n)), uintBitsToFloat(floatBitsToUint(a) ^ 0x7fc00000u), 1.0);
-    o1.w = textureLod(s, vec2(a, -n), n).x + texture(s, vec2(-a, n), -a).y;
+    o1.w = textureLod(p.s, p.smp, vec2(a, -n), n).x + texture(p.s, p.smp, vec2(-a, n), -a).y;
 }
 `
 	fm, ferrs, fok := compile(frag, {profile = .Glsl, stage = .Fragment})
@@ -14324,25 +13755,36 @@ void main() {
 	if !testing.expectf(t, fok, "%s", format_errors(ferrs, context.temp_allocator)) {
 		return
 	}
-	sizes := [1][3]i32{{4, 4, 1}}
+	Frag_Push :: struct {
+		w:   u64,
+		s:   u32,
+		smp: u32,
+	}
+	texels := make([][4]f32, 16, context.temp_allocator)
+	for &px, i in texels {
+		px = {transmute(f32)inputs[0], transmute(f32)inputs[0], f32(i), 1}
+	}
+	im := channel_image(texels, 4, 4, .Linear)
+	fpush := Frag_Push{w = in_ptr, s = 0, smp = oplat_sampler_index(im.filter, im.wrap)}
+	sps := [1]Gpu_Span{in_sp}
+	texs := [1]Channel_Image{im}
 	for engine in 0 ..< 2 {
 		sb, si := fm.program.jit_body, fm.program.jit_init
 		if engine == 1 {
 			sb, si = interp(&fm.program)
 		}
 		name := "jit" if engine == 0 else "interp"
-		recs := make([dynamic]Nan_Rec, context.temp_allocator)
-		opts := Run_Options{buffers = bufs[:], sampler = nan_cb, user = &recs, channel_sizes = sizes[:]}
+		opts := Run_Options{spans = sps[:], textures = texs[:], samplers = OPLAT_SAMPLERS[:]}
 		o: [4][4]f32
-		run_f32(&fm.program, nil, 2, 2, o[:], temp_scratch(), opts)
+		run_f32(&fm.program, mem.ptr_to_bytes(&fpush), 2, 2, o[:], temp_scratch(), opts)
 		for px in o {
 			w := transmute([4]u32)px
 			all_canon(t, fmt.tprintf("%s run_f32", name), w[:])
 		}
 		t0, t1, t2: [4][4]f32
 		targets := [3][][4]f32{t0[:], t1[:], t2[:]}
-		run_targets(&fm.program, nil, 2, 2, targets[:], temp_scratch(), opts)
-		run_fragment(&fm.program, nil, {count = 1, origin = {{0, 0}}}, targets[:], make([]Quad_Lanes, 1, context.temp_allocator), temp_scratch(), opts)
+		run_targets(&fm.program, mem.ptr_to_bytes(&fpush), 2, 2, targets[:], temp_scratch(), opts)
+		run_fragment(&fm.program, mem.ptr_to_bytes(&fpush), {count = 1, origin = {{0, 0}}}, targets[:], make([]Quad_Lanes, 1, context.temp_allocator), temp_scratch(), opts)
 		for px in 0 ..< 4 {
 			w0, w1 := transmute([4]u32)t0[px], transmute([4]u32)t1[px]
 			testing.expectf(t, transmute([4]u32)t2[px] == KEEP, "%s: o2 %v", name, transmute([4]u32)t2[px])
@@ -14350,24 +13792,20 @@ void main() {
 			all_canon(t, fmt.tprintf("%s o1.xyw", name), {w1[0], w1[1], w1[3]})
 			testing.expectf(t, w1[2] == 0, "%s: floatBitsToUint(a) is %08x", name, w1[2] ~ CANON)
 		}
-		testing.expect(t, len(recs) > 0)
-		for r in recs {
-			all_canon(t, fmt.tprintf("%s sampler", name), {r.u, r.v, r.l})
-		}
 		fm.program.jit_body, fm.program.jit_init = sb, si
 	}
 
 	vert := `#version 310 es
-layout(std430, binding = 0) readonly buffer In { uint w[]; } inp;
+push P { readonly uint* w; } p;
 out vec4 v;
 flat out ivec2 iv;
 void main() {
-    float a = uintBitsToFloat(inp.w[0]);
-    float z = uintBitsToFloat(inp.w[1]);
+    float a = uintBitsToFloat(p.w[0]);
+    float z = uintBitsToFloat(p.w[1]);
     float n = z / z;
     gl_Position = vec4(a, -n, n, -a);
-    v = vec4(-n, a, uintBitsToFloat(inp.w[2]), n);
-    iv = ivec2(floatBitsToInt(-a), int(inp.w[0]));
+    v = vec4(-n, a, uintBitsToFloat(p.w[2]), n);
+    iv = ivec2(floatBitsToInt(-a), int(p.w[0]));
 }
 `
 	vm, verrs, vok := compile(vert, {profile = .Glsl, stage = .Vertex})
@@ -14375,6 +13813,7 @@ void main() {
 	if !testing.expectf(t, vok, "%s", format_errors(verrs, context.temp_allocator)) {
 		return
 	}
+	vpush := in_ptr
 	for engine in 0 ..< 2 {
 		sb, si := vm.program.jit_body, vm.program.jit_init
 		if engine == 1 {
@@ -14383,7 +13822,7 @@ void main() {
 		name := "jit" if engine == 0 else "interp"
 		pos: [3][4]f32
 		vary := make([]f32, 3 * vm.varying_floats, context.temp_allocator)
-		run_vertex(&vm.program, nil, nil, 3, pos[:], vary, temp_scratch(), {buffers = bufs[:]})
+		run_vertex(&vm.program, mem.ptr_to_bytes(&vpush), 3, pos[:], vary, temp_scratch(), {spans = sps[:]})
 		for p in pos {
 			w := transmute([4]u32)p
 			all_canon(t, fmt.tprintf("%s position", name), w[:])
@@ -14407,30 +13846,33 @@ void main() {
 layout(local_size_x = 1) in;
 struct S { int i; float f; };
 struct R { float f; uint u; vec4 v; vec2 s; S st; };
-layout(std430, binding = 0) readonly buffer In { uint w[]; } inp;
-layout(std430, binding = 1) buffer Out { R r[]; } outp;
-layout(r32f) writeonly uniform highp image2D i32f;
-layout(rgba32f) writeonly uniform highp image2D i128f;
-layout(rgba16f) writeonly uniform highp image2D i64f;
+push P {
+    readonly uint* w;
+    R* r;
+    layout(rgba16f) writeonly image2D i64f;
+} p;
 void main() {
-    float a = uintBitsToFloat(inp.w[0]);
-    float z = uintBitsToFloat(inp.w[1]);
+    float a = uintBitsToFloat(p.w[0]);
+    float z = uintBitsToFloat(p.w[1]);
     float n = z / z;
-    outp.r[0].f = a;
-    outp.r[0].u = floatBitsToUint(-n);
-    outp.r[0].v = vec4(n, -n, a, -a);
-    outp.r[0].s.yx = vec2(-a, n);
-    outp.r[0].st = S(int(inp.w[0]), -n);
-    outp.r[1].v = vec4(uintBitsToFloat(inp.w[3]), uintBitsToFloat(inp.w[4]), uintBitsToFloat(inp.w[5]), uintBitsToFloat(inp.w[6]));
-    imageStore(i32f, ivec2(0, 0), vec4(-n));
-    imageStore(i128f, ivec2(0, 0), vec4(a, -a, n, -n));
-    imageStore(i64f, ivec2(0, 0), vec4(a, -a, n, -n));
+    p.r[0].f = a;
+    p.r[0].u = floatBitsToUint(-n);
+    p.r[0].v = vec4(n, -n, a, -a);
+    p.r[0].s.yx = vec2(-a, n);
+    p.r[0].st = S(int(p.w[0]), -n);
+    p.r[1].v = vec4(uintBitsToFloat(p.w[3]), uintBitsToFloat(p.w[4]), uintBitsToFloat(p.w[5]), uintBitsToFloat(p.w[6]));
+    imageStore(p.i64f, ivec2(0, 0), vec4(a, -a, n, -n));
 }
 `
 	cm, cerrs, cok := compile(comp, {profile = .Glsl, stage = .Compute})
 	defer destroy(cm)
 	if !testing.expectf(t, cok, "%s", format_errors(cerrs, context.temp_allocator)) {
 		return
+	}
+	Comp_Push :: struct {
+		w:    u64,
+		r:    u64,
+		i64f: u32,
 	}
 	for engine in 0 ..< 2 {
 		sb, si := cm.program.jit_body, cm.program.jit_init
@@ -14439,22 +13881,18 @@ void main() {
 		}
 		name := "jit" if engine == 0 else "interp"
 		out := make([]u32, 24, context.temp_allocator)
-		r32: [1]u32
-		r128: [4]u32
+		out_ptr, out_sp := span_of(out)
 		r64: [4]u16
 		imgs := []Storage_Image {
-			{data = slice.to_bytes(r32[:]), width = 1, height = 1, format = .R32f},
-			{data = slice.to_bytes(r128[:]), width = 1, height = 1, format = .Rgba32f},
 			{data = slice.to_bytes(r64[:]), width = 1, height = 1, format = .Rgba16f},
 		}
-		cbufs := [2][]u32{inputs, out}
-		run_compute(&cm.program, nil, {1, 1, 1}, temp_scratch(), {buffers = cbufs[:], images = imgs})
-		// f, u, pad, pad, v (4), s (2), st.i, st.f
-		all_canon(t, fmt.tprintf("%s buffer", name), {out[0], out[1], out[4], out[5], out[6], out[7], out[8], out[9], out[11]})
-		testing.expectf(t, out[10] == 0xffc0_1234, "%s: struct int %08x", name, out[10])
-		testing.expectf(t, [4]u32{out[16], out[17], out[18], out[19]} == KEEP, "%s: kept floats %v", name, out[16:20])
-		all_canon(t, fmt.tprintf("%s r32f", name), r32[:])
-		all_canon(t, fmt.tprintf("%s rgba32f", name), r128[:])
+		csps := [2]Gpu_Span{in_sp, out_sp}
+		cpush := Comp_Push{w = in_ptr, r = out_ptr, i64f = 0}
+		run_compute(&cm.program, mem.ptr_to_bytes(&cpush), {1, 1, 1}, temp_scratch(), {spans = csps[:], images = imgs})
+		// Odin layout: f (0), u (1), v (2..5), s (6..7), st.i (8), st.f (9); r[1].v (12..15)
+		all_canon(t, fmt.tprintf("%s buffer", name), {out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[9]})
+		testing.expectf(t, out[8] == 0xffc0_1234, "%s: struct int %08x", name, out[8])
+		testing.expectf(t, [4]u32{out[12], out[13], out[14], out[15]} == KEEP, "%s: kept floats %v", name, out[12:16])
 		testing.expectf(t, r64 == {0x7e00, 0x7e00, 0x7e00, 0x7e00}, "%s: rgba16f %v", name, r64)
 		cm.program.jit_body, cm.program.jit_init = sb, si
 	}
@@ -14523,12 +13961,12 @@ test_texture_level :: proc(t: ^testing.T) {
 test_math_live_across_call :: proc(t: ^testing.T) {
 	src := `#version 310 es
 precision highp float;
-layout(std430, binding = 0) readonly buffer In { float v[]; } inp;
+push P { readonly float* v; } p;
 layout(location = 0) out vec4 o0;
 layout(location = 1) out vec4 o1;
 void main() {
-    int p = int(gl_FragCoord.y) * 16 + int(gl_FragCoord.x);
-    float x = inp.v[p], y = inp.v[p + 1];
+    int q = int(gl_FragCoord.y) * 16 + int(gl_FragCoord.x);
+    float x = p.v[q], y = p.v[q + 1];
     float a = x * 1.5, b = y - 2.0, c = x * y, d = x + y, e = x - y, f = y * 3.0, g = x * x, h = y * y, i = a + b, j = c - d;
     float s = sin(x) + cos(y) * exp(b) - atan(c, d) + pow(abs(e), 0.75) + log2(abs(f) + 1.0);
     vec3 w = 0.5 + 0.5 * cos(x + vec3(y, c, d) + vec3(0, 2, 4));
@@ -14549,35 +13987,18 @@ void main() {
 		s ~= s << 13; s ~= s >> 17; s ~= s << 5
 		inputs[i] = transmute(u32)(f32(i32(s % 2001) - 1000) * 0.013)
 	}
-	bufs := [1][]u32{inputs}
+	push_ptr, sp := span_of(inputs)
+	sps := [1]Gpu_Span{sp}
 	tj, ti: [2][W * H][4]f32
 	tsj := [2][][4]f32{tj[0][:], tj[1][:]}
 	tsi := [2][][4]f32{ti[0][:], ti[1][:]}
-	run_targets(&m.program, nil, W, H, tsj[:], temp_scratch(), {buffers = bufs[:]})
+	run_targets(&m.program, mem.ptr_to_bytes(&push_ptr), W, H, tsj[:], temp_scratch(), {spans = sps[:]})
 	sb, si := m.program.jit_body, m.program.jit_init
 	m.program.jit_body, m.program.jit_init = nil, nil
-	run_targets(&m.program, nil, W, H, tsi[:], temp_scratch(), {buffers = bufs[:]})
+	run_targets(&m.program, mem.ptr_to_bytes(&push_ptr), W, H, tsi[:], temp_scratch(), {spans = sps[:]})
 	m.program.jit_body, m.program.jit_init = sb, si
 	testing.expect(t, slice.equal(slice.reinterpret([]u32, tj[0][:]), slice.reinterpret([]u32, ti[0][:])))
 	testing.expect(t, slice.equal(slice.reinterpret([]u32, tj[1][:]), slice.reinterpret([]u32, ti[1][:])))
-}
-
-// What the sampler callback receives where its arguments are NaN: a quad
-// whose x derivative is NaN picks its level from the y derivative (max as
-// maxnum).
-@(test)
-test_sampler_nan_args :: proc(t: ^testing.T) {
-	nan := transmute(f32)u32(0xffc0_1234)
-	// Lanes 0, 1, 2 of each quad: u NaN to the right, 1/16 down.
-	u := [8]u32{0, transmute(u32)nan, 0, 0, 0, transmute(u32)nan, 0, 0}
-	v := [8]u32{0, 0, transmute(u32)f32(0.0625), 0, 0, 0, transmute(u32)f32(0.0625), 0}
-	lod: [8]u32
-	cu, cv, cl: [8]f32
-	sampler_args8(&u[0], &v[0], &lod[0], {64, 64, 1}, true, &cu[0], &cv[0], &cl[0])
-	for l in 0 ..< 8 {
-		testing.expectf(t, cl[l] == 2, "lane %d: level %v, want 2 (|duv/dy| = 4 texels)", l, cl[l])
-	}
-	testing.expect(t, transmute(u32)cu[1] == 0x7fc0_0000)
 }
 
 // A NaN texel of a bound F32 image (texelFetch, Nearest and Linear) leaves
@@ -14608,48 +14029,19 @@ void main() {
 	}
 	for filter in ([2]Channel_Filter{.Nearest, .Linear}) {
 		im := channel_image(texels[:], 4, 4, filter)
+		texs := [1]Channel_Image{im}
 		for engine in 0 ..< 2 {
 			t0, t1: [16][4]f32
 			outs := [2][][4]f32{t0[:], t1[:]}
-			opts := Run_Options{channel_images = {im}}
 			if engine == 0 {
-				run_targets(&m.program, nil, 4, 4, outs[:], temp_scratch(), opts)
+				run_targets_fixed(m, nil, 4, 4, outs[:], texs[:])
 			} else {
-				run_targets_interp(&m.program, nil, 4, 4, outs[:], temp_scratch(), opts)
+				run_targets_interp_fixed(m, nil, 4, 4, outs[:], texs[:])
 			}
 			for o in outs {
 				for w in slice.reinterpret([]u32, o) {
 					testing.expectf(t, w == 0x7fc0_0000, "%v engine %d: %08x", filter, engine, w)
 				}
-			}
-		}
-	}
-}
-
-// A bound image's implicit level is the callback's, bit for bit: the bias
-// plus quad_levels8 (not core:math's log2), for random quads at random sizes.
-@(test)
-test_bound_level_is_callback_level :: proc(t: ^testing.T) {
-	s: u32 = 0x9e37_79b9
-	next :: proc(s: ^u32) -> f32 {
-		s^ ~= s^ << 13; s^ ~= s^ >> 17; s^ ~= s^ << 5
-		return f32(s^ % 100_000) / 100_000
-	}
-	bad := 0
-	for _ in 0 ..< 20_000 {
-		u, v, lod: [8]f32
-		for l in 0 ..< 8 {
-			u[l], v[l], lod[l] = next(&s), next(&s) * 0.03, next(&s) * 4 - 2
-		}
-		size := [3]i32{i32(1 + s % 4096), i32(1 + (s >> 12) % 4096), 1}
-		cu, cv, cl: [8]f32
-		sampler_args8((^u32)(&u[0]), (^u32)(&v[0]), (^u32)(&lod[0]), size, true, &cu[0], &cv[0], &cl[0])
-		bl := lod
-		add_quad_levels8(&u[0], &v[0], &bl[0], f32(size.x), f32(size.y))
-		for l in 0 ..< 8 {
-			if transmute(u32)bl[l] != transmute(u32)cl[l] && bad < 4 {
-				testing.expectf(t, false, "lane %d: bound %v, callback %v", l, bl[l], cl[l])
-				bad += 1
 			}
 		}
 	}
@@ -14725,7 +14117,7 @@ test_signaling_nan_builtins :: proc(t: ^testing.T) {
 		b := strings.builder_make(context.temp_allocator)
 		fmt.sbprintf(&b, "#version 310 es\nprecision highp float;\n")
 		if stage == .Compute {
-			fmt.sbprintf(&b, "layout(local_size_x = 8) in;\nlayout(std430, binding = 1) buffer Out {{ float r[]; }} outp;\n")
+			fmt.sbprintf(&b, "layout(local_size_x = 8) in;\npush P {{\n    readonly uint* w;\n    float* r;\n    vec4 u;\n}} inp;\n")
 		} else {
 			for i in 0 ..< 4 {
 				if stage == .Fragment {
@@ -14734,15 +14126,16 @@ test_signaling_nan_builtins :: proc(t: ^testing.T) {
 					fmt.sbprintf(&b, "out vec4 v%d;\n", i)
 				}
 			}
+			fmt.sbprintf(&b, "push P {{\n    readonly uint* w;\n    vec4 u;\n}} inp;\n")
 		}
-		fmt.sbprintf(&b, "layout(std430, binding = 0) readonly buffer In {{ uint w[]; }} inp;\nuniform vec4 u;\nvoid main() {{\n")
+		fmt.sbprintf(&b, "void main() {{\n")
 		p := "gl_GlobalInvocationID.x" if stage == .Compute else ("uint(gl_VertexID)" if stage == .Vertex else "uint(gl_FragCoord.y) * 8u + uint(gl_FragCoord.x)")
-		fmt.sbprintf(&b, "    uint p = %s;\n    float x = uintBitsToFloat(inp.w[2u * p]);\n    float y = uintBitsToFloat(inp.w[2u * p + 1u]);\n    float r[%d];\n", p, CHUNK if stage != .Compute else count)
+		fmt.sbprintf(&b, "    uint p = %s;\n    float x = uintBitsToFloat(inp.w[2u * p]);\n    float y = uintBitsToFloat(inp.w[2u * p + 1u]);\n    vec4 u = inp.u;\n    float r[%d];\n", p, CHUNK if stage != .Compute else count)
 		for k in 0 ..< count {
 			fmt.sbprintf(&b, "    r[%d] = %s;\n", k, exprs[first + k])
 		}
 		if stage == .Compute {
-			fmt.sbprintf(&b, "    for (int k = 0; k < %d; k++) {{ outp.r[int(p) * %d + k] = r[k]; }}\n", count, count)
+			fmt.sbprintf(&b, "    for (int k = 0; k < %d; k++) {{ inp.r[int(p) * %d + k] = r[k]; }}\n", count, count)
 		} else {
 			for k in count ..< CHUNK {fmt.sbprintf(&b, "    r[%d] = 0.0;\n", k)}
 			for i in 0 ..< 4 {fmt.sbprintf(&b, "    v%d = vec4(r[%d], r[%d], r[%d], r[%d]);\n", i, 4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3)}
@@ -14784,13 +14177,22 @@ test_signaling_nan_builtins :: proc(t: ^testing.T) {
 				testing.expectf(t, (m.program.jit_body != nil) == jit_ready, "%v expressions %d..: jit compiled %v", stage, first, m.program.jit_body != nil)
 			}
 			for quiet in 0 ..< 2 {
-				block := make([]u8, m.block_size, context.temp_allocator)
 				uv := [4]f32{0.25, 0.75, transmute(f32)u32(0x7fc0_0001 if quiet == 1 else 0x7f80_0001), 1}
-				set_uniform(m, block, "u", uv[:])
+				in_w := words_q if quiet == 1 else words_s[:]
+				wp, wsp := span_of(in_w)
 				for engine in 0 ..< 2 {
 					out := make([]u32, P * count, context.temp_allocator)
-					bufs := [2][]u32{words_q if quiet == 1 else words_s[:], out}
-					opts := Run_Options{buffers = bufs[:]}
+					op, osp := span_of(out)
+					push_bytes := alloc_block(m.push.size)
+					set_push_raw(m, push_bytes, "w", wp)
+					set_push_raw(m, push_bytes, "u", uv)
+					spans: []Gpu_Span = {wsp}
+					if stage == .Compute {
+						set_push_raw(m, push_bytes, "r", op)
+						sp2 := [2]Gpu_Span{wsp, osp}
+						spans = slice.clone(sp2[:], context.temp_allocator)
+					}
+					opts := Run_Options{spans = spans}
 					sb, si := m.program.jit_body, m.program.jit_init
 					if engine == 1 {
 						m.program.jit_body, m.program.jit_init = nil, nil
@@ -14800,14 +14202,14 @@ test_signaling_nan_builtins :: proc(t: ^testing.T) {
 					case .Fragment:
 						tg: [4][][4]f32
 						for &x in tg {x = make([][4]f32, P, context.temp_allocator)}
-						run_targets(&m.program, block, 8, P / 8, tg[:], temp_scratch(), opts)
+						run_targets(&m.program, push_bytes, 8, P / 8, tg[:], temp_scratch(), opts)
 						for p in 0 ..< P {
 							for k in 0 ..< count {dst[p * N + first + k] = transmute(u32)tg[k / 4][p][k % 4]}
 						}
 					case .Vertex:
 						pos := make([][4]f32, P, context.temp_allocator)
 						vary := make([]f32, P * m.varying_floats, context.temp_allocator)
-						run_vertex(&m.program, block, nil, P, pos, vary, temp_scratch(), opts)
+						run_vertex(&m.program, push_bytes, P, pos, vary, temp_scratch(), opts)
 						for ov in m.stage_outputs {
 							vi := int(ov.name[1] - '0')
 							for p in 0 ..< P {
@@ -14817,7 +14219,7 @@ test_signaling_nan_builtins :: proc(t: ^testing.T) {
 							}
 						}
 					case .Compute:
-						run_compute(&m.program, block, {P / 8, 1, 1}, temp_scratch(), opts)
+						run_compute(&m.program, push_bytes, {P / 8, 1, 1}, temp_scratch(), opts)
 						copy(dst, out)
 					}
 					m.program.jit_body, m.program.jit_init = sb, si
@@ -14956,16 +14358,17 @@ test_jit_native_edges :: proc(t: ^testing.T) {
 		b := strings.builder_make(context.temp_allocator)
 		fmt.sbprintf(&b, "#version 310 es\nprecision highp float;\n")
 		if compute {
-			fmt.sbprintf(&b, "layout(local_size_x = 8) in;\nlayout(std430, binding = 1) buffer Out {{ float r[]; }} outp;\n")
+			fmt.sbprintf(&b, "layout(local_size_x = 8) in;\npush P {{\n    readonly uint* w;\n    float* r;\n}} inp;\n")
 		} else {
 			for i in 0 ..< 4 {fmt.sbprintf(&b, "layout(location = %d) out vec4 v%d;\n", i, i)}
+			fmt.sbprintf(&b, "push P {{ readonly uint* w; }} inp;\n")
 		}
-		fmt.sbprintf(&b, "layout(std430, binding = 0) readonly buffer In {{ uint w[]; }} inp;\nvoid main() {{\n")
+		fmt.sbprintf(&b, "void main() {{\n")
 		fmt.sbprintf(&b, "    uint p = %s;\n", "gl_GlobalInvocationID.x" if compute else "uint(gl_FragCoord.y) * 32u + uint(gl_FragCoord.x)")
 		fmt.sbprintf(&b, "    float x = uintBitsToFloat(inp.w[2u * p]);\n    float y = uintBitsToFloat(inp.w[2u * p + 1u]);\n    float r[16];\n")
 		for e, k in exprs {fmt.sbprintf(&b, "    r[%d] = %s;\n", k, e)}
 		if compute {
-			fmt.sbprintf(&b, "    for (int k = 0; k < 16; k++) {{ outp.r[int(p) * 16 + k] = r[k]; }}\n")
+			fmt.sbprintf(&b, "    for (int k = 0; k < 16; k++) {{ inp.r[int(p) * 16 + k] = r[k]; }}\n")
 		} else {
 			for i in 0 ..< 4 {fmt.sbprintf(&b, "    v%d = vec4(r[%d], r[%d], r[%d], r[%d]);\n", i, 4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3)}
 		}
@@ -14973,6 +14376,7 @@ test_jit_native_edges :: proc(t: ^testing.T) {
 		return strings.to_string(b)
 	}
 	groups := [3][]string{EXACT[:16], EXACT[16:], NATIVE}
+	wp, wsp := span_of(words)
 	for compute in ([2]bool{false, true}) {
 		for exprs, gi in groups {
 			src := shader(compute, exprs)
@@ -14991,14 +14395,14 @@ test_jit_native_edges :: proc(t: ^testing.T) {
 				if engine == 1 {
 					m.program.jit_body, m.program.jit_init = nil, nil
 				}
-				in_bufs := [2][]u32{words, out}
-				opts := Run_Options{buffers = in_bufs[:]}
 				if compute {
-					run_compute(&m.program, nil, {P / 8, 1, 1}, temp_scratch(), opts)
+					op, osp := span_of(out)
+					cpush := [2]u64{wp, op}
+					run_compute(&m.program, slice.to_bytes(cpush[:]), {P / 8, 1, 1}, temp_scratch(), {spans = {wsp, osp}})
 				} else {
 					tg: [4][][4]f32
 					for &x in tg {x = make([][4]f32, P, context.temp_allocator)}
-					run_targets(&m.program, nil, 32, P / 32, tg[:], temp_scratch(), opts)
+					run_targets(&m.program, mem.ptr_to_bytes(&wp), 32, P / 32, tg[:], temp_scratch(), {spans = {wsp}})
 					for p in 0 ..< P {
 						for k in 0 ..< 16 {out[p * 16 + k] = transmute(u32)tg[k / 4][p][k % 4]}
 					}
@@ -15026,27 +14430,30 @@ test_jit_native_edges :: proc(t: ^testing.T) {
 	}
 }
 
-@(private = "file")
-Grad_Lods :: struct {
-	lods: [dynamic]u32,
-}
-
-@(private = "file")
-grad_lod_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-	append(&(^Grad_Lods)(user).lods, transmute(u32)lod)
-	return {lod, uv.x, uv.y, 1}
-}
-
-// The min, max and clamp the shader doesn't write: textureGrad's lod takes
-// max(|dx|^2, |dy|^2) (vm.odin's Texture_Grad), the Shadertoy wrapper clamps
-// its colour to [0, 1] (shadertoy.odin) and SkSL's saturate is a clamp. The
-// JIT against the interpreter, bit for bit on x86; on arm64 as fmaxnm and
-// fminnm give them (a64_nm, README): a NaN dx's lod is dy's, the wrapper's
-// clamp of -0.0 is +0.0 and of a signaling NaN 1.0.
 @(test)
 test_jit_implicit_min_max :: proc(t: ^testing.T) {
-	sizes := [1][3]i32{{16, 16, 0}}
 	W, H :: 4, 2
+	base := make([][4]f32, 16 * 16, context.temp_allocator)
+	for &p in base {
+		p = {0, 0, 0, 1}
+	}
+	l1 := make([][4]f32, 8 * 8, context.temp_allocator)
+	for &p in l1 {
+		p = {1, 0, 0, 1}
+	}
+	l2 := make([][4]f32, 4 * 4, context.temp_allocator)
+	for &p in l2 {
+		p = {2, 0, 0, 1}
+	}
+	l3 := make([][4]f32, 2 * 2, context.temp_allocator)
+	for &p in l3 {
+		p = {3, 0, 0, 1}
+	}
+	l4 := [1][4]f32{{4, 0, 0, 1}}
+	lvls := [4]Channel_Level{channel_level(l1, 8, 8), channel_level(l2, 4, 4), channel_level(l3, 2, 2), channel_level(l4[:], 1, 1)}
+	im := channel_image(base, 16, 16, .Nearest)
+	im.levels = lvls[:]
+
 	grad := `#version 310 es
 precision highp float;
 uniform sampler2D s;
@@ -15057,7 +14464,7 @@ void main() {
     o = textureGrad(s, gl_FragCoord.xy / 8.0, vec2(DX, 0.0), vec2(0.25, 0.0));
 }
 `
-	lods :: proc(t: ^testing.T, src: string, engine: int, sizes: [][3]i32) -> []u32 {
+	run_grad :: proc(t: ^testing.T, src: string, engine: int, tex: Channel_Image) -> [][4]f32 {
 		m, errs, ok := compile(src, {profile = .Glsl, stage = .Fragment})
 		defer destroy(m)
 		if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
@@ -15066,24 +14473,25 @@ void main() {
 		when JIT_ENABLED {
 			testing.expect_value(t, m.program.jit_body != nil, jit_ready)
 		}
-		if engine == 1 {
-			m.program.jit_body, m.program.jit_init = nil, nil
-		}
-		block := make([]u8, max(m.block_size, 64), context.temp_allocator)
+		block := alloc_block(max(m.block_size, 64))
 		set_uniform(m, block, "uZero", {0.0})
 		o := make([][4]f32, W * H, context.temp_allocator)
-		st := Grad_Lods{lods = make([dynamic]u32, context.temp_allocator)}
-		run_f32(&m.program, block, W, H, o, temp_scratch(), {sampler = grad_lod_cb, user = &st, channel_sizes = sizes})
-		return st.lods[:]
+		texs := [1]Channel_Image{tex}
+		if engine == 0 {
+			run_f32_fixed(m, block, W, H, o, texs[:])
+		} else {
+			run_f32_interp_fixed(m, block, W, H, o, texs[:])
+		}
+		return o
 	}
 	g_nan, _ := strings.replace_all(grad, "DX", "nan_v", context.temp_allocator)
 	g_zero, _ := strings.replace_all(grad, "DX", "0.0", context.temp_allocator)
-	got := lods(t, g_nan, 0, sizes[:])
+	got := run_grad(t, g_nan, 0, im)
 	// fmaxnm(NaN, |dy|^2) is |dy|^2: the lod of a zero dx.
-	want := lods(t, g_zero if JIT_A64 else g_nan, 1, sizes[:])
+	want := run_grad(t, g_zero if JIT_A64 else g_nan, 1, im)
 	if testing.expect_value(t, len(got), len(want)) {
 		for k in 0 ..< len(got) {
-			testing.expectf(t, got[k] == want[k], "textureGrad call %d: jit lod %08x, want %08x", k, got[k], want[k])
+			testing.expectf(t, transmute([4]u32)got[k] == transmute([4]u32)want[k], "textureGrad pixel %d: jit %v, want %v", k, got[k], want[k])
 		}
 	}
 
@@ -15106,18 +14514,15 @@ half4 main(float2 p) {
 		if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
 			continue
 		}
-		block := make([]u8, max(m.block_size, 64), context.temp_allocator)
+		block := alloc_block(max(m.block_size, 64))
 		set_uniform(m, block, "uZero", {0.0})
 		oj := make([][4]f32, W * H, context.temp_allocator)
 		oi := make([][4]f32, W * H, context.temp_allocator)
-		run_f32(&m.program, block, W, H, oj, temp_scratch())
-		sb, sb_init := m.program.jit_body, m.program.jit_init
-		m.program.jit_body, m.program.jit_init = nil, nil
-		run_f32(&m.program, block, W, H, oi, temp_scratch())
-		m.program.jit_body, m.program.jit_init = sb, sb_init
+		run_f32_fixed(m, block, W, H, oj, nil)
+		run_f32_interp_fixed(m, block, W, H, oi, nil)
 		want := transmute([4]u32)oi[0]
 		when JIT_A64 {
-			if sb != nil {
+			if m.program.jit_body != nil {
 				cl :: proc(v: u32) -> u32 {
 					r := a64_nm(a64_nm(transmute(f32)v, 0, true), 1, false)
 					return 0x7fc0_0000 if r != r else transmute(u32)r
@@ -15147,20 +14552,22 @@ half4 main(float2 p) {
 test_jit_quad_uniform_and_shifts :: proc(t: ^testing.T) {
 	src := `#version 310 es
 precision highp float;
-layout(std430, binding = 0) readonly buffer In { uint w[]; } inp;
-uniform float uK;
+push P {
+    readonly uint* w;
+    float uK;
+} p;
 layout(location = 0) out vec4 o0;
 layout(location = 1) out vec4 o1;
 void main() {
     int q = int(gl_FragCoord.x) / 2;
     float arr[8];
-    for (int i = 0; i < 8; i++) { arr[i] = float(i * i) + uK; }
+    for (int i = 0; i < 8; i++) { arr[i] = float(i * i) + p.uK; }
     vec4 v4[4];
-    for (int i = 0; i < 4; i++) { v4[i] = vec4(float(i), float(i) * 2.0, uK, -float(i)); }
-    o0 = vec4(arr[q], float(inp.w[q]), float(inp.w[q * 3 + 1]), v4[q & 3].y);
+    for (int i = 0; i < 4; i++) { v4[i] = vec4(float(i), float(i) * 2.0, p.uK, -float(i)); }
+    o0 = vec4(arr[q], float(p.w[q]), float(p.w[q * 3 + 1]), v4[q & 3].y);
     // Counts from the buffer: 0, 1, 31, 32, 33, 63, 64, 255, -1, -31, -32, -33, min and max int.
-    uint a = inp.w[16 + (int(gl_FragCoord.y) & 3)];
-    int c = int(inp.w[20 + int(gl_FragCoord.x) % 14]);
+    uint a = p.w[16 + (int(gl_FragCoord.y) & 3)];
+    int c = int(p.w[20 + int(gl_FragCoord.x) % 14]);
     o1 = vec4(uintBitsToFloat(a << uint(c)), uintBitsToFloat(a >> uint(c)), intBitsToFloat(int(a) >> c), intBitsToFloat(int(a) << c));
 }
 `
@@ -15181,16 +14588,20 @@ void main() {
 	for c, i in counts {
 		words[20 + i] = u32(c)
 	}
-	block := make([]u8, max(m.block_size, 64), context.temp_allocator)
-	set_uniform(m, block, "uK", {0.5})
-	bufs := [1][]u32{words}
+	ptr, sp := span_of(words)
+	sps := [1]Gpu_Span{sp}
+	P_Push :: struct {
+		w:  u64,
+		uk: f32,
+	}
+	push := P_Push{w = ptr, uk = 0.5}
 	W, H :: 28, 4
 	tj := [2][][4]f32{make([][4]f32, W * H, context.temp_allocator), make([][4]f32, W * H, context.temp_allocator)}
 	ti := [2][][4]f32{make([][4]f32, W * H, context.temp_allocator), make([][4]f32, W * H, context.temp_allocator)}
-	run_targets(&m.program, block, W, H, tj[:], temp_scratch(), {buffers = bufs[:]})
+	run_targets(&m.program, mem.ptr_to_bytes(&push), W, H, tj[:], temp_scratch(), {spans = sps[:]})
 	sb, si := m.program.jit_body, m.program.jit_init
 	m.program.jit_body, m.program.jit_init = nil, nil
-	run_targets(&m.program, block, W, H, ti[:], temp_scratch(), {buffers = bufs[:]})
+	run_targets(&m.program, mem.ptr_to_bytes(&push), W, H, ti[:], temp_scratch(), {spans = sps[:]})
 	m.program.jit_body, m.program.jit_init = sb, si
 	bad := 0
 	for k in 0 ..< 2 {
@@ -15211,12 +14622,14 @@ void main() {
 test_signaling_nan_rgba8_store :: proc(t: ^testing.T) {
 	src := `#version 310 es
 layout(local_size_x = 4) in;
-layout(std430, binding = 0) readonly buffer In { uint w[]; } inp;
-layout(rgba8) writeonly uniform highp image2D o8;
+push P {
+    readonly uint* w;
+    layout(rgba8) writeonly image2D o8;
+} p;
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    vec4 v = vec4(uintBitsToFloat(inp.w[i]), -uintBitsToFloat(inp.w[i]), min(uintBitsToFloat(inp.w[i]), 2.0), 0.5);
-    imageStore(o8, ivec2(int(i), 0), v);
+    vec4 v = vec4(uintBitsToFloat(p.w[i]), -uintBitsToFloat(p.w[i]), min(uintBitsToFloat(p.w[i]), 2.0), 0.5);
+    imageStore(p.o8, ivec2(int(i), 0), v);
 }
 `
 	m, errs, ok := compile(src, {profile = .Glsl, stage = .Compute})
@@ -15225,15 +14638,21 @@ void main() {
 		return
 	}
 	words := []u32{0x7f80_0001, 0xff80_0001, 0x7fa0_1234, 0x7fc0_0000}
+	ptr, sp := span_of(words)
+	sps := [1]Gpu_Span{sp}
+	P_Push :: struct {
+		w:  u64,
+		o8: u32,
+	}
+	push := P_Push{w = ptr, o8 = 0}
 	for engine in 0 ..< 2 {
 		px: [4][4]u8
 		imgs := []Storage_Image{{data = slice.to_bytes(px[:]), width = 4, height = 1, format = .Rgba8}}
-		bufs := [1][]u32{words}
 		sb, si := m.program.jit_body, m.program.jit_init
 		if engine == 1 {
 			m.program.jit_body, m.program.jit_init = nil, nil
 		}
-		run_compute(&m.program, nil, {1, 1, 1}, temp_scratch(), {buffers = bufs[:], images = imgs})
+		run_compute(&m.program, mem.ptr_to_bytes(&push), {1, 1, 1}, temp_scratch(), {spans = sps[:], images = imgs})
 		m.program.jit_body, m.program.jit_init = sb, si
 		for p, i in px {
 			want := [4]u8{0, 0, 0, 128}
@@ -15260,15 +14679,17 @@ void main() {
 test_round_half_away :: proc(t: ^testing.T) {
 	src := `#version 310 es
 layout(local_size_x = 64) in;
-layout(std430, binding = 0) readonly buffer In { uint w[]; } inp;
-layout(std430, binding = 1) writeonly buffer Out { uint w[]; } o;
-layout(rgba8) writeonly uniform highp image2D o8;
-uniform uint uWidth;
+push P {
+    readonly uint* w;
+    writeonly uint* o;
+    layout(rgba8) writeonly image2D o8;
+    uint uWidth;
+} p;
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    float x = uintBitsToFloat(inp.w[i]);
-    o.w[i] = floatBitsToUint(round(x));
-    imageStore(o8, ivec2(int(i % uWidth), int(i / uWidth)), vec4(x, x * 0.25, -x, 1.0));
+    float x = uintBitsToFloat(p.w[i]);
+    p.o[i] = floatBitsToUint(round(x));
+    imageStore(p.o8, ivec2(int(i % p.uWidth), int(i / p.uWidth)), vec4(x, x * 0.25, -x, 1.0));
 }
 `
 	m, errs, ok := compile(src, {profile = .Glsl, stage = .Compute})
@@ -15311,18 +14732,25 @@ void main() {
 		c := min(max(v, 0), 1) if v == v else 0
 		return u8(math.round(f64(c * 255)))
 	}
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
-	cjit_set_u32(m, block, "uWidth", W)
+	in_ptr, in_sp := span_of(words)
+	P_Push :: struct {
+		w:      u64,
+		o:      u64,
+		o8:     u32,
+		uWidth: u32,
+	}
 	for engine in 0 ..< 2 {
 		out := make([]u32, n, context.temp_allocator)
+		out_ptr, out_sp := span_of(out)
 		px := make([][4]u8, W * ((n + W - 1) / W), context.temp_allocator)
 		imgs := []Storage_Image{{data = slice.to_bytes(px), width = W, height = len(px) / W, format = .Rgba8}}
-		bufs := [2][]u32{words, out}
+		sps := [2]Gpu_Span{in_sp, out_sp}
+		push := P_Push{w = in_ptr, o = out_ptr, o8 = 0, uWidth = W}
 		sb, si := m.program.jit_body, m.program.jit_init
 		if engine == 1 {
 			m.program.jit_body, m.program.jit_init = nil, nil
 		}
-		run_compute(&m.program, block, {n / 64, 1, 1}, temp_scratch(), {buffers = bufs[:], images = imgs})
+		run_compute(&m.program, mem.ptr_to_bytes(&push), {n / 64, 1, 1}, temp_scratch(), {spans = sps[:], images = imgs})
 		m.program.jit_body, m.program.jit_init = sb, si
 		bad := 0
 		for x, i in xs {
@@ -15405,27 +14833,6 @@ make_layered_image :: proc(format: Channel_Format, comps, w, h: int, mips: bool,
 	return
 }
 
-// The callback reference for layers: the layer the sampler2DArray passes
-// (round_even), clamped to the layers, through that layer's 2D image;
-// texelFetch's layer p.z, 0 outside the layers.
-@(private = "file")
-Ref_Layers :: struct {
-	lt:     ^Layered_Test,
-	layers: int,
-}
-
-@(private = "file")
-ref_layers_sampler :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-	r := (^Ref_Layers)(user)
-	if channel == 1 {
-		if layer < 0 || layer >= r.layers {
-			return {}
-		}
-		return ref_bound_fetch(&r.lt.views[layer], uv.x, uv.y, lod)
-	}
-	return ref_bound_sample(&r.lt.views[clamp(layer, 0, r.layers - 1)], uv.x, uv.y, lod)
-}
-
 @(private = "file")
 BOUND_LAYERS_SRC :: `#version 310 es
 precision highp float;
@@ -15464,9 +14871,8 @@ void main() {
 
 // Layered images in every format, filter, wrap and level count, with 1 to
 // 5 layers tightly packed or apart: the JIT and the interpreter equal bit
-// for bit the callback taking the layer the sampler2DArray passes, clamped,
-// through that layer alone as a 2D image (so a layer reads as a sampler2D
-// of it does), at ties of the layer coordinate, NaN, infinities and huge
+// for bit and match texelFetch on the selected layer's 2D view (0 outside
+// the layers), at ties of the layer coordinate, NaN, infinities and huge
 // values, texelFetch in and out of the layers; sentinels around and
 // between the layers catch reads outside them.
 @(test)
@@ -15476,7 +14882,7 @@ test_bound_layers_rule :: proc(t: ^testing.T) {
 	if !testing.expectf(t, ok, "compile failed:\n%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(m.block_size, 16))
 	W, H :: 30, 14
 	Config :: struct {
 		format: Channel_Format,
@@ -15499,40 +14905,55 @@ test_bound_layers_rule :: proc(t: ^testing.T) {
 								v.filter, v.wrap = filter, wrap
 							}
 							imgs := [2]Channel_Image{lt.im, lt.im}
-							sizes := [2][3]i32{{TW, TH, i32(layers)}, {TW, TH, i32(layers)}}
-							ref := Ref_Layers{&lt, layers}
 							for xf_, xi in xforms {
 								xf := xf_
 								lx := lods[(xi + int(mips)) % len(lods)]
 								set_uniform(m, block, "uXform", xf[:])
 								set_uniform(m, block, "uLod", lx[:])
 								set_uniform(m, block, "uZero", {0})
-								outs: [4][4][][4]f32
+								outs: [2][4][][4]f32
 								for &o in outs {
 									for &tg in o {
 										tg = make([][4]f32, W * H, context.temp_allocator)
 									}
 								}
-								b_opts := Run_Options{channel_images = imgs[:]}
-								c_opts := Run_Options{sampler = ref_layers_sampler, user = &ref, channel_sizes = sizes[:]}
-								run_targets(&m.program, block, W, H, outs[0][:], temp_scratch(), b_opts)
-								run_targets_interp(&m.program, block, W, H, outs[1][:], temp_scratch(), b_opts)
-								run_targets(&m.program, block, W, H, outs[2][:], temp_scratch(), c_opts)
-								run_targets_interp(&m.program, block, W, H, outs[3][:], temp_scratch(), c_opts)
+								run_targets_fixed(m, block, W, H, outs[0][:], imgs[:])
+								run_targets_interp_fixed(m, block, W, H, outs[1][:], imgs[:])
 								n_cases += 1
 								for target in 0 ..< 4 {
 									wj := slice.reinterpret([]u32, outs[0][target])
 									wv := slice.reinterpret([]u32, outs[1][target])
-									wc := slice.reinterpret([]u32, outs[2][target])
-									wcv := slice.reinterpret([]u32, outs[3][target])
 									for i in 0 ..< len(wj) {
-										if wj[i] != wv[i] || wj[i] != wc[i] || wc[i] != wcv[i] {
+										if wj[i] != wv[i] {
 											if mismatches < 12 {
-												testing.expectf(t, false, "%v/%d %v %v mips=%v layers=%d pad=%d xform %d target %d pixel (%d, %d) comp %d: jit %08x vm %08x callback %08x/%08x",
-													cfg.format, cfg.comps, filter, wrap, mips, layers, pad, xi, target, (i / 4) % W, i / 4 / W, i % 4, wj[i], wv[i], wc[i], wcv[i])
+												testing.expectf(t, false, "%v/%d %v %v mips=%v layers=%d pad=%d xform %d target %d pixel (%d, %d) comp %d: jit %08x vm %08x",
+													cfg.format, cfg.comps, filter, wrap, mips, layers, pad, xi, target, (i / 4) % W, i / 4 / W, i % 4, wj[i], wv[i])
 											}
 											mismatches += 1
 											break
+										}
+									}
+								}
+								for py in 0 ..< H {
+									for px in 0 ..< W {
+										z := px % 6 - 1
+										if py == 10 {
+											z = 2147483647
+										} else if py == 11 {
+											z = -2147483648
+										}
+										want3: [4]f32
+										if z >= 0 && z < layers {
+											want3 = ref_bound_fetch_texel(&lt.views[z], px - 3, py - 2, (px + py) % 7 - 1)
+										}
+										want3 = canon_v4(want3)
+										idx := py * W + px
+										if transmute([4]u32)outs[0][3][idx] != transmute([4]u32)want3 {
+											if mismatches < 12 {
+												testing.expectf(t, false, "%v/%d layers=%d pad=%d o3 pixel (%d, %d): got %v, want %v",
+													cfg.format, cfg.comps, layers, pad, px, py, outs[0][3][idx], want3)
+											}
+											mismatches += 1
 										}
 									}
 								}
@@ -15553,12 +14974,15 @@ test_bound_layers_rule :: proc(t: ^testing.T) {
 test_bound_layer_clamp :: proc(t: ^testing.T) {
 	SRC :: `#version 310 es
 precision highp float;
-readonly buffer R { float r[]; };
-uniform sampler2DArray s;
+push P {
+    readonly float* r;
+    texture2DArray s;
+    sampler smp;
+} p;
 layout(location = 0) out vec4 o;
 void main() {
-    ivec2 p = ivec2(gl_FragCoord.xy);
-    o = vec4(textureLod(s, vec3(0.5, 0.5, r[p.y * 8 + p.x]), 0.0).x, vec3(textureSize(s, 0)));
+    ivec2 pos = ivec2(gl_FragCoord.xy);
+    o = vec4(textureLod(p.s, p.smp, vec3(0.5, 0.5, p.r[pos.y * 8 + pos.x]), 0.0).x, vec3(textureSize(p.s, 0)));
 }`
 	m, errs, ok := compile(SRC, {profile = .Glsl, stage = .Fragment})
 	defer destroy(m)
@@ -15578,6 +15002,13 @@ void main() {
 	for b, i in SNANS {
 		rs[32 + i] = transmute(f32)b
 	}
+	ptr, sp := span_of(rs[:])
+	sps := [1]Gpu_Span{sp}
+	P_Push :: struct {
+		r:   u64,
+		s:   u32,
+		smp: u32,
+	}
 	for layers in ([?]int{1, 2, 3, 7}) {
 		px := make([]f32, layers, context.temp_allocator)
 		for &v, i in px {
@@ -15585,14 +15016,15 @@ void main() {
 		}
 		im := channel_image(px, 1, 1)
 		im.layers = layers
-		words := slice.reinterpret([]u32, rs[:])
+		texs := [1]Channel_Image{im}
+		push := P_Push{r = ptr, s = 0, smp = oplat_sampler_index(im.filter, im.wrap)}
 		for jit in ([2]bool{true, false}) {
 			out := make([][4]f32, len(rs), context.temp_allocator)
-			opts := Run_Options{channel_images = {im}, buffers = {words}}
+			opts := Run_Options{spans = sps[:], textures = texs[:], samplers = OPLAT_SAMPLERS[:]}
 			if jit {
-				run_f32(&m.program, nil, 8, 5, out, temp_scratch(), opts)
+				run_f32(&m.program, mem.ptr_to_bytes(&push), 8, 5, out, temp_scratch(), opts)
 			} else {
-				run_f32_interp(&m.program, nil, 8, 5, out, temp_scratch(), opts)
+				run_f32_interp(&m.program, mem.ptr_to_bytes(&push), 8, 5, out, temp_scratch(), opts)
 			}
 			for r, i in rs {
 				want: f32
@@ -16049,7 +15481,7 @@ test_channel_image_ensure_level_layers_short :: proc(t: ^testing.T) {
 	im := channel_image(px[:], 4, 4)
 	im.layers, im.levels = 2, levels[:]
 	testing.expect_assert_message(t, "oksl: Channel_Image texels are shorter than its rows")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {im}})
+	run_f32_fixed(m, nil, 0, 0, nil, {im})
 }
 
 @(test)
@@ -16062,7 +15494,7 @@ test_channel_image_ensure_level_layer_stride :: proc(t: ^testing.T) {
 	im := channel_image(px[:], 4, 4)
 	im.layers, im.levels = 2, levels[:]
 	testing.expect_assert_message(t, "oksl: Channel_Image.layer_stride must be 0 or a multiple of the texel size, at least a layer's rows")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {im}})
+	run_f32_fixed(m, nil, 0, 0, nil, {im})
 }
 
 // Layers with a layer stride shorter than a layer's rows, or texels short
@@ -16074,7 +15506,7 @@ test_channel_image_ensure_layer_stride :: proc(t: ^testing.T) {
 	im := channel_image(px[:], 4, 4)
 	im.layers, im.layer_stride = 2, 60
 	testing.expect_assert_message(t, "oksl: Channel_Image.layer_stride must be 0 or a multiple of the texel size, at least a layer's rows")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {im}})
+	run_f32_fixed(m, nil, 0, 0, nil, {im})
 }
 
 @(test)
@@ -16084,7 +15516,7 @@ test_channel_image_ensure_layers_short :: proc(t: ^testing.T) {
 	im := channel_image(px[:], 4, 4)
 	im.layers = 3
 	testing.expect_assert_message(t, "oksl: Channel_Image texels are shorter than its rows")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {im}})
+	run_f32_fixed(m, nil, 0, 0, nil, {im})
 }
 
 @(test)
@@ -16094,15 +15526,14 @@ test_channel_image_ensure_layers_range :: proc(t: ^testing.T) {
 	im := channel_image(px[:], 4, 4)
 	im.layers = -1
 	testing.expect_assert_message(t, "oksl: Channel_Image.layers out of range")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_images = {im}})
+	run_f32_fixed(m, nil, 0, 0, nil, {im})
 }
 
 // texelFetch of a sampler2DArray (ivec3, its layer in z) in every backend:
 // SPIR-V through spirv-val, MSL through its array helper, in fragment and
-// compute shaders; on the CPU
-// the sampler callback gets the layer p.z as it is inside channel_sizes'
-// layers, and the fetch reads 0 outside them (JIT and interpreter); an
-// ivec2 is no overload.
+// compute shaders; on the CPU a 3-layer mipped image returns the fetched
+// layer's texel inside [0, layers) and 0 outside it (JIT and interpreter);
+// an ivec2 is no overload.
 @(test)
 test_texel_fetch_layers :: proc(t: ^testing.T) {
 	FRAG :: `#version 310 es
@@ -16118,11 +15549,10 @@ void main() {
 }`
 	COMP :: `#version 310 es
 layout(local_size_x = 4) in;
-uniform sampler2DArray s;
-buffer Out { vec4 v[]; } dst;
+push P { texture2DArray s; writeonly vec4* v; } p;
 void main() {
     int i = int(gl_GlobalInvocationID.x);
-    dst.v[i] = texelFetch(s, ivec3(i, 1, i - 1), 0);
+    p.v[i] = texelFetch(p.s, ivec3(i, 1, i - 1), 0);
 }`
 	for src, si in ([2]string{FRAG, COMP}) {
 		stage: Stage = .Fragment if si == 0 else .Compute
@@ -16134,7 +15564,7 @@ void main() {
 		if have_spirv_val() {
 			expect_valid_spirv(t, "texelFetch layers", m.spirv)
 		}
-		testing.expectf(t, strings.contains(m.msl, "oksl_fetch_array(ok_s_tex, ") && !strings.contains(m.msl, "oksl_sample_level("), "%v MSL:\n%s", stage, m.msl)
+		testing.expectf(t, strings.contains(m.msl, "oksl_fetch_array(tables.tex2d_array[(") && !strings.contains(m.msl, "oksl_sample_level("), "%v MSL:\n%s", stage, m.msl)
 	}
 	mb, _, bad := compile("#version 310 es\nprecision highp float;\nuniform sampler2DArray s;\nout vec4 o;\nvoid main() { o = texelFetch(s, ivec2(0), 0); }", {profile = .Glsl, stage = .Fragment})
 	destroy(mb)
@@ -16145,19 +15575,29 @@ void main() {
 	if !testing.expectf(t, ok, "%s", format_errors(errs, context.temp_allocator)) {
 		return
 	}
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(m.block_size, 16))
 	set_uniform(m, block, "uZ", {2})
-	layer_of :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		return {f32(layer), lod, 0, 0}
+	px0 := make([][4]f32, 3 * 16 * 8, context.temp_allocator)
+	px1 := make([][4]f32, 3 * 8 * 4, context.temp_allocator)
+	for l in 0 ..< 3 {
+		for yx in 0 ..< 16 * 8 {
+			px0[l * 16 * 8 + yx] = {f32(l), 0, 0, 0}
+		}
+		for yx in 0 ..< 8 * 4 {
+			px1[l * 8 * 4 + yx] = {f32(l), 1, 0, 0}
+		}
 	}
-	sizes := [1][3]i32{{16, 8, 3}}
+	lvl1 := [1]Channel_Level{channel_level(px1, 8, 4)}
+	im := channel_image(px0, 16, 8)
+	im.layers = 3
+	im.levels = lvl1[:]
+	texs := [1]Channel_Image{im}
 	for jit in ([2]bool{true, false}) {
 		out := make([][4]f32, 8 * 4, context.temp_allocator)
-		opts := Run_Options{sampler = layer_of, channel_sizes = sizes[:]}
 		if jit {
-			run_f32(&m.program, block, 8, 4, out, temp_scratch(), opts)
+			run_f32_fixed(m, block, 8, 4, out, texs[:])
 		} else {
-			run_f32_interp(&m.program, block, 8, 4, out, temp_scratch(), opts)
+			run_f32_interp_fixed(m, block, 8, 4, out, texs[:])
 		}
 		for y in 0 ..< 4 {
 			for x in 0 ..< 8 {
@@ -16167,346 +15607,6 @@ void main() {
 			}
 		}
 	}
-}
-
-// texelFetch of a channel without an image, in both engines, against the
-// rule stated apart: the sampler callback gets texel p's centre in its
-// level (flipped in the Shadertoy profile), the lod and the layer only
-// inside a full mip chain of channel_sizes' size, or its first
-// channel_levels levels, and its layers; every other fetch reads (0, 0,
-// 0, 0) without a call. Coordinates, int and uint lods and layers at and
-// around every edge, a 64 x 64 channel's levels 0 to 7 with the full
-// chain and 1, 3 and 16 levels, in fragment and compute shaders, and in
-// Shadertoy through a sampler parameter.
-@(test)
-test_texel_fetch_unbound_range :: proc(t: ^testing.T) {
-	cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		(^int)(user)^ += 1
-		return {uv.x, uv.y, lod, f32(layer) + f32(channel) * 100}
-	}
-	// Level l of w x h is max(w >> l, 1) x max(h >> l, 1) while max(w, h) >> l
-	// is not 0 and l < levels (when not 0); x, y and z signed, l unsigned.
-	ref :: proc(size: [3]i32, levels: i32, x, y, z: i32, l: u32, ch: int, arr, flip: bool) -> (want: [4]f32, ok: bool) {
-		w, h := i64(size.x), i64(size.y)
-		if w <= 0 || h <= 0 || l >= 63 || max(w, h) >> l == 0 || levels > 0 && l >= u32(levels) {
-			return
-		}
-		lw, lh := max(w >> l, 1), max(h >> l, 1)
-		if x < 0 || y < 0 || i64(x) >= lw || i64(y) >= lh || arr && (z < 0 || z >= size.z) {
-			return
-		}
-		v := (f32(y) + 0.5) / f32(lh)
-		return {(f32(x) + 0.5) / f32(lw), 1 - v if flip else v, f32(l), (f32(z) if arr else 0) + f32(ch) * 100}, true
-	}
-	FRAG :: `#version 310 es
-precision highp float;
-precision highp int;
-layout(std430) readonly buffer Q { ivec4 q[]; };
-uniform sampler2D s;
-uniform sampler2DArray a;
-layout(location = 0) out vec4 o0;
-layout(location = 1) out vec4 o1;
-layout(location = 2) out vec4 o2;
-void main() {
-    ivec4 c = q[int(gl_FragCoord.y) * 64 + int(gl_FragCoord.x)];
-    o0 = texelFetch(s, c.xy, c.z);
-    o1 = texelFetch(s, c.xy, uint(c.z));
-    o2 = texelFetch(a, c.xyw, c.z);
-}`
-	COMP :: `#version 310 es
-layout(local_size_x = 64) in;
-layout(std430) readonly buffer Q { ivec4 q[]; };
-layout(std430) writeonly buffer O { vec4 o[]; };
-uniform sampler2D s;
-uniform sampler2DArray a;
-void main() {
-    uint i = gl_GlobalInvocationID.x;
-    ivec4 c = q[i];
-    o[i * 3u] = texelFetch(s, c.xy, c.z);
-    o[i * 3u + 1u] = texelFetch(s, c.xy, uint(c.z));
-    o[i * 3u + 2u] = texelFetch(a, c.xyw, c.z);
-}`
-	fm, ferrs, fok := compile(FRAG, {profile = .Glsl, stage = .Fragment})
-	defer destroy(fm)
-	cm, cerrs, cok := compile(COMP, {profile = .Glsl, stage = .Compute})
-	defer destroy(cm)
-	if !testing.expectf(t, fok && cok, "%s%s", format_errors(ferrs, context.temp_allocator), format_errors(cerrs, context.temp_allocator)) {
-		return
-	}
-	Case :: struct {
-		size:   [3]i32,
-		levels: i32,
-	}
-	cases := [?]Case{{{13, 6, 3}, 0}, {{6, 13, 1}, 0}, {{1, 1, 2}, 0}, {{0, 5, 1}, 0}, {{5, 0, 1}, 0}, {{4, 4, 0}, 0}, {{-3, 4, 1}, 0}, {{64, 64, 3}, 0}, {{64, 64, 3}, 1}, {{64, 64, 3}, 3}, {{64, 64, 3}, 16}, {{13, 6, 3}, 2}}
-	for cs in cases {
-		size := cs.size
-		qs := make([dynamic][4]i32, context.temp_allocator)
-		LODS :: [?]i32{-1, 0, 1, 2, 3, 4, 5, 6, 7, 31, 32, min(i32)}
-		for l in LODS {
-			lw, lh := max(size.x >> u32(l), 1), max(size.y >> u32(l), 1)
-			xs := [7]i32{min(i32), -1, 0, 1, lw - 1, lw, max(i32)}
-			ys := [7]i32{min(i32), -1, 0, 1, lh - 1, lh, max(i32)}
-			for y in ys {
-				for x in xs {
-					for z in ([4]i32{-1, 0, size.z - 1, size.z}) {
-						append(&qs, [4]i32{x, y, l, z})
-					}
-				}
-			}
-		}
-		// An even number of rows of 64, as quads take them.
-		for len(qs) % 128 != 0 {
-			append(&qs, [4]i32{})
-		}
-		n := len(qs)
-		sizes := [2][3]i32{size, size}
-		levels := [2]i32{cs.levels, cs.levels}
-		qwords := slice.reinterpret([]u32, qs[:])
-		wants := make([][3][4]f32, n, context.temp_allocator)
-		calls := 0
-		for q, i in qs {
-			for k in 0 ..< 3 {
-				ok: bool
-				wants[i][k], ok = ref(size, cs.levels, q.x, q.y, q.w, u32(q.z), 1 if k == 2 else 0, k == 2, false)
-				calls += int(ok)
-			}
-		}
-		for interp in ([2]bool{false, true}) {
-			got := 0
-			tg := [3][][4]f32{make([][4]f32, n, context.temp_allocator), make([][4]f32, n, context.temp_allocator), make([][4]f32, n, context.temp_allocator)}
-			opts := Run_Options{sampler = cb, user = &got, channel_sizes = sizes[:], channel_levels = levels[:], buffers = {qwords}}
-			if interp {
-				run_targets_interp(&fm.program, nil, 64, n / 64, tg[:], temp_scratch(), opts)
-			} else {
-				run_targets(&fm.program, nil, 64, n / 64, tg[:], temp_scratch(), opts)
-			}
-			testing.expectf(t, got == calls, "fragment %v interp=%v: %d calls, want %d", cs, interp, got, calls)
-			bad := 0
-			for i in 0 ..< n {
-				for k in 0 ..< 3 {
-					if transmute([4]u32)tg[k][i] != transmute([4]u32)wants[i][k] {
-						if bad < 4 {
-							testing.expectf(t, false, "fragment %v interp=%v query %v output %d: %v, want %v", cs, interp, qs[i], k, tg[k][i], wants[i][k])
-						}
-						bad += 1
-					}
-				}
-			}
-			testing.expectf(t, bad == 0, "fragment %v interp=%v: %d mismatches", cs, interp, bad)
-
-			got = 0
-			ow := make([]u32, n * 12, context.temp_allocator)
-			copts := Run_Options{sampler = cb, user = &got, channel_sizes = sizes[:], channel_levels = levels[:], buffers = {qwords, ow}}
-			if interp {
-				cjit_interp(&cm.program, nil, {n / 64, 1, 1}, copts)
-			} else {
-				run_compute(&cm.program, nil, {n / 64, 1, 1}, temp_scratch(), copts)
-			}
-			testing.expectf(t, got == calls, "compute %v interp=%v: %d calls, want %d", cs, interp, got, calls)
-			cw := slice.reinterpret([][3][4]u32, ow)
-			bad = 0
-			for i in 0 ..< n {
-				if cw[i] != transmute([3][4]u32)wants[i] {
-					if bad < 4 {
-						testing.expectf(t, false, "compute %v interp=%v query %v: %v, want %v", cs, interp, qs[i], transmute([3][4]f32)cw[i], wants[i])
-					}
-					bad += 1
-				}
-			}
-			testing.expectf(t, bad == 0, "compute %v interp=%v: %d mismatches", cs, interp, bad)
-		}
-	}
-
-	// Shadertoy: p.y from the level's bottom row, through a sampler
-	// parameter; iChannelResolution plays no part.
-	ST :: `vec4 fetch(sampler2D s, ivec2 p, int l) { return texelFetch(s, p, l); }
-void mainImage(out vec4 c, in vec2 f) {
-    ivec2 p = ivec2(f) - 2;
-    int l = int(f.x) % 3 + int(f.y) % 2 * 3 - 1;
-    vec4 t = fetch(iChannel1, p, l);
-    c = vec4(t.xy, t.z * 0.125, 1.0);
-}`
-	sm, serrs, sok := compile(ST, {profile = .Shadertoy})
-	defer destroy(sm)
-	if !testing.expectf(t, sok, "%s", format_errors(serrs, context.temp_allocator)) {
-		return
-	}
-	W, H :: 18, 10
-	block := make([]u8, sm.block_size, context.temp_allocator)
-	write_builtins(block, {resolution = {W, H, 1}, channel_resolution = {1 = {3, 2, 1}}})
-	ssizes := [2][3]i32{{}, {13, 6, 1}}
-	want := make([][4]f32, W * H, context.temp_allocator)
-	calls := 0
-	for y in 0 ..< H {
-		for x in 0 ..< W {
-			fy := H - 1 - y
-			r, ok := ref(ssizes[1], 0, i32(x - 2), i32(fy - 2), 0, u32(i32(x % 3 + fy % 2 * 3 - 1)), 1, false, true)
-			want[y * W + x] = {r.x, r.y, r.z * 0.125, 1}
-			calls += int(ok)
-		}
-	}
-	for interp in ([2]bool{false, true}) {
-		got := 0
-		out := make([][4]f32, W * H, context.temp_allocator)
-		opts := Run_Options{sampler = cb, user = &got, channel_sizes = ssizes[:]}
-		if interp {
-			run_f32_interp(&sm.program, block, W, H, out, temp_scratch(), opts)
-		} else {
-			run_f32(&sm.program, block, W, H, out, temp_scratch(), opts)
-		}
-		testing.expectf(t, got == calls, "Shadertoy interp=%v: %d calls, want %d", interp, got, calls)
-		testing.expectf(t, slice.equal(slice.reinterpret([]u32, out), slice.reinterpret([]u32, want)), "Shadertoy interp=%v: %v, want %v", interp, out, want)
-	}
-}
-
-// texelFetch of a channel without an image under a branch that runs
-// some lanes of a quad, in both engines: in a fragment shader each lane
-// of a quad with a running lane fetches (calls the sampler, when in
-// range), as a GPU's helper invocations do, so dFdx of the result in a
-// running lane reads its neighbour's texel; a quad with no running lane
-// fetches nothing. Every pattern of running lanes, on an odd-sized layer
-// (whose last quads run lanes past it, as helpers), at levels 0 and 1,
-// partly out of range. In a compute shader only the running invocations
-// fetch.
-@(test)
-test_texel_fetch_helper_lanes :: proc(t: ^testing.T) {
-	cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		(^int)(user)^ += 1
-		return {uv.x, uv.y, lod + 0.25, 1}
-	}
-	W, H :: 17, 9
-	sizes := [1][3]i32{{W, H, 1}}
-	// The callback's texel, or (0, 0, 0, 0) out of range.
-	fetch :: proc(x, y, l: i32) -> (c: [4]f32, ok: bool) {
-		lw, lh := max(i32(W) >> u32(l), 1), max(i32(H) >> u32(l), 1)
-		if x < 0 || y < 0 || x >= lw || y >= lh {
-			return
-		}
-		return {(f32(x) + 0.5) / f32(lw), (f32(y) + 0.5) / f32(lh), f32(l) + 0.25, 1}, true
-	}
-	FRAG :: `#version 310 es
-precision highp float;
-precision highp int;
-uniform sampler2D s;
-layout(location = 0) out vec4 o0;
-layout(location = 1) out vec4 o1;
-void main() {
-    ivec2 p = ivec2(gl_FragCoord.xy);
-    int q = (p.x >> 1) + (p.y >> 1) * 9;
-    int lane = (p.x & 1) | ((p.y & 1) << 1);
-    vec4 t = vec4(-1.0);
-    vec4 d = vec4(-2.0);
-    if ((((q & 15) >> lane) & 1) != 0) {
-        vec4 f = texelFetch(s, p - ivec2(1, 0), (p.y >> 2) % 2);
-        t = f;
-        d = dFdx(f);
-    }
-    o0 = t;
-    o1 = d;
-}`
-	fm, ferrs, fok := compile(FRAG, {profile = .Glsl, stage = .Fragment})
-	defer destroy(fm)
-	if !testing.expectf(t, fok, "%s", format_errors(ferrs, context.temp_allocator)) {
-		return
-	}
-	want0 := make([][4]f32, W * H, context.temp_allocator)
-	want1 := make([][4]f32, W * H, context.temp_allocator)
-	calls := 0
-	// The quads' lanes: the layer's, and past its odd edges the ones that
-	// complete its last quads.
-	for y in 0 ..< i32(H + 1) {
-		for x in 0 ..< i32(W + 1) {
-			bits := ((x >> 1) + (y >> 1) * 9) & 15
-			l := (y >> 2) % 2
-			c, ok := fetch(x - 1, y, l)
-			calls += int(bits != 0 && ok)
-			if x == W || y == H {
-				continue
-			}
-			i := y * W + x
-			want0[i], want1[i] = -1, -2
-			if (bits >> u32((x & 1) | (y & 1) << 1)) & 1 != 0 {
-				want0[i] = c
-				a, _ := fetch(x &~ 1 - 1, y, l)
-				b, _ := fetch(x | 1 - 1, y, l)
-				want1[i] = b - a
-			}
-		}
-	}
-	for interp in ([2]bool{false, true}) {
-		got := 0
-		tg := [2][][4]f32{make([][4]f32, W * H, context.temp_allocator), make([][4]f32, W * H, context.temp_allocator)}
-		opts := Run_Options{sampler = cb, user = &got, channel_sizes = sizes[:]}
-		if interp {
-			run_targets_interp(&fm.program, nil, W, H, tg[:], temp_scratch(), opts)
-		} else {
-			run_targets(&fm.program, nil, W, H, tg[:], temp_scratch(), opts)
-		}
-		testing.expectf(t, got == calls, "fragment interp=%v: %d calls, want %d", interp, got, calls)
-		bad := 0
-		for i in 0 ..< W * H {
-			if transmute([4]u32)tg[0][i] != transmute([4]u32)want0[i] || transmute([4]u32)tg[1][i] != transmute([4]u32)want1[i] {
-				if bad < 4 {
-					testing.expectf(t, false, "fragment interp=%v (%d, %d): %v %v, want %v %v", interp, i % W, i / W, tg[0][i], tg[1][i], want0[i], want1[i])
-				}
-				bad += 1
-			}
-		}
-		testing.expectf(t, bad == 0, "fragment interp=%v: %d mismatches", interp, bad)
-	}
-
-	COMP :: `#version 310 es
-layout(local_size_x = 64) in;
-layout(std430) writeonly buffer O { vec4 o[]; };
-uniform sampler2D s;
-void main() {
-    int i = int(gl_GlobalInvocationID.x);
-    if (i % 5 < 2) o[i] = texelFetch(s, ivec2(i % 20 - 2, i / 20), 0);
-}`
-	cm, cerrs, cok := compile(COMP, {profile = .Glsl, stage = .Compute})
-	defer destroy(cm)
-	if !testing.expectf(t, cok, "%s", format_errors(cerrs, context.temp_allocator)) {
-		return
-	}
-	N :: 256
-	cwant := make([][4]f32, N, context.temp_allocator)
-	ccalls := 0
-	for i in 0 ..< i32(N) {
-		if i % 5 < 2 {
-			ok: bool
-			cwant[i], ok = fetch(i % 20 - 2, i / 20, 0)
-			ccalls += int(ok)
-		}
-	}
-	for interp in ([2]bool{false, true}) {
-		got := 0
-		ow := make([][4]f32, N, context.temp_allocator)
-		opts := Run_Options{sampler = cb, user = &got, channel_sizes = sizes[:], buffers = {slice.reinterpret([]u32, ow)}}
-		if interp {
-			cjit_interp(&cm.program, nil, {N / 64, 1, 1}, opts)
-		} else {
-			run_compute(&cm.program, nil, {N / 64, 1, 1}, temp_scratch(), opts)
-		}
-		testing.expectf(t, got == ccalls, "compute interp=%v: %d calls, want %d", interp, got, ccalls)
-		testing.expectf(t, slice.equal(slice.reinterpret([]u32, ow), slice.reinterpret([]u32, cwant)), "compute interp=%v: %v, want %v", interp, ow, cwant)
-	}
-}
-
-// Run_Options.channel_levels out of range.
-@(test)
-test_run_options_channel_levels_negative :: proc(t: ^testing.T) {
-	m := compile_simple_frag_for_ensure(t)
-	levels := [1]i32{-1}
-	testing.expect_assert_message(t, "oksl: Run_Options.channel_levels must be 0 to 16")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_levels = levels[:]})
-}
-
-@(test)
-test_run_options_channel_levels_past_16 :: proc(t: ^testing.T) {
-	m := compile_simple_frag_for_ensure(t)
-	levels := [2]i32{16, 17}
-	testing.expect_assert_message(t, "oksl: Run_Options.channel_levels must be 0 to 16")
-	run_f32(&m.program, nil, 0, 0, nil, temp_scratch(), {channel_levels = levels[:]})
 }
 
 // A SPIR-V module's instructions, and the ones with a result type and id
@@ -16558,7 +15658,7 @@ test_texel_fetch_lowering :: proc(t: ^testing.T) {
 		{"#version 310 es\nprecision highp float;\nuniform sampler2D s;\nuniform uint uL;\nout vec4 o;\nvoid main() { o = texelFetch(s, ivec2(gl_FragCoord.xy) - 3, uL) * 2.0; }", .Glsl, .Fragment, false, 1},
 		{"#version 310 es\nprecision highp float;\nuniform sampler2DArray a;\nuniform int uL;\nout vec4 o;\nvoid main() { ivec2 p = ivec2(gl_FragCoord.xy); o = texelFetch(a, ivec3(p, p.x - uL), uL); }", .Glsl, .Fragment, true, 1},
 		{"#version 310 es\nuniform sampler2D s;\nuniform int uL;\nvoid main() { gl_Position = texelFetch(s, ivec2(gl_VertexID, uL), uL); }", .Glsl, .Vertex, false, 1},
-		{"#version 310 es\nlayout(local_size_x = 8) in;\nuniform sampler2D s;\nuniform sampler2DArray a;\nbuffer O { vec4 o[]; };\nvoid main() { int i = int(gl_GlobalInvocationID.x); o[i] = texelFetch(s, ivec2(i, 1), i - 2) + texelFetch(a, ivec3(i, 1, i), 0); }", .Glsl, .Compute, false, 2},
+		{"#version 310 es\nlayout(local_size_x = 8) in;\npush P { texture2D s; texture2DArray a; writeonly vec4* o; } p;\nvoid main() { int i = int(gl_GlobalInvocationID.x); p.o[i] = texelFetch(p.s, ivec2(i, 1), i - 2) + texelFetch(p.a, ivec3(i, 1, i), 0); }", .Glsl, .Compute, false, 2},
 		{"void mainImage(out vec4 c, in vec2 f) { c = texelFetch(iChannel0, ivec2(f) - 3, int(f.x) % 4); }", .Shadertoy, .Fragment, false, 1},
 	}
 	for c in cases {
@@ -16607,7 +15707,7 @@ test_texel_fetch_lowering :: proc(t: ^testing.T) {
 				continue
 			}
 			img, lodc, pc := f[2], f[5], f[3]
-			testing.expectf(t, def[img].op == .Image, "%s: the image is no OpImage", c.src)
+			testing.expectf(t, def[img].op == .Load, "%s: the image is no OpLoad", c.src)
 			ls := def[lodc]
 			ok = ls.op == .Select && is_const(def, ls.w[4], 0)
 			lod_in := def[ls.w[2]] if ok else {}
@@ -16660,7 +15760,7 @@ test_texel_fetch_lowering :: proc(t: ^testing.T) {
 		"inline float4 oksl_fetch_array(texture2d_array<float> t, int3 p, uint l) {\n\tif (l >= t.get_num_mip_levels()) return float4(0.0f);\n\tuint3 q = uint3(p);\n\treturn q.x < t.get_width(l) && q.y < t.get_height(l) && q.z < t.get_array_size() ? t.read(q.xy, q.z, l) : float4(0.0f);\n}\n",
 		"inline float4 oksl_fetch_flip(texture2d<float> t, int2 p, uint l) {\n\tif (l >= t.get_num_mip_levels()) return float4(0.0f);\n\tuint h = t.get_height(l);\n\tuint2 q = uint2(uint(p.x), h - 1u - uint(p.y));\n\treturn q.x < t.get_width(l) && q.y < h ? t.read(q, l) : float4(0.0f);\n}\n",
 	}
-	calls := [3]string{"oksl_fetch(ok_s_tex, ", "oksl_fetch_array(ok_a_tex, ", "oksl_fetch_flip(ok_iChannel0_tex, "}
+	calls := [3]string{"oksl_fetch(tables.tex2d[(", "oksl_fetch_array(tables.tex2d_array[(", "oksl_fetch_flip(tables.tex2d[("}
 	which := [3]int{0, 2, 5}
 	for k in 0 ..< 3 {
 		c := cases[which[k]]
@@ -16872,12 +15972,9 @@ test_jit_abi_callee_saved :: proc(t: ^testing.T) {
 		if !jit_ready {
 			return
 		}
-		sampler_cb :: proc(user: rawptr, channel: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-			return {uv.x * 0.25 + f32(channel) * 0.1, uv.y * 0.5, lod * 0.125, 1.0}
-		}
 
 		// 1. Fragment: uniform init math, in-block math, matrix determinant/inverse,
-		// dynamic array load/store, bound texture/textureLod/texelFetch, unbound callback.
+		// dynamic array load/store, bound texture/textureLod/texelFetch, unbound texture.
 		FRAG_SRC :: `#version 310 es
 precision highp float;
 uniform vec4 u;
@@ -16909,7 +16006,7 @@ void main() {
 		if !testing.expectf(t, fok, "frag compile: %s", format_errors(ferrs, context.temp_allocator)) {
 			return
 		}
-		fblock := make([]u8, max(fm.block_size, 16), context.temp_allocator)
+		fblock := alloc_block(max(fm.block_size, 16))
 		uval := [4]f32{0.35, -0.5, 1.25, 0.5}
 		set_uniform(fm, fblock, "u", uval[:])
 		im_mip := make_test_image(.Rgba8, 4, 16, 16, true, 17)
@@ -16917,26 +16014,23 @@ void main() {
 		im_lin := make_test_image(.F32, 4, 8, 8, false, 23)
 		im_lin.filter = .Linear
 		im_gray := make_test_image(.Gray16, 1, 8, 8, false, 29)
-		csizes := [4][3]i32{{16, 16, 1}, {8, 8, 1}, {8, 8, 1}, {8, 8, 1}}
-		fopts := Run_Options{
-			channel_images = {im_mip, im_lin, im_gray},
-			sampler        = sampler_cb,
-			channel_sizes  = csizes[:],
-		}
+		ftexs := [3]Channel_Image{im_mip, im_lin, im_gray}
+		fp: Fixed_Push
+		fpush, fopts := fixed_push(&fp, fm, fblock, ftexs[:])
 
 		W :: 8
 		H :: 4
 		fout_jit := make([][4]f32, W * H, context.temp_allocator)
 		fout_ref := make([][4]f32, W * H, context.temp_allocator)
-		Frag_Ctx :: struct {block: []u8, out: [][4]f32, opts: Run_Options}
-		fc_ctx := Frag_Ctx{fblock, fout_jit, fopts}
+		Frag_Ctx :: struct {push: []u8, out: [][4]f32, opts: Run_Options}
+		fc_ctx := Frag_Ctx{fpush, fout_jit, fopts}
 		abi_run_wrapped(t, "fragment_run_f32", &fm.program, proc(p: ^Program, user: rawptr) {
 			c := (^Frag_Ctx)(user)
-			run_f32(p, c.block, W, H, c.out, temp_scratch(), c.opts)
+			run_f32(p, c.push, W, H, c.out, temp_scratch(), c.opts)
 		}, &fc_ctx, true)
 		orig_init, orig_body := fm.program.jit_init, fm.program.jit_body
 		fm.program.jit_init, fm.program.jit_body = nil, nil
-		run_f32(&fm.program, fblock, W, H, fout_ref, temp_scratch(), fopts)
+		run_f32(&fm.program, fpush, W, H, fout_ref, temp_scratch(), fopts)
 		fm.program.jit_init, fm.program.jit_body = orig_init, orig_body
 		testing.expectf(t, slice.equal(slice.reinterpret([]u32, fout_jit), slice.reinterpret([]u32, fout_ref)), "fragment_run_f32 mismatch vs interp")
 
@@ -16949,14 +16043,14 @@ void main() {
 		ftarg_jit := make([][4]f32, Q * 4, context.temp_allocator)
 		ftarg_ref := make([][4]f32, Q * 4, context.temp_allocator)
 		RQ_Ctx :: struct {
-			block:  []u8,
+			push:   []u8,
 			quads:  Fragment_Quads,
 			targs:  [1][][4]f32,
 			shaded: []Quad_Lanes,
 			opts:   Run_Options,
 		}
 		rq_ctx := RQ_Ctx{
-			block  = fblock,
+			push   = fpush,
 			quads  = {count = Q, origin = origin[:], front_facing = facing[:], helpers = helpers[:]},
 			targs  = {ftarg_jit},
 			shaded = shaded_jit,
@@ -16964,11 +16058,11 @@ void main() {
 		}
 		abi_run_wrapped(t, "fragment_run_fragment", &fm.program, proc(p: ^Program, user: rawptr) {
 			c := (^RQ_Ctx)(user)
-			run_fragment(p, c.block, c.quads, c.targs[:], c.shaded, temp_scratch(), c.opts)
+			run_fragment(p, c.push, c.quads, c.targs[:], c.shaded, temp_scratch(), c.opts)
 		}, &rq_ctx, true)
 		fm.program.jit_init, fm.program.jit_body = nil, nil
 		ref_targs := [1][][4]f32{ftarg_ref}
-		run_fragment(&fm.program, fblock, rq_ctx.quads, ref_targs[:], shaded_ref, temp_scratch(), fopts)
+		run_fragment(&fm.program, fpush, rq_ctx.quads, ref_targs[:], shaded_ref, temp_scratch(), fopts)
 		fm.program.jit_init, fm.program.jit_body = orig_init, orig_body
 		testing.expectf(t, slice.equal(shaded_jit, shaded_ref) && slice.equal(slice.reinterpret([]u32, ftarg_jit), slice.reinterpret([]u32, ftarg_ref)), "fragment_run_fragment mismatch vs interp")
 
@@ -16989,37 +16083,44 @@ void main() {
 		if !testing.expectf(t, kok, "kill compile: %s", format_errors(kerrs, context.temp_allocator)) {
 			return
 		}
-		kblock := make([]u8, max(km.block_size, 16), context.temp_allocator)
+		kblock := alloc_block(max(km.block_size, 16))
 		set_uniform(km, kblock, "u", uval[:])
+		ktexs := [1]Channel_Image{im_lin}
+		kp: Fixed_Push
+		kpush, kopts := fixed_push(&kp, km, kblock, ktexs[:])
 		kout := make([][4]f32, W * H, context.temp_allocator)
-		kopts := Run_Options{channel_images = {im_lin}}
-		kfc := Frag_Ctx{kblock, kout, kopts}
+		kfc := Frag_Ctx{kpush, kout, kopts}
 		abi_run_wrapped(t, "fragment_kill_run_f32", &km.program, proc(p: ^Program, user: rawptr) {
 			c := (^Frag_Ctx)(user)
-			run_f32(p, c.block, W, H, c.out, temp_scratch(), c.opts)
+			run_f32(p, c.push, W, H, c.out, temp_scratch(), c.opts)
 		}, &kfc, false)
 		k_shaded := make([]Quad_Lanes, Q, context.temp_allocator)
 		k_targ := make([][4]f32, Q * 4, context.temp_allocator)
-		krq := RQ_Ctx{block = kblock, quads = {count = Q, origin = origin[:]}, targs = {k_targ}, shaded = k_shaded, opts = kopts}
+		krq := RQ_Ctx{push = kpush, quads = {count = Q, origin = origin[:]}, targs = {k_targ}, shaded = k_shaded, opts = kopts}
 		abi_run_wrapped(t, "fragment_kill_run_fragment", &km.program, proc(p: ^Program, user: rawptr) {
 			c := (^RQ_Ctx)(user)
-			run_fragment(p, c.block, c.quads, c.targs[:], c.shaded, temp_scratch(), c.opts)
+			run_fragment(p, c.push, c.quads, c.targs[:], c.shaded, temp_scratch(), c.opts)
 		}, &krq, false)
 
 		// 3. Vertex (16 vertices = 2 batches): uniform init, math builtins, bound textureLod + texelFetch.
 		VERT_SRC :: `#version 310 es
-uniform vec4 u;
-uniform sampler2D s_mip;
-uniform sampler2D s_lin;
+push P {
+    vec4 u;
+    texture2D s_mip;
+    texture2D s_lin;
+    sampler smp;
+    readonly vec4* pos;
+    readonly vec2* uv;
+} p;
 float g_v = pow(1.5, 2.5);
-layout(location = 0) in vec4 a_pos;
-layout(location = 1) in vec2 a_uv;
 layout(location = 0) out vec4 v_out;
 void main() {
-    float x = sin(a_pos.x + u.x + g_v);
+    vec4 a_pos = p.pos[gl_VertexID];
+    vec2 a_uv = p.uv[gl_VertexID];
+    float x = sin(a_pos.x + p.u.x + g_v);
     float y = atan(a_pos.y + 1.0, a_pos.z + 2.0);
-    vec4 t0 = textureLod(s_lin, a_uv, 0.0);
-    vec4 t1 = texelFetch(s_mip, ivec2(gl_VertexID & 15, (gl_VertexID >> 1) & 7), gl_VertexID & 1);
+    vec4 t0 = textureLod(p.s_lin, p.smp, a_uv, 0.0);
+    vec4 t1 = texelFetch(p.s_mip, ivec2(gl_VertexID & 15, (gl_VertexID >> 1) & 7), gl_VertexID & 1);
     gl_Position = vec4(x, y, a_pos.z, 1.0);
     v_out = t0 + t1 + vec4(x, y, float(gl_VertexID), g_v);
 }`
@@ -17029,38 +16130,53 @@ void main() {
 			return
 		}
 		VCOUNT :: 16
-		vblock := make([]u8, max(vm.block_size, 16), context.temp_allocator)
-		set_uniform(vm, vblock, "u", uval[:])
 		vpos_in := make([][4]f32, VCOUNT, context.temp_allocator)
 		vuv_in := make([][2]f32, VCOUNT, context.temp_allocator)
 		for i in 0 ..< VCOUNT {
 			vpos_in[i] = {f32(i) * 0.25, f32(i) * 0.5 + 1.0, f32(i % 5) + 0.5, 1.0}
 			vuv_in[i] = {f32(i) / 16.0, f32((i * 3) % 16) / 16.0}
 		}
-		attrs := [2]Attribute{
-			{format = .Float4, data = raw_data(vpos_in), stride = size_of([4]f32)},
-			{format = .Float2, data = raw_data(vuv_in), stride = size_of([2]f32)},
+		pos_ptr, pos_sp := span_of(vpos_in)
+		uv_ptr, uv_sp := span_of(vuv_in)
+		V_Push :: struct {
+			u:     [4]f32,
+			s_mip: u32,
+			s_lin: u32,
+			smp:   u32,
+			_pad:  u32,
+			pos:   u64,
+			uv:    u64,
 		}
+		vpush_val := V_Push{
+			u     = uval,
+			s_mip = 0,
+			s_lin = 1,
+			smp   = oplat_sampler_index(im_lin.filter, im_lin.wrap),
+			pos   = pos_ptr,
+			uv    = uv_ptr,
+		}
+		vpush := mem.ptr_to_bytes(&vpush_val)
 		vpos_jit := make([][4]f32, VCOUNT, context.temp_allocator)
 		vpos_ref := make([][4]f32, VCOUNT, context.temp_allocator)
 		vary_jit := make([]f32, VCOUNT * vm.varying_floats, context.temp_allocator)
 		vary_ref := make([]f32, VCOUNT * vm.varying_floats, context.temp_allocator)
-		vopts := Run_Options{channel_images = {im_mip, im_lin}}
+		vsps := [2]Gpu_Span{pos_sp, uv_sp}
+		vtexs := [2]Channel_Image{im_mip, im_lin}
+		vopts := Run_Options{spans = vsps[:], textures = vtexs[:], samplers = OPLAT_SAMPLERS[:]}
 		Vert_Ctx :: struct {
-			block: []u8,
-			attrs: []Attribute,
-			pos:   [][4]f32,
-			vary:  []f32,
-			opts:  Run_Options,
+			push: []u8,
+			pos:  [][4]f32,
+			vary: []f32,
+			opts: Run_Options,
 		}
-		vc := Vert_Ctx{vblock, attrs[:], vpos_jit, vary_jit, vopts}
+		vc := Vert_Ctx{vpush, vpos_jit, vary_jit, vopts}
 		abi_run_wrapped(t, "vertex", &vm.program, proc(p: ^Program, user: rawptr) {
 			c := (^Vert_Ctx)(user)
-			run_vertex(p, c.block, c.attrs, VCOUNT, c.pos, c.vary, temp_scratch(), c.opts)
+			run_vertex(p, c.push, VCOUNT, c.pos, c.vary, temp_scratch(), c.opts)
 		}, &vc, true)
 		v_init, v_body := vm.program.jit_init, vm.program.jit_body
 		vm.program.jit_init, vm.program.jit_body = nil, nil
-		run_vertex(&vm.program, vblock, attrs[:], VCOUNT, vpos_ref, vary_ref, temp_scratch(), vopts)
+		run_vertex(&vm.program, vpush, VCOUNT, vpos_ref, vary_ref, temp_scratch(), vopts)
 		vm.program.jit_init, vm.program.jit_body = v_init, v_body
 		testing.expectf(t, slice.equal(slice.reinterpret([]u32, vpos_jit), slice.reinterpret([]u32, vpos_ref)) && slice.equal(slice.reinterpret([]u32, vary_jit), slice.reinterpret([]u32, vary_ref)), "vertex mismatch vs interp")
 
@@ -17068,73 +16184,95 @@ void main() {
 		// math helper, bound + unbound texture ops.
 		COMP_SRC :: `#version 310 es
 layout(local_size_x = 8) in;
-uniform vec4 u;
-uniform sampler2D s_mip;
-uniform sampler2D s_cb;
-layout(std430, binding = 0) buffer Data { uint d[]; };
-layout(rgba8, binding = 0) readonly uniform highp image2D img_in;
-layout(rgba32f, binding = 1) writeonly uniform highp image2D img_out;
+push P {
+    vec4 u;
+    texture2D s_mip;
+    texture2D s_cb;
+    sampler smp;
+    uint* d;
+    layout(rgba8) image2D img_in;
+    layout(rgba16f) writeonly image2D img_out;
+} p;
 shared float sh[16];
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     uint lid = gl_LocalInvocationIndex;
-    float s = sin(float(gid) * 0.3 + u.x) + pow(float(lid) + 1.5, 0.25);
+    float s = sin(float(gid) * 0.3 + p.u.x) + pow(float(lid) + 1.5, 0.25);
     sh[lid] = s;
-    float loaded = sh[lid ^ 1u] + uintBitsToFloat(d[gid]);
-    ivec2 sz = imageSize(img_in);
-    vec4 px = imageLoad(img_in, ivec2(int(gid) % sz.x, 0));
-    vec4 btex = textureLod(s_mip, vec2(float(gid) * 0.0625, 0.25), 0.0);
-    vec4 ctex = textureLod(s_cb, vec2(float(gid) * 0.125, 0.5), 1.0) + texelFetch(s_cb, ivec2(int(gid) & 7, 0), 0);
+    float loaded = sh[lid ^ 1u] + uintBitsToFloat(p.d[gid]);
+    ivec2 sz = imageSize(p.img_in);
+    vec4 px = imageLoad(p.img_in, ivec2(int(gid) % sz.x, 0));
+    vec4 btex = textureLod(p.s_mip, p.smp, vec2(float(gid) * 0.0625, 0.25), 0.0);
+    vec4 ctex = textureLod(p.s_cb, p.smp, vec2(float(gid) * 0.125, 0.5), 1.0) + texelFetch(p.s_cb, ivec2(int(gid) & 7, 0), 0);
     vec4 res = px + btex + ctex + vec4(loaded, s, float(sz.x), 1.0);
-    imageStore(img_out, ivec2(int(gid), 0), res);
-    uint old = atomicAdd(d[gid], 1u);
-    d[16u + gid] = old + floatBitsToUint(res.x);
+    imageStore(p.img_out, ivec2(int(gid), 0), res);
+    uint old = atomicAdd(p.d[gid], 1u);
+    p.d[16u + gid] = old + floatBitsToUint(res.x);
 }`
 		cm, cerrs, cok := compile(COMP_SRC, {profile = .Glsl, stage = .Compute})
 		defer destroy(cm)
 		if !testing.expectf(t, cok, "compute compile: %s", format_errors(cerrs, context.temp_allocator)) {
 			return
 		}
-		cblock := make([]u8, max(cm.block_size, 16), context.temp_allocator)
-		set_uniform(cm, cblock, "u", uval[:])
 		img_in_px := make([]u8, 8 * 4, context.temp_allocator)
 		for i in 0 ..< len(img_in_px) {
 			img_in_px[i] = u8((i * 29 + 7) & 255)
 		}
 		img_in := Storage_Image{width = 8, height = 1, format = .Rgba8, data = img_in_px}
-		run_comp_case :: proc(t: ^testing.T, p: ^Program, block: []u8, im_mip: Channel_Image, img_in: Storage_Image, sampler: proc(rawptr, int, [2]f32, f32, int) -> [4]f32, jit: bool) -> ([]u32, []u8) {
+		C_Push :: struct {
+			u:       [4]f32,
+			s_mip:   u32,
+			s_cb:    u32,
+			smp:     u32,
+			_pad:    u32,
+			d:       u64,
+			img_in:  u32,
+			img_out: u32,
+		}
+		run_comp_case :: proc(t: ^testing.T, p: ^Program, uval: [4]f32, im_mip: Channel_Image, img_in: Storage_Image, jit: bool) -> ([]u32, []u8) {
 			buf := make([]u32, 32, context.temp_allocator)
 			for i in 0 ..< 16 {
 				buf[i] = transmute(u32)(f32(i) * 0.25 + 0.5)
 			}
-			out_px := make([]u8, 16 * 16, context.temp_allocator)
-			img_out := Storage_Image{width = 16, height = 1, format = .Rgba32f, data = out_px}
+			bptr, bsp := span_of(buf)
+			out_px := make([]u8, 16 * 8, context.temp_allocator)
+			img_out := Storage_Image{width = 16, height = 1, format = .Rgba16f, data = out_px}
 			imgs := [2]Storage_Image{img_in, img_out}
-			csizes := [2][3]i32{{16, 16, 1}, {16, 16, 1}}
-			copts := Run_Options{
-				buffers        = {buf},
-				images         = imgs[:],
-				channel_images = {im_mip},
-				sampler        = sampler,
-				channel_sizes  = csizes[:],
+			csps := [1]Gpu_Span{bsp}
+			ctexs := [1]Channel_Image{im_mip}
+			cpush_val := C_Push{
+				u       = uval,
+				s_mip   = 0,
+				s_cb    = 1,
+				smp     = oplat_sampler_index(im_mip.filter, im_mip.wrap),
+				d       = bptr,
+				img_in  = 0,
+				img_out = 1,
 			}
-			Comp_Ctx :: struct {block: []u8, opts: Run_Options}
-			cc := Comp_Ctx{block, copts}
+			cpush := mem.ptr_to_bytes(&cpush_val)
+			copts := Run_Options{
+				spans    = csps[:],
+				images   = imgs[:],
+				textures = ctexs[:],
+				samplers = OPLAT_SAMPLERS[:],
+			}
+			Comp_Ctx :: struct {push: []u8, opts: Run_Options}
+			cc := Comp_Ctx{cpush, copts}
 			if jit {
 				abi_run_wrapped(t, "compute", p, proc(pr: ^Program, user: rawptr) {
 					c := (^Comp_Ctx)(user)
-					run_compute(pr, c.block, {2, 1, 1}, temp_scratch(), c.opts)
+					run_compute(pr, c.push, {2, 1, 1}, temp_scratch(), c.opts)
 				}, &cc, false)
 			} else {
 				o_init, o_body := p.jit_init, p.jit_body
 				p.jit_init, p.jit_body = nil, nil
-				run_compute(p, block, {2, 1, 1}, temp_scratch(), copts)
+				run_compute(p, cpush, {2, 1, 1}, temp_scratch(), copts)
 				p.jit_init, p.jit_body = o_init, o_body
 			}
 			return buf, out_px
 		}
-		db_jit, px_jit := run_comp_case(t, &cm.program, cblock, im_mip, img_in, sampler_cb, true)
-		db_ref, px_ref := run_comp_case(t, &cm.program, cblock, im_mip, img_in, sampler_cb, false)
+		db_jit, px_jit := run_comp_case(t, &cm.program, uval, im_mip, img_in, true)
+		db_ref, px_ref := run_comp_case(t, &cm.program, uval, im_mip, img_in, false)
 		testing.expectf(t, slice.equal(db_jit, db_ref) && slice.equal(px_jit, px_ref), "compute mismatch vs interp")
 	}
 }
@@ -17290,7 +16428,7 @@ test_pow_int_lowering :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, fn2s == (0 if lowered else 1) && vmuls == max(c.n - 1, 0), "%s: CPU %d F_Fn2, %d F_Mul", c.expr, fn2s, vmuls)
 		if lowered {
-			block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+			block := alloc_block(max(m.block_size, 16))
 			uv := [4]f32{-0.5, -1.5, -3.0, 2.0}
 			set_uniform(m, block, "u", uv[:])
 			want := f32(1)
@@ -17298,11 +16436,12 @@ test_pow_int_lowering :: proc(t: ^testing.T) {
 				want *= -0.5
 			}
 			for engine in 0 ..< 2 {
-				if engine == 1 {
-					m.program.jit_body, m.program.jit_init = nil, nil
-				}
 				out: [8][4]f32
-				run_f32(&m.program, block, 8, 1, out[:], temp_scratch())
+				if engine == 0 {
+					run_f32_fixed(m, block, 8, 1, out[:], nil)
+				} else {
+					run_f32_interp_fixed(m, block, 8, 1, out[:], nil)
+				}
 				testing.expectf(t, out[0].x == want, "%s engine %d: %v, want %v", c.expr, engine, out[0], want)
 			}
 		}
@@ -17340,7 +16479,7 @@ test_fragment_sample_mask_fast :: proc(t: ^testing.T) {
 		}
 		p_int := m.program
 		p_int.jit_body, p_int.jit_init = nil, nil
-		block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+		block := alloc_block(max(m.block_size, 16))
 		for qc in ([]int{1, 2, 3, Q}) {
 			for use_helpers in ([2]bool{false, true}) {
 				quads := Fragment_Quads{count = qc, origin = origin[:qc], helpers = helpers[:qc] if use_helpers else nil}
@@ -17401,13 +16540,11 @@ void main() {
 	// Big is 61 floats (4+16+16+24+1) x2 copies; dead fields should drop so num_slots <= 28.
 	testing.expectf(t, m.program.num_slots <= 28, "expected num_slots <= 28 after dead field removal, got %d", m.program.num_slots)
 
-	block := make([]u8, max(m.block_size, 16), context.temp_allocator)
+	block := alloc_block(max(m.block_size, 16))
 	set_uniform(m, block, "uVal", {1.5, 2.25, 0.5, 3.0})
-	p_int := m.program
-	p_int.jit_body, p_int.jit_init = nil, nil
 	oj, oi: [16][4]f32
-	run_f32(&m.program, block, 4, 4, oj[:], temp_scratch())
-	run_f32(&p_int, block, 4, 4, oi[:], temp_scratch())
+	run_f32_fixed(m, block, 4, 4, oj[:], nil)
+	run_f32_interp_fixed(m, block, 4, 4, oi[:], nil)
 	testing.expect(t, slice.equal(slice.reinterpret([]u32, oj[:]), slice.reinterpret([]u32, oi[:])))
 	near(t, {oj[0].x, oj[0].y, oj[0].z, oj[0].w}, {2.25 + 3.0 + 12.0, 2.25 + 3.0, 13.5, 1.0})
 }
@@ -17415,7 +16552,7 @@ void main() {
 @(test)
 test_fragment_stage_inputs_trimming :: proc(t: ^testing.T) {
 	vs := `#version 310 es
-layout(location = 0) in vec3 pos;
+uniform sampler2D uTex;
 out vec4 v_dead0;
 out vec2 v_live_uv;
 flat out uint v_dead_id;
@@ -17423,6 +16560,7 @@ out vec2 v_deriv;
 out vec2 v_tex;
 flat out uint v_live_id;
 void main() {
+	vec3 pos = vec3(float(gl_VertexID), 0.0, 0.0) + textureLod(uTex, vec2(0.0), 0.0).r * 0.0;
 	gl_Position = vec4(pos, 1.0);
 	v_dead0 = vec4(pos, 1.0);
 	v_live_uv = pos.xy * 0.5;
@@ -17485,7 +16623,7 @@ void main() {
 		testing.expect_value(t, fin.location, v_locs[fin.name])
 	}
 
-	// 2. Standalone fragment compile() applies the same rule and keeps sampler callbacks & derivatives working.
+	// 2. Standalone fragment compile() applies the same rule and keeps bound textures & derivatives working.
 	mf, ferrs, fok := compile(fs, {profile = .Glsl, stage = .Fragment})
 	defer destroy(mf)
 	testing.expectf(t, fok, "lone fragment compile failed: %s", format_errors(ferrs, context.temp_allocator))
@@ -17494,11 +16632,12 @@ void main() {
 	}
 	testing.expect_value(t, len(mf.stage_inputs), 4)
 
-	sampler_hits := 0
-	cb :: proc(user: rawptr, ch: int, uv: [2]f32, lod: f32, layer: int) -> [4]f32 {
-		(^int)(user)^ += 1
-		return {uv.x * 0.5 + 0.1, 0, 0, 1}
+	texels := make([][4]f32, 16 * 16, context.temp_allocator)
+	for &px, i in texels {
+		u := (f32(i % 16) + 0.5) / 16.0
+		px = {u * 0.5 + 0.1, 0, 0, 1}
 	}
+	im := channel_image(texels, 16, 16, .Linear)
 	nf := p.fragment.varying_floats
 	vals := make([]f32, nf * 4, context.temp_allocator)
 	for l in 0 ..< 4 {
@@ -17509,17 +16648,15 @@ void main() {
 		vals[v_offsets["v_live_id"] * 4 + l] = transmute(f32)u32(5)
 	}
 	origins := [1][2]i32{{0, 0}}
-	shaded: [1]Quad_Lanes
+	shaded_j: [1]Quad_Lanes
 	out_j, out_i: [4][4]f32
 	t_j := [1][][4]f32{out_j[:]}
 	t_i := [1][][4]f32{out_i[:]}
-	run_fragment(&p.fragment.program, nil, {count = 1, origin = origins[:], varyings = vals}, t_j[:], shaded[:], temp_scratch(), {sampler = cb, user = &sampler_hits, channel_sizes = {{16, 16, 1}}})
-	p_int := p.fragment.program
-	p_int.jit_body, p_int.jit_init = nil, nil
-	run_fragment(&p_int, nil, {count = 1, origin = origins[:], varyings = vals}, t_i[:], shaded[:], temp_scratch(), {sampler = cb, user = &sampler_hits, channel_sizes = {{16, 16, 1}}})
-	testing.expect_value(t, sampler_hits, 8)
+	texs := [1]Channel_Image{im}
+	run_fragment_fixed(p.fragment, nil, {count = 1, origin = origins[:], varyings = vals}, t_j[:], shaded_j[:], temp_scratch(), texs[:])
+	run_fragment_interp_fixed(p.fragment, nil, {count = 1, origin = origins[:], varyings = vals}, t_i[:], texs[:])
 	testing.expect(t, slice.equal(slice.reinterpret([]u32, out_j[:]), slice.reinterpret([]u32, out_i[:])))
-	near(t, out_j[0], {0.25 + 2.0, 0.4 * 0.5 + 0.1, 5.0, 1.0})
+	near(t, out_j[0], {0.25 + 2.0, ref_bound_sample(&im, 0.4, 0.5, 0).x, 5.0, 1.0})
 }
 
 @(test)
@@ -17546,8 +16683,10 @@ void main() {
 	defer destroy(mf)
 	testing.expectf(t, fok, "frag compile failed: %s", format_errors(ferrs, context.temp_allocator))
 	if fok {
-		ublk := make([]u8, max(mf.block_size, 16), context.temp_allocator)
+		ublk := alloc_block(max(mf.block_size, 16))
 		set_uniform(mf, ublk, "uIdx", {1})
+		fp: Fixed_Push
+		push, ro := fixed_push(&fp, mf, ublk, nil)
 		p_int := mf.program
 		p_int.jit_body, p_int.jit_init = nil, nil
 		origins := [1][2]i32{{0, 0}}
@@ -17556,8 +16695,8 @@ void main() {
 		sm_j, sm_i: [4]u32
 		tj := [1][][4]f32{out_j[:]}
 		ti := [1][][4]f32{out_i[:]}
-		run_fragment(&mf.program, ublk, {count = 1, origin = origins[:]}, tj[:], shaded_j[:], temp_scratch(), {}, sm_j[:])
-		run_fragment(&p_int, ublk, {count = 1, origin = origins[:]}, ti[:], shaded_i[:], temp_scratch(), {}, sm_i[:])
+		run_fragment(&mf.program, push, {count = 1, origin = origins[:]}, tj[:], shaded_j[:], temp_scratch(), ro, sm_j[:])
+		run_fragment(&p_int, push, {count = 1, origin = origins[:]}, ti[:], shaded_i[:], temp_scratch(), ro, sm_i[:])
 		testing.expect_value(t, shaded_j[0], shaded_i[0])
 		testing.expect(t, slice.equal(slice.reinterpret([]u32, out_j[:]), slice.reinterpret([]u32, out_i[:])))
 		near(t, out_j[0], {10.0, 7.0, 1.0, 1.0})
@@ -17567,8 +16706,10 @@ void main() {
 	csrc := `#version 310 es
 layout(local_size_x = 4) in;
 shared uint sh[4];
-layout(std430) buffer Out { uint v[]; } dst;
-layout(r32ui) writeonly uniform uimage2D img;
+push P {
+	uint* v;
+	layout(rgba8) writeonly image2D img;
+} p;
 void main() {
 	uint id = gl_LocalInvocationIndex;
 	sh[id] = id + 5u;
@@ -17577,8 +16718,8 @@ void main() {
 	for (int i = 0; i < 4; i++) {
 		dead_acc += float(i) * 1.25;
 	}
-	uint prev = atomicAdd(dst.v[0], sh[id ^ 1u]);
-	imageStore(img, ivec2(int(id), 0), uvec4(prev + 1u));
+	uint prev = atomicAdd(p.v[0], sh[id ^ 1u]);
+	imageStore(p.img, ivec2(int(id), 0), vec4(float(prev + 1u) / 255.0));
 }
 `
 	mc, cerrs, cok := compile(csrc, {profile = .Glsl, stage = .Compute})
@@ -17589,15 +16730,23 @@ void main() {
 		buf_i := make([]u32, 4, context.temp_allocator)
 		img_j := make([]u32, 4, context.temp_allocator)
 		img_i := make([]u32, 4, context.temp_allocator)
-		run_compute(&mc.program, nil, {1, 1, 1}, temp_scratch(), {
-			buffers = {buf_j},
-			images  = {{data = slice.to_bytes(img_j), width = 4, height = 1, format = .R32ui}},
+		ptr_j, sp_j := span_of(buf_j)
+		ptr_i, sp_i := span_of(buf_i)
+		P_Push :: struct {
+			v:   u64,
+			img: u32,
+		}
+		push_j := P_Push{v = ptr_j, img = 0}
+		push_i := P_Push{v = ptr_i, img = 0}
+		run_compute(&mc.program, mem.ptr_to_bytes(&push_j), {1, 1, 1}, temp_scratch(), {
+			spans  = {sp_j},
+			images = {{data = slice.to_bytes(img_j), width = 4, height = 1, format = .Rgba8}},
 		})
 		p_c := mc.program
 		p_c.jit_body, p_c.jit_init = nil, nil
-		run_compute(&p_c, nil, {1, 1, 1}, temp_scratch(), {
-			buffers = {buf_i},
-			images  = {{data = slice.to_bytes(img_i), width = 4, height = 1, format = .R32ui}},
+		run_compute(&p_c, mem.ptr_to_bytes(&push_i), {1, 1, 1}, temp_scratch(), {
+			spans  = {sp_i},
+			images = {{data = slice.to_bytes(img_i), width = 4, height = 1, format = .Rgba8}},
 		})
 		testing.expect_value(t, buf_j[0], u32(5 + 6 + 7 + 8))
 		testing.expect(t, slice.equal(buf_j, buf_i))
@@ -17608,11 +16757,12 @@ void main() {
 @(test)
 test_vertex_instance_id_hoisted :: proc(t: ^testing.T) {
 	vsrc := `#version 300 es
-layout(location = 0) in vec2 pos;
+push P { readonly vec2* pos; } p;
 layout(location = 0) out vec2 v_out;
 void main() {
 	float scale = float(gl_InstanceID) * 0.25 + 1.0;
 	v_out = vec2(scale, float(gl_InstanceID + 2));
+	vec2 pos = p.pos[gl_VertexID];
 	gl_Position = vec4(pos.x * scale, pos.y + float(gl_InstanceID), 0.0, 1.0);
 }`
 	m, errs, ok := compile(vsrc, {profile = .Glsl, stage = .Vertex})
@@ -17628,7 +16778,8 @@ void main() {
 	for v in 0 ..< N {
 		pts[v] = {f32(v) * 0.5 - 3.0, f32(v) * 0.25 + 1.0}
 	}
-	attrs := [1]Attribute{{data = raw_data(pts[:]), stride = size_of([2]f32), format = .Float2}}
+	ptr, sp := span_of(pts[:])
+	sps := [1]Gpu_Span{sp}
 	p_int := m.program
 	p_int.jit_body, p_int.jit_init = nil, nil
 	pos_j := make([][4]f32, N, context.temp_allocator)
@@ -17637,8 +16788,8 @@ void main() {
 	vary_i := make([]f32, N * m.varying_floats, context.temp_allocator)
 
 	for inst_id in ([?]int{0, 1, 2, 5}) {
-		run_vertex(&m.program, nil, attrs[:], N, pos_j, vary_j, temp_scratch(), {instance = inst_id})
-		run_vertex(&p_int, nil, attrs[:], N, pos_i, vary_i, temp_scratch(), {instance = inst_id})
+		run_vertex(&m.program, mem.ptr_to_bytes(&ptr), N, pos_j, vary_j, temp_scratch(), {instance = inst_id, spans = sps[:]})
+		run_vertex(&p_int, mem.ptr_to_bytes(&ptr), N, pos_i, vary_i, temp_scratch(), {instance = inst_id, spans = sps[:]})
 		testing.expect(t, slice.equal(pos_j, pos_i), "vertex JIT vs interp position mismatch")
 		testing.expect(t, slice.equal(vary_j, vary_i), "vertex JIT vs interp varyings mismatch")
 		scale := f32(inst_id) * 0.25 + 1.0
@@ -17647,5 +16798,444 @@ void main() {
 			testing.expect_value(t, vary_j[v * m.varying_floats + 0], scale)
 			testing.expect_value(t, vary_j[v * m.varying_floats + 1], f32(inst_id + 2))
 		}
+	}
+}
+
+// Regression test: unreachable functions must never shape reachable outputs
+// (uniforms/block_size, inputs_used, channels_used, stage_inputs/varying_floats,
+// Shadertoy iChannel scan, image2D param format inference, or channel_pos).
+@(test)
+test_unreachable_code_no_output_effect :: proc(t: ^testing.T) {
+	// 1. Unreachable uniform leaves block_size and uniforms unchanged.
+	{
+		base_src := `#version 310 es
+precision highp float;
+uniform float uLive;
+layout(location = 0) out vec4 o;
+void main() { o = vec4(uLive); }`
+		dead_src := `#version 310 es
+precision highp float;
+uniform float uLive;
+uniform vec4 uDead;
+vec4 dead_helper() { return uDead; }
+layout(location = 0) out vec4 o;
+void main() { o = vec4(uLive); }`
+		mb, eb, okb := compile(base_src, {profile = .Glsl, stage = .Fragment})
+		defer destroy(mb)
+		md, ed, okd := compile(dead_src, {profile = .Glsl, stage = .Fragment})
+		defer destroy(md)
+		testing.expectf(t, okb && okd, "uniforms compile failed: %s / %s", format_errors(eb, context.temp_allocator), format_errors(ed, context.temp_allocator))
+		testing.expect_value(t, md.block_size, mb.block_size)
+		testing.expect_value(t, len(md.uniforms), len(mb.uniforms))
+		_, has_dead := find_uniform(md, "uDead")
+		testing.expect(t, !has_dead, "unreachable uDead must not appear in uniforms")
+	}
+
+	// 2. Unreachable Shadertoy builtins do not pollute inputs_used or output shaders.
+	{
+		base_src := `void mainImage(out vec4 fragColor, in vec2 fragCoord) { fragColor = vec4(fragCoord, 0.0, 1.0); }`
+		dead_src := `void dead_time(out vec4 d) { d = vec4(iTime, iMouse.xy, float(iFrame)); }
+void mainImage(out vec4 fragColor, in vec2 fragCoord) { fragColor = vec4(fragCoord, 0.0, 1.0); }`
+		mb, eb, okb := compile(base_src, {profile = .Shadertoy})
+		defer destroy(mb)
+		md, ed, okd := compile(dead_src, {profile = .Shadertoy})
+		defer destroy(md)
+		testing.expectf(t, okb && okd, "builtins compile failed: %s / %s", format_errors(eb, context.temp_allocator), format_errors(ed, context.temp_allocator))
+		testing.expect_value(t, md.inputs_used, mb.inputs_used)
+		testing.expect(t, slice.equal(md.spirv, mb.spirv), "unreachable builtin changed spirv")
+		testing.expect_value(t, md.msl, mb.msl)
+	}
+
+	// 3. Unreachable sampler2D use does not leak into inputs_used or compiled shaders.
+	{
+		base_src := `#version 310 es
+precision highp float;
+uniform sampler2D sDead;
+uniform sampler2D sLive;
+layout(location = 0) out vec4 o;
+void main() { o = texture(sLive, vec2(0.5)); }`
+		dead_src := `#version 310 es
+precision highp float;
+uniform sampler2D sDead;
+uniform sampler2D sLive;
+vec4 dead_sample(vec2 uv) { return texture(sDead, uv); }
+layout(location = 0) out vec4 o;
+void main() { o = texture(sLive, vec2(0.5)); }`
+		mb, eb, okb := compile(base_src, {profile = .Glsl, stage = .Fragment})
+		defer destroy(mb)
+		md, ed, okd := compile(dead_src, {profile = .Glsl, stage = .Fragment})
+		defer destroy(md)
+		testing.expectf(t, okb && okd, "samplers compile failed: %s / %s", format_errors(eb, context.temp_allocator), format_errors(ed, context.temp_allocator))
+		testing.expect_value(t, md.inputs_used, mb.inputs_used)
+		testing.expect(t, .Channel0 not_in md.inputs_used && .Channel1 in md.inputs_used, "expected only reachable sLive (channel 1) in inputs_used")
+		testing.expect_value(t, md.channels_used, mb.channels_used)
+		testing.expect_value(t, md.num_samplers, mb.num_samplers)
+		testing.expect_value(t, md.channel_pos[0], mb.channel_pos[0])
+		testing.expect(t, slice.equal(md.spirv, mb.spirv), "unreachable sampler use changed spirv")
+		testing.expect_value(t, md.msl, mb.msl)
+	}
+
+	// 4. Unreachable stage input does not allocate varying rows or appear in stage_inputs.
+	{
+		dead_src := `#version 310 es
+precision highp float;
+in vec4 vDead;
+in vec2 vLive;
+vec4 dead_v() { return vDead; }
+layout(location = 0) out vec4 o;
+void main() { o = vec4(vLive, 0.0, 1.0); }`
+		m, errs, ok := compile(dead_src, {profile = .Glsl, stage = .Fragment})
+		defer destroy(m)
+		testing.expectf(t, ok, "stage input compile failed: %s", format_errors(errs, context.temp_allocator))
+		testing.expect_value(t, len(m.stage_inputs), 1)
+		if len(m.stage_inputs) == 1 {
+			testing.expect_value(t, m.stage_inputs[0].name, "vLive")
+		}
+		testing.expect_value(t, m.varying_floats, 2)
+	}
+
+	// 5. Unreachable Shadertoy iChannel0 does not populate channels_used or num_samplers.
+	{
+		dead_src := `vec4 dead_st(vec2 uv) { return texture(iChannel0, uv); }
+void mainImage(out vec4 fragColor, in vec2 fragCoord) { fragColor = vec4(1.0); }`
+		m, errs, ok := compile(dead_src, {profile = .Shadertoy})
+		defer destroy(m)
+		testing.expectf(t, ok, "shadertoy iChannel0 compile failed: %s", format_errors(errs, context.temp_allocator))
+		testing.expect_value(t, m.channels_used, bit_set[0 ..< SAMPLER_COUNT]{})
+		testing.expect_value(t, m.num_samplers, 0)
+	}
+
+	// 6. Unreachable call with conflicting image2D format does not break infer_image_param_formats.
+	{
+		dead_src := `#version 310 es
+layout(local_size_x = 1) in;
+push P { layout(rgba8) image2D im8; layout(rgba16f) image2D im16; } p;
+vec4 helper(image2D im) { return imageLoad(im, ivec2(0)); }
+vec4 dead_caller() { return helper(p.im16); }
+void main() { imageStore(p.im8, ivec2(0), helper(p.im8)); }`
+		m, errs, ok := compile(dead_src, {profile = .Glsl, stage = .Compute})
+		defer destroy(m)
+		testing.expectf(t, ok, "image param infer compile failed: %s", format_errors(errs, context.temp_allocator))
+	}
+
+	// 7. Unreachable earlier iChannel0/textureSize use does not override reachable channel_pos.
+	{
+		dead_src := `vec4 dead_early(vec2 uv) { return texture(iChannel0, uv); }
+ivec2 dead_size() { return textureSize(iChannel3, 0); }
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    ivec2 sz = textureSize(iChannel3, 0);
+    fragColor = texture(iChannel0, fragCoord * 0.1) + texelFetch(iChannel3, sz, 0) * 0.0;
+}`
+		m, errs, ok := compile(dead_src, {profile = .Shadertoy})
+		defer destroy(m)
+		testing.expectf(t, ok, "channel_pos compile failed: %s", format_errors(errs, context.temp_allocator))
+		testing.expect_value(t, m.channel_pos[0].line, 5)
+		testing.expect_value(t, m.channel_pos[3].line, 4)
+	}
+}
+
+// Bound texelFetch range rules: int and uint lod (negative int and huge uint
+// are out of range), signed x/y/layer bounds per level max(w >> l, 1) x max(h >> l, 1),
+// truncated mip chains, non-square images, 2D arrays, and Shadertoy flip_y in both engines.
+@(test)
+test_texel_fetch_range :: proc(t: ^testing.T) {
+	make_fetch_img :: proc(w, h, layers, levels, ch: int) -> Channel_Image {
+		fill :: proc(lw, lh, layers, l, ch: int) -> []f32 {
+			px := make([]f32, lw * lh * layers * 4, context.temp_allocator)
+			for z in 0 ..< layers {
+				for y in 0 ..< lh {
+					for x in 0 ..< lw {
+						idx := ((z * lh + y) * lw + x) * 4
+						px[idx + 0] = (f32(x) + 0.5) / f32(lw)
+						px[idx + 1] = (f32(y) + 0.5) / f32(lh)
+						px[idx + 2] = f32(l)
+						px[idx + 3] = (f32(z) if layers > 1 || ch > 0 else 0) + f32(ch) * 100
+					}
+				}
+			}
+			return px
+		}
+		n_lv := levels if levels > 0 else channel_level_count(w, h)
+		im := Channel_Image{
+			format     = .F32,
+			data       = fill(w, h, layers, 0, ch),
+			width      = w,
+			height     = h,
+			components = 4,
+			layers     = layers,
+		}
+		if n_lv > 1 {
+			mips := make([]Channel_Level, n_lv - 1, context.temp_allocator)
+			for l in 1 ..< n_lv {
+				lw, lh := max(w >> uint(l), 1), max(h >> uint(l), 1)
+				mips[l - 1] = {
+					texels = slice.to_bytes(fill(lw, lh, layers, l, ch)),
+					width  = lw,
+					height = lh,
+				}
+			}
+			im.levels = mips
+		}
+		return im
+	}
+	ref :: proc(size: [3]i32, levels: i32, x, y, z: i32, l: u32, ch: int, arr, flip: bool) -> [4]f32 {
+		w, h := i64(size.x), i64(size.y)
+		if l >= 63 || max(w, h) >> l == 0 || (levels > 0 && l >= u32(levels)) {
+			return {}
+		}
+		lw, lh := max(w >> l, 1), max(h >> l, 1)
+		if x < 0 || y < 0 || i64(x) >= lw || i64(y) >= lh || (arr && (z < 0 || z >= size.z)) {
+			return {}
+		}
+		fy := i32(lh) - 1 - y if flip else y
+		return {(f32(x) + 0.5) / f32(lw), (f32(fy) + 0.5) / f32(lh), f32(l), (f32(z) if arr else 0) + f32(ch) * 100}
+	}
+	FRAG :: `#version 310 es
+precision highp float;
+precision highp int;
+push P {
+    readonly ivec4* q;
+    texture2D s;
+    texture2DArray a;
+} p;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+void main() {
+    ivec4 c = p.q[int(gl_FragCoord.y) * 64 + int(gl_FragCoord.x)];
+    o0 = texelFetch(p.s, c.xy, c.z);
+    o1 = texelFetch(p.s, c.xy, uint(c.z));
+    o2 = texelFetch(p.a, c.xyw, c.z);
+}`
+	COMP :: `#version 310 es
+layout(local_size_x = 64) in;
+push P {
+    readonly ivec4* q;
+    writeonly vec4* o;
+    texture2D s;
+    texture2DArray a;
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    ivec4 c = p.q[i];
+    p.o[i * 3u] = texelFetch(p.s, c.xy, c.z);
+    p.o[i * 3u + 1u] = texelFetch(p.s, c.xy, uint(c.z));
+    p.o[i * 3u + 2u] = texelFetch(p.a, c.xyw, c.z);
+}`
+	fm, ferrs, fok := compile(FRAG, {profile = .Glsl, stage = .Fragment})
+	defer destroy(fm)
+	cm, cerrs, cok := compile(COMP, {profile = .Glsl, stage = .Compute})
+	defer destroy(cm)
+	if !testing.expectf(t, fok && cok, "%s%s", format_errors(ferrs, context.temp_allocator), format_errors(cerrs, context.temp_allocator)) {
+		return
+	}
+	Case :: struct {
+		size:   [3]i32,
+		levels: i32,
+	}
+	cases := [?]Case{{{13, 6, 3}, 0}, {{6, 13, 1}, 0}, {{1, 1, 2}, 0}, {{64, 64, 3}, 0}, {{64, 64, 3}, 1}, {{64, 64, 3}, 3}, {{13, 6, 3}, 2}}
+	Frag_Push :: struct { q: u64, s, a: u32 }
+	Comp_Push :: struct { q, o: u64, s, a: u32 }
+	for cs in cases {
+		size := cs.size
+		qs := make([dynamic][4]i32, context.temp_allocator)
+		LODS :: [?]i32{-1, 0, 1, 2, 3, 4, 5, 6, 7, 31, 32, min(i32)}
+		for l in LODS {
+			lw, lh := max(size.x >> u32(l), 1), max(size.y >> u32(l), 1)
+			xs := [7]i32{min(i32), -1, 0, 1, lw - 1, lw, max(i32)}
+			ys := [7]i32{min(i32), -1, 0, 1, lh - 1, lh, max(i32)}
+			for y in ys {
+				for x in xs {
+					for z in ([4]i32{-1, 0, size.z - 1, size.z}) {
+						append(&qs, [4]i32{x, y, l, z})
+					}
+				}
+			}
+		}
+		for len(qs) % 128 != 0 {
+			append(&qs, [4]i32{})
+		}
+		n := len(qs)
+		qptr, qsp := span_of(qs[:])
+		im2 := make_fetch_img(int(size.x), int(size.y), 1, int(cs.levels), 0)
+		ima := make_fetch_img(int(size.x), int(size.y), int(size.z), int(cs.levels), 1)
+		texs := [2]Channel_Image{im2, ima}
+		wants := make([][3][4]f32, n, context.temp_allocator)
+		for q, i in qs {
+			for k in 0 ..< 3 {
+				wants[i][k] = ref(size, cs.levels, q.x, q.y, q.w, u32(q.z), 1 if k == 2 else 0, k == 2, false)
+			}
+		}
+		for interp in ([2]bool{false, true}) {
+			tg := [3][][4]f32{make([][4]f32, n, context.temp_allocator), make([][4]f32, n, context.temp_allocator), make([][4]f32, n, context.temp_allocator)}
+			fpush := Frag_Push{q = qptr, s = 0, a = 1}
+			fopts := Run_Options{spans = {qsp}, textures = texs[:], samplers = OPLAT_SAMPLERS[:]}
+			if interp {
+				run_targets_interp(&fm.program, mem.ptr_to_bytes(&fpush), 64, n / 64, tg[:], temp_scratch(), fopts)
+			} else {
+				run_targets(&fm.program, mem.ptr_to_bytes(&fpush), 64, n / 64, tg[:], temp_scratch(), fopts)
+			}
+			bad := 0
+			for i in 0 ..< n {
+				for k in 0 ..< 3 {
+					if transmute([4]u32)tg[k][i] != transmute([4]u32)wants[i][k] {
+						if bad < 4 {
+							testing.expectf(t, false, "fragment %v interp=%v query %v output %d: %v, want %v", cs, interp, qs[i], k, tg[k][i], wants[i][k])
+						}
+						bad += 1
+					}
+				}
+			}
+			testing.expectf(t, bad == 0, "fragment %v interp=%v: %d mismatches", cs, interp, bad)
+
+			ow := make([]u32, n * 12, context.temp_allocator)
+			optr, osp := span_of(ow)
+			cpush := Comp_Push{q = qptr, o = optr, s = 0, a = 1}
+			csps := [2]Gpu_Span{qsp, osp}
+			copts := Run_Options{spans = csps[:], textures = texs[:], samplers = OPLAT_SAMPLERS[:]}
+			if interp {
+				cjit_interp(&cm.program, mem.ptr_to_bytes(&cpush), {n / 64, 1, 1}, copts)
+			} else {
+				run_compute(&cm.program, mem.ptr_to_bytes(&cpush), {n / 64, 1, 1}, temp_scratch(), copts)
+			}
+			cw := slice.reinterpret([][3][4]u32, ow)
+			bad = 0
+			for i in 0 ..< n {
+				if cw[i] != transmute([3][4]u32)wants[i] {
+					if bad < 4 {
+						testing.expectf(t, false, "compute %v interp=%v query %v: %v, want %v", cs, interp, qs[i], transmute([3][4]f32)cw[i], wants[i])
+					}
+					bad += 1
+				}
+			}
+			testing.expectf(t, bad == 0, "compute %v interp=%v: %d mismatches", cs, interp, bad)
+		}
+	}
+
+	// Shadertoy: p.y from the level's bottom row, through a sampler parameter.
+	ST :: `vec4 fetch(sampler2D s, ivec2 p, int l) { return texelFetch(s, p, l); }
+void mainImage(out vec4 c, in vec2 f) {
+    ivec2 p = ivec2(f) - 2;
+    int l = int(f.x) % 3 + int(f.y) % 2 * 3 - 1;
+    vec4 t = fetch(iChannel1, p, l);
+    c = vec4(t.xy, t.z * 0.125, 1.0);
+}`
+	sm, serrs, sok := compile(ST, {profile = .Shadertoy})
+	defer destroy(sm)
+	if !testing.expectf(t, sok, "%s", format_errors(serrs, context.temp_allocator)) {
+		return
+	}
+	W, H :: 18, 10
+	block := alloc_block(sm.block_size)
+	write_builtins(block, {resolution = {W, H, 1}, channel_resolution = {1 = {3, 2, 1}}})
+	st_im := make_fetch_img(13, 6, 1, 0, 1)
+	st_texs := [2]Channel_Image{{}, st_im}
+	want := make([][4]f32, W * H, context.temp_allocator)
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			fy := H - 1 - y
+			r := ref({13, 6, 1}, 0, i32(x - 2), i32(fy - 2), 0, u32(i32(x % 3 + fy % 2 * 3 - 1)), 1, false, true)
+			want[y * W + x] = {r.x, r.y, r.z * 0.125, 1}
+		}
+	}
+	for interp in ([2]bool{false, true}) {
+		out := make([][4]f32, W * H, context.temp_allocator)
+		if interp {
+			run_f32_interp_fixed(sm, block, W, H, out, st_texs[:])
+		} else {
+			run_f32_fixed(sm, block, W, H, out, st_texs[:])
+		}
+		testing.expectf(t, slice.equal(slice.reinterpret([]u32, out), slice.reinterpret([]u32, want)), "Shadertoy interp=%v mismatch", interp)
+	}
+}
+
+// Bound texelFetch under a branch running some lanes of a quad: helper lanes
+// still fetch so dFdx of the fetched result reads the neighbour's texel across
+// every 4-lane mask on an odd-sized 17x9 layer at levels 0 and 1.
+@(test)
+test_texel_fetch_helper_lanes :: proc(t: ^testing.T) {
+	W, H :: 17, 9
+	fill :: proc(lw, lh, l: int) -> []f32 {
+		px := make([]f32, lw * lh * 4, context.temp_allocator)
+		for y in 0 ..< lh {
+			for x in 0 ..< lw {
+				i := (y * lw + x) * 4
+				px[i + 0] = (f32(x) + 0.5) / f32(lw)
+				px[i + 1] = (f32(y) + 0.5) / f32(lh)
+				px[i + 2] = f32(l) + 0.25
+				px[i + 3] = 1
+			}
+		}
+		return px
+	}
+	lw1, lh1 := max(W >> 1, 1), max(H >> 1, 1)
+	lvs := [1]Channel_Level{{texels = slice.to_bytes(fill(lw1, lh1, 1)), width = lw1, height = lh1}}
+	im := Channel_Image{format = .F32, data = fill(W, H, 0), width = W, height = H, components = 4, levels = lvs[:]}
+	fetch :: proc(x, y, l: i32) -> [4]f32 {
+		lw, lh := max(i32(W) >> u32(l), 1), max(i32(H) >> u32(l), 1)
+		if x < 0 || y < 0 || x >= lw || y >= lh {
+			return {}
+		}
+		return {(f32(x) + 0.5) / f32(lw), (f32(y) + 0.5) / f32(lh), f32(l) + 0.25, 1}
+	}
+	FRAG :: `#version 310 es
+precision highp float;
+precision highp int;
+uniform sampler2D s;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    int q = (p.x >> 1) + (p.y >> 1) * 9;
+    int lane = (p.x & 1) | ((p.y & 1) << 1);
+    vec4 t = vec4(-1.0);
+    vec4 d = vec4(-2.0);
+    if ((((q & 15) >> lane) & 1) != 0) {
+        vec4 f = texelFetch(s, p - ivec2(1, 0), (p.y >> 2) % 2);
+        t = f;
+        d = dFdx(f);
+    }
+    o0 = t;
+    o1 = d;
+}`
+	fm, ferrs, fok := compile(FRAG, {profile = .Glsl, stage = .Fragment})
+	defer destroy(fm)
+	if !testing.expectf(t, fok, "%s", format_errors(ferrs, context.temp_allocator)) {
+		return
+	}
+	want0 := make([][4]f32, W * H, context.temp_allocator)
+	want1 := make([][4]f32, W * H, context.temp_allocator)
+	for y in 0 ..< i32(H) {
+		for x in 0 ..< i32(W) {
+			bits := ((x >> 1) + (y >> 1) * 9) & 15
+			l := (y >> 2) % 2
+			i := y * W + x
+			want0[i], want1[i] = -1, -2
+			if (bits >> u32((x & 1) | (y & 1) << 1)) & 1 != 0 {
+				want0[i] = fetch(x - 1, y, l)
+				a := fetch(x &~ 1 - 1, y, l)
+				b := fetch(x | 1 - 1, y, l)
+				want1[i] = b - a
+			}
+		}
+	}
+	texs := [1]Channel_Image{im}
+	for interp in ([2]bool{false, true}) {
+		tg := [2][][4]f32{make([][4]f32, W * H, context.temp_allocator), make([][4]f32, W * H, context.temp_allocator)}
+		if interp {
+			run_targets_interp_fixed(fm, nil, W, H, tg[:], texs[:])
+		} else {
+			run_targets_fixed(fm, nil, W, H, tg[:], texs[:])
+		}
+		bad := 0
+		for i in 0 ..< W * H {
+			if transmute([4]u32)tg[0][i] != transmute([4]u32)want0[i] || transmute([4]u32)tg[1][i] != transmute([4]u32)want1[i] {
+				if bad < 4 {
+					testing.expectf(t, false, "fragment interp=%v (%d, %d): %v %v, want %v %v", interp, i % W, i / W, tg[0][i], tg[1][i], want0[i], want1[i])
+				}
+				bad += 1
+			}
+		}
+		testing.expectf(t, bad == 0, "fragment interp=%v: %d mismatches", interp, bad)
 	}
 }

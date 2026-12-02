@@ -8,17 +8,12 @@ struct Particle {
     uint steps;
 };
 
-// Declared read-write first, read-only second: SDL_GPU binds Forces before State.
-buffer State {
-    Particle items[];
-} state;
-
-readonly buffer Forces {
-    vec4 impulses[];
-} forces;
-
-uniform float uDt;
-uniform uint uCount;
+push ParticlePush {
+    Particle* items;
+    readonly vec4* impulses;
+    float uDt;
+    uint uCount;
+} p;
 
 const uint GROUP_THREADS = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
 
@@ -31,13 +26,13 @@ void main() {
     uvec3 gid = gl_GlobalInvocationID;
     uint linear = (gid.z * grid.y + gid.y) * grid.x + gid.x;
     uint group_linear = ((gl_WorkGroupID.z * gl_NumWorkGroups.y + gl_WorkGroupID.y) * gl_NumWorkGroups.x + gl_WorkGroupID.x) * GROUP_THREADS + gl_LocalInvocationIndex;
-    if (linear >= uCount || gl_LocalInvocationID.z >= gl_WorkGroupSize.z) {
+    if (linear >= p.uCount || gl_LocalInvocationID.z >= gl_WorkGroupSize.z) {
         return;
     }
-    vec4 imp = forces.impulses[group_linear & 15u];
-    float inv_m = 1.0 / max(state.items[linear].mass, 0.25);
-    state.items[linear].vel += imp.xyz * (uDt * inv_m);
-    advance(state.items[linear].pos, state.items[linear].vel, uDt);
-    state.items[linear].pos.xy += vec2(imp.w * 0.125, -imp.w * 0.125);
-    state.items[linear].steps++;
+    vec4 imp = p.impulses[group_linear & 15u];
+    float inv_m = 1.0 / max(p.items[linear].mass, 0.25);
+    p.items[linear].vel += imp.xyz * (p.uDt * inv_m);
+    advance(p.items[linear].pos, p.items[linear].vel, p.uDt);
+    p.items[linear].pos.xy += vec2(imp.w * 0.125, -imp.w * 0.125);
+    p.items[linear].steps++;
 }

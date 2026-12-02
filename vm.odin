@@ -232,7 +232,6 @@ Program :: struct {
 	// Floats per vertex in the varyings' record.
 	varying_floats: int,
 	stage:          Stage,
-	layout:         Layout,
 	channel_arrays: bit_set[0 ..< SAMPLER_COUNT],
 	oplat_channels: []Oplat_Channel_Bind,
 	oplat_images:   []Oplat_Image_Bind,
@@ -360,12 +359,11 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 	for &im in l.sym_img {
 		im = -1
 	}
-	l.written = written_syms(u)
+	l.written = written_syms(u, c)
 	p: Program
 	p.stage = u.stage
-	p.layout = u.layout
 	p.local_size = c.local_size
-	if u.layout == .Oplat && c.push.present {
+	if c.push.present {
 		offs := make([dynamic]int)
 		imgs := make([dynamic]Oplat_Image_Bind)
 		ifmts := make([dynamic]Image_Format)
@@ -387,10 +385,8 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 		p.num_buffers = len(p.ptr_offsets)
 		p.oplat_images = imgs[:]
 		p.image_formats = ifmts[:]
-	} else {
-		p.num_buffers = len(c.buffers)
 	}
-	if u.layout == .Oplat && len(c.oplat_channels) > 0 {
+	if len(c.oplat_channels) > 0 {
 		to_bind :: proc(u: ^Unit, r: Oplat_Handle_Ref) -> Oplat_Handle_Bind {
 			if r.ptr_sym != 0 {
 				return {ptr_offset = i32(u.syms[r.ptr_sym].index), offset = r.offset}
@@ -413,12 +409,6 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 			p.shared_words += cc(&l, sym_type(u, sh))
 		}
 	}
-	if len(c.images) > 0 {
-		p.image_formats = make([]Image_Format, len(c.images))
-		for im, i in c.images {
-			p.image_formats[i] = image_format_of(sym_type(u, im))
-		}
-	}
 	inputs := make([dynamic]Program_Var)
 	outputs := make([dynamic]Program_Var)
 	stage_var :: proc(l: ^Lower, row: Interface_Var) -> Program_Var {
@@ -430,38 +420,26 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 	// The inputs, the uniforms, then the outputs and globals in one range.
 	for row in c.interface {
 		#partial switch row.kind {
-		case .Channel:
-			l.sym_chan[row.sym] = row.binding
-			if sym_type(u, row.sym) == T_SAMPLER_ARRAY {
-				p.channel_arrays += {int(row.binding)}
-			}
-		case .Storage_Image:
-			l.sym_img[row.sym] = i32(u.syms[row.sym].index)
 		case .Stage_In, .Frag_Coord, .Front_Facing, .Vertex_ID, .Instance_ID,
 		     .Global_Invocation_ID, .Local_Invocation_ID, .Work_Group_ID, .Num_Work_Groups, .Local_Invocation_Index:
 			append(&inputs, stage_var(&l, row))
 		}
 	}
-	if u.layout == .Oplat && c.push.fixed_rule {
+	if c.push.fixed_rule {
 		for ch, i in c.channels {
 			if ch != 0 {
 				l.sym_chan[ch] = i32(i)
 			}
 		}
 	}
-	// Options.num_work_groups_uniform: the CPU knows the group count, and
-	// reads it from run_compute's groups as without the option.
-	if c.num_groups_uniform != 0 {
-		append(&inputs, stage_var(&l, Interface_Var{kind = .Num_Work_Groups, sym = c.num_groups_uniform}))
-	}
 	for sym, i in u.syms {
-		if i > 0 && sym.storage == .Work_Group_Size {
+		if i > 0 && sym.storage == .Work_Group_Size && sym.index >= 0 {
 			l.sym_slot[i] = const_vec(&l, {c.local_size[0], c.local_size[1], c.local_size[2]})
 		}
 	}
 	p.inputs = inputs[:]
 	p.varying_floats = c.varying_floats
-	// Uniform slots, filled from the block before each run.
+	// Uniform slots, filled from the block or push record before each run.
 	for sym, i in u.syms {
 		if i == 0 {
 			continue
@@ -475,29 +453,13 @@ build_program :: proc(u: ^Unit, c: ^Checked) -> Program {
 			continue
 		}
 		// Uniforms left out of the block (unused, index -1) have no slots.
-		if (sym.storage != .Uniform && sym.storage != .Builtin_Uniform) || sym.index < 0 || Sym_Id(i) == c.num_groups_uniform {
+		if (sym.storage != .Uniform && sym.storage != .Builtin_Uniform) || sym.index < 0 {
 			continue
 		}
 		t := ty(u, sym.type)
 		slot := alloc_slots(&l, component_count(u, t))
 		l.sym_slot[i] = slot
-		if c.push.fixed_rule {
-			buffer_loads(&l, t, slot, const_slot(&l, 0), 0, sym.index / 4, 0, writable = false)
-			continue
-		}
-		elem := elem_type(t)
-		count := max(int(t.array), 1)
-		stride := std140_array_stride(t) if t.array > 0 else 0
-		k := slot
-		for e in 0 ..< count {
-			for col in 0 ..< max(int(elem.cols), 1) {
-				for row in 0 ..< int(elem.rows) {
-					off := i32(sym.index + e * stride + col * 16 + row * 4)
-					append(&l.fills, Uniform_Fill{k, off, elem.base})
-					k += 1
-				}
-			}
-		}
+		buffer_loads(&l, t, slot, const_slot(&l, 0), 0, sym.index / 4, 0, writable = false)
 	}
 
 	// Outputs and globals start at zero; the entry runs the globals'
@@ -580,34 +542,66 @@ append_push_fills :: proc(l: ^Lower, u: ^Unit, t: Type, slot: ^i32, base_off: in
 	}
 }
 
-// The symbols some expression writes: the targets of assignments and
-// increments and the arguments of out and inout parameters (each the
+// The symbols some reachable expression writes: the targets of assignments
+// and increments and the arguments of out and inout parameters (each the
 // variable at the root of its swizzles, fields and indices).
 @(private)
-written_syms :: proc(u: ^Unit) -> []bool {
+written_syms :: proc(u: ^Unit, c: ^Checked) -> []bool {
 	written := make([]bool, len(u.syms))
-	for e, id in u.exprs {
+	scan_expr :: proc(u: ^Unit, id: Expr_Id, written: []bool) {
+		if id == 0 {
+			return
+		}
+		e := u.exprs[id]
 		#partial switch e.kind {
 		case .Assign, .Pre_Inc, .Pre_Dec, .Post_Inc, .Post_Dec:
 			written[target_sym(u, e.a)] = true
 		case .Call:
 			if e.call == .Builtin && is_atomic_builtin(e.builtin) {
-				args := args_of(u, Expr_Id(id))
+				args := args_of(u, id)
 				if len(args) > 0 {
 					written[target_sym(u, args[0])] = true
 				}
-				continue
-			}
-			if e.call != .User {
-				continue
-			}
-			ps := fparams(u, e.func)
-			for a, i in args_of(u, Expr_Id(id)) {
-				if i < len(ps) && ps[i].qual != .In {
-					written[target_sym(u, a)] = true
+			} else if e.call == .User {
+				ps := fparams(u, e.func)
+				for a, i in args_of(u, id) {
+					if i < len(ps) && ps[i].qual != .In {
+						written[target_sym(u, a)] = true
+					}
 				}
 			}
 		}
+		scan_expr(u, e.a, written)
+		scan_expr(u, e.b, written)
+		scan_expr(u, e.c, written)
+		for a in list(u, e.args) {
+			scan_expr(u, Expr_Id(a), written)
+		}
+	}
+	scan_stmt :: proc(u: ^Unit, id: Stmt_Id, written: []bool) {
+		if id == 0 {
+			return
+		}
+		st := u.stmts[id]
+		for b in list(u, st.body) {
+			scan_stmt(u, Stmt_Id(b), written)
+		}
+		for d in list(u, st.decls) {
+			scan_expr(u, u.vars[d].init, written)
+		}
+		scan_expr(u, st.expr, written)
+		scan_stmt(u, st.init, written)
+		scan_expr(u, st.step, written)
+		scan_stmt(u, st.then_, written)
+		scan_stmt(u, st.else_, written)
+	}
+	for g in c.globals {
+		if u.syms[g].decl != 0 {
+			scan_expr(u, u.vars[u.syms[g].decl].init, written)
+		}
+	}
+	for f in c.funcs {
+		scan_stmt(u, u.func_decls[u.funcs[f].decl].body, written)
 	}
 	return written
 }
@@ -1090,15 +1084,8 @@ lower_buf_dyn :: proc(l: ^Lower, dyn: Buf_Dyn) -> i32 {
 lower_buf_lvalue :: proc(l: ^Lower, p: Buf_Path, snapshot := true) -> VM_Buf_LV {
 	u := l.u
 	sym := u.syms[p.sym]
-	buf_idx: int
-	writable: bool
-	if sym.storage == .Push_Ptr {
-		buf_idx = push_ptr_slot(u, l.checked, p.sym)
-		writable = !sym.readonly
-	} else {
-		buf_idx = sym.index
-		writable = !u.buffer_decls[l.checked.buffer_decls[buf_idx]].readonly
-	}
+	buf_idx := push_ptr_slot(u, l.checked, p.sym)
+	writable := !sym.readonly
 	mark := l.next_slot
 	idx := lower_expr(l, p.elem_idx)
 	if len(p.dyns) == 0 {
@@ -1206,7 +1193,7 @@ addressable_vm :: proc(l: ^Lower, id: Expr_Id) -> bool {
 	#partial switch e.kind {
 	case .Ident:
 		st := l.u.syms[e.sym].storage
-		return st != .Channel && st != .Storage_Image && st != .Push_Texture && st != .Push_Sampler && st != .Push_Image
+		return st != .Channel && st != .Push_Texture && st != .Push_Sampler && st != .Push_Image
 	case .Index:
 		return addressable_vm(l, e.a)
 	case .Field:

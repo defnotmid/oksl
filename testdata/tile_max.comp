@@ -4,13 +4,10 @@
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
-readonly buffer Source {
-    vec4 samples[];
-} src;
-
-writeonly buffer Tiles {
-    vec4 tile_max[];
-} dst;
+push TilePush {
+    readonly vec4* samples;
+    writeonly vec4* tile_max;
+} p;
 
 shared vec4 sh_tile[256];
 
@@ -34,7 +31,7 @@ void main() {
     uint tid = gl_LocalInvocationIndex;
     uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     uint idx = (wg * 256u + tid) & 1023u;
-    vec4 s = src.samples[idx];
+    vec4 s = p.samples[idx];
     float score = dot(s.xy, s.xy) + abs(s.z) * 0.25;
     sh_tile[tid] = vec4(s.xyz, score);
     barrier();
@@ -47,6 +44,6 @@ void main() {
     }
 
     if (tid == 0u) {
-        dst.tile_max[wg] = sh_tile[0];
+        p.tile_max[wg] = sh_tile[0];
     }
 }

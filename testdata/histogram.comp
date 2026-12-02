@@ -4,13 +4,10 @@
 
 layout(local_size_x = 16, local_size_y = 8) in;
 
-readonly buffer InputWords {
-    uint words[];
-} src;
-
-buffer Histogram {
-    uint bins[];
-} hist;
+push HistPush {
+    readonly uint* words;
+    uint* bins;
+} p;
 
 shared uint sh_bins[256];
 shared uint sh_pair_sum;
@@ -28,7 +25,7 @@ void main() {
 
     for (uint k = 0u; k < 4u; ++k) {
         uint idx = (wg * 512u + k * 128u + tid) & 4095u;
-        uint w = src.words[idx];
+        uint w = p.words[idx];
         uint b = (w ^ (w >> 8u) ^ (k * 37u)) & 255u;
         uint prev = atomicAdd(sh_bins[b], 1u);
         atomicAdd(sh_pair_sum, prev);
@@ -39,12 +36,12 @@ void main() {
     uint c0 = sh_bins[tid];
     uint c1 = sh_bins[tid + 128u];
     if (c0 > 0u) {
-        atomicAdd(hist.bins[tid], c0);
+        atomicAdd(p.bins[tid], c0);
     }
     if (c1 > 0u) {
-        atomicAdd(hist.bins[tid + 128u], c1);
+        atomicAdd(p.bins[tid + 128u], c1);
     }
     if (tid == 0u) {
-        atomicAdd(hist.bins[256], sh_pair_sum);
+        atomicAdd(p.bins[256], sh_pair_sum);
     }
 }

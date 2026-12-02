@@ -14,13 +14,10 @@ struct AtomicPack {
     uint u_cas;
 };
 
-buffer IntBuf {
-    int words[];
-} ibuf;
-
-buffer UintBuf {
-    uint words[];
-} ubuf;
+push AtomicPush {
+    int* iwords;
+    uint* uwords;
+} ap;
 
 shared AtomicPack sh_pack;
 shared int sh_iarr[8];
@@ -45,27 +42,27 @@ void main() {
         sh_sexch_sum = 0;
         sh_cas_wins = 0u;
 
-        ibuf.words[bbase + 0u] = 0;
-        ibuf.words[bbase + 1u] = 100000;
-        ibuf.words[bbase + 2u] = -100000;
-        ibuf.words[bbase + 3u] = 0x7fffffff;
-        ibuf.words[bbase + 4u] = 0;
-        ibuf.words[bbase + 5u] = 0;
-        ibuf.words[bbase + 6u] = -777;
-        ibuf.words[bbase + 7u] = 0;
-        ibuf.words[bbase + 8u] = -25;
+        ap.iwords[bbase + 0u] = 0;
+        ap.iwords[bbase + 1u] = 100000;
+        ap.iwords[bbase + 2u] = -100000;
+        ap.iwords[bbase + 3u] = 0x7fffffff;
+        ap.iwords[bbase + 4u] = 0;
+        ap.iwords[bbase + 5u] = 0;
+        ap.iwords[bbase + 6u] = -777;
+        ap.iwords[bbase + 7u] = 0;
+        ap.iwords[bbase + 8u] = -25;
 
-        ubuf.words[bbase + 0u] = 0u;
-        ubuf.words[bbase + 1u] = 0xffffffffu;
-        ubuf.words[bbase + 2u] = 0u;
-        ubuf.words[bbase + 3u] = 0xffffffffu;
-        ubuf.words[bbase + 4u] = 0u;
-        ubuf.words[bbase + 5u] = 0u;
-        ubuf.words[bbase + 6u] = 1234u;
-        ubuf.words[bbase + 7u] = 0u;
-        ubuf.words[bbase + 8u] = 0u;
-        ubuf.words[bbase + 9u] = 0u;
-        ubuf.words[bbase + 10u] = 5u;
+        ap.uwords[bbase + 0u] = 0u;
+        ap.uwords[bbase + 1u] = 0xffffffffu;
+        ap.uwords[bbase + 2u] = 0u;
+        ap.uwords[bbase + 3u] = 0xffffffffu;
+        ap.uwords[bbase + 4u] = 0u;
+        ap.uwords[bbase + 5u] = 0u;
+        ap.uwords[bbase + 6u] = 1234u;
+        ap.uwords[bbase + 7u] = 0u;
+        ap.uwords[bbase + 8u] = 0u;
+        ap.uwords[bbase + 9u] = 0u;
+        ap.uwords[bbase + 10u] = 5u;
     }
     if (tid < 8u) {
         sh_iarr[tid] = 0;
@@ -114,39 +111,39 @@ void main() {
     }
 
     // Per-workgroup buffer atomics (all 8 ops on int and uint).
-    atomicAdd(ibuf.words[bbase + 0u], si);
-    atomicMin(ibuf.words[bbase + 1u], si * 5 - 300);
-    atomicMax(ibuf.words[bbase + 2u], si * 5 - 300);
-    atomicAnd(ibuf.words[bbase + 3u], ~(1 << int(tid & 15u)));
-    atomicOr(ibuf.words[bbase + 4u], 1 << int(tid & 15u));
-    atomicXor(ibuf.words[bbase + 5u], int(tid * 17u + 3u));
-    int bprev_s = atomicExchange(ibuf.words[bbase + 6u], si);
-    atomicAdd(ibuf.words[bbase + 7u], bprev_s);
+    atomicAdd(ap.iwords[bbase + 0u], si);
+    atomicMin(ap.iwords[bbase + 1u], si * 5 - 300);
+    atomicMax(ap.iwords[bbase + 2u], si * 5 - 300);
+    atomicAnd(ap.iwords[bbase + 3u], ~(1 << int(tid & 15u)));
+    atomicOr(ap.iwords[bbase + 4u], 1 << int(tid & 15u));
+    atomicXor(ap.iwords[bbase + 5u], int(tid * 17u + 3u));
+    int bprev_s = atomicExchange(ap.iwords[bbase + 6u], si);
+    atomicAdd(ap.iwords[bbase + 7u], bprev_s);
 
-    atomicAdd(ubuf.words[bbase + 0u], ui);
-    atomicMin(ubuf.words[bbase + 1u], ui * 11u);
-    atomicMax(ubuf.words[bbase + 2u], ui * 11u);
-    atomicAnd(ubuf.words[bbase + 3u], ~(1u << (tid & 15u)));
-    atomicOr(ubuf.words[bbase + 4u], 1u << (tid & 15u));
-    atomicXor(ubuf.words[bbase + 5u], ui * 41u);
-    uint bprev_u = atomicExchange(ubuf.words[bbase + 6u], ui);
-    atomicAdd(ubuf.words[bbase + 7u], bprev_u);
-    if (atomicCompSwap(ubuf.words[bbase + 8u], 0u, 99u) == 0u) {
-        atomicAdd(ubuf.words[bbase + 9u], 1u);
+    atomicAdd(ap.uwords[bbase + 0u], ui);
+    atomicMin(ap.uwords[bbase + 1u], ui * 11u);
+    atomicMax(ap.uwords[bbase + 2u], ui * 11u);
+    atomicAnd(ap.uwords[bbase + 3u], ~(1u << (tid & 15u)));
+    atomicOr(ap.uwords[bbase + 4u], 1u << (tid & 15u));
+    atomicXor(ap.uwords[bbase + 5u], ui * 41u);
+    uint bprev_u = atomicExchange(ap.uwords[bbase + 6u], ui);
+    atomicAdd(ap.uwords[bbase + 7u], bprev_u);
+    if (atomicCompSwap(ap.uwords[bbase + 8u], 0u, 99u) == 0u) {
+        atomicAdd(ap.uwords[bbase + 9u], 1u);
     }
 
     if (tid < 8u) {
-        int bexp_s = ibuf.words[bbase + 8u];
+        int bexp_s = ap.iwords[bbase + 8u];
         for (int iter = 0; iter < 64; ++iter) {
-            int bgot_s = atomicCompSwap(ibuf.words[bbase + 8u], bexp_s, bexp_s + int(tid) + 1);
+            int bgot_s = atomicCompSwap(ap.iwords[bbase + 8u], bexp_s, bexp_s + int(tid) + 1);
             if (bgot_s == bexp_s) {
                 break;
             }
             bexp_s = bgot_s;
         }
-        uint bexp_u = ubuf.words[bbase + 10u];
+        uint bexp_u = ap.uwords[bbase + 10u];
         for (int iter = 0; iter < 64; ++iter) {
-            uint bgot_u = atomicCompSwap(ubuf.words[bbase + 10u], bexp_u, bexp_u + tid + 2u);
+            uint bgot_u = atomicCompSwap(ap.uwords[bbase + 10u], bexp_u, bexp_u + tid + 2u);
             if (bgot_u == bexp_u) {
                 break;
             }
@@ -155,19 +152,19 @@ void main() {
     }
 
     // Cross-workgroup commutative buffer atomics on pre-initialized words[0..5].
-    atomicAdd(ibuf.words[0], si);
-    atomicMin(ibuf.words[1], -700000000 - int(tid));
-    atomicMax(ibuf.words[2], -50 + int(tid));
-    atomicAnd(ibuf.words[3], ~int(1u << (tid & 7u)));
-    atomicOr(ibuf.words[4], int(1u << (tid & 7u)));
-    atomicXor(ibuf.words[5], int(wg * 131u + tid));
+    atomicAdd(ap.iwords[0], si);
+    atomicMin(ap.iwords[1], -700000000 - int(tid));
+    atomicMax(ap.iwords[2], -50 + int(tid));
+    atomicAnd(ap.iwords[3], ~int(1u << (tid & 7u)));
+    atomicOr(ap.iwords[4], int(1u << (tid & 7u)));
+    atomicXor(ap.iwords[5], int(wg * 131u + tid));
 
-    atomicAdd(ubuf.words[0], ui);
-    atomicMin(ubuf.words[1], ui + 5u);
-    atomicMax(ubuf.words[2], 0xf0000000u + ui);
-    atomicAnd(ubuf.words[3], ~(1u << (tid & 7u)));
-    atomicOr(ubuf.words[4], 1u << (tid & 7u));
-    atomicXor(ubuf.words[5], wg * 257u + ui);
+    atomicAdd(ap.uwords[0], ui);
+    atomicMin(ap.uwords[1], ui + 5u);
+    atomicMax(ap.uwords[2], 0xf0000000u + ui);
+    atomicAnd(ap.uwords[3], ~(1u << (tid & 7u)));
+    atomicOr(ap.uwords[4], 1u << (tid & 7u));
+    atomicXor(ap.uwords[5], wg * 257u + ui);
 
     groupMemoryBarrier();
     memoryBarrierImage();
@@ -176,22 +173,22 @@ void main() {
 
     if (tid == 0u) {
         // Fold exchange final value + sum of previous values into deterministic invariant.
-        ibuf.words[bbase + 6u] += ibuf.words[bbase + 7u];
-        ibuf.words[bbase + 7u] = sh_pack.s_exch + sh_sexch_sum;
-        ibuf.words[bbase + 9u] = sh_pack.iv.x;
-        ibuf.words[bbase + 10u] = sh_pack.iv.y;
-        ibuf.words[bbase + 11u] = sh_pack.iv.z;
-        ibuf.words[bbase + 12u] = sh_pack.iv.w;
-        ibuf.words[bbase + 13u] = sh_pack.s_cas;
+        ap.iwords[bbase + 6u] += ap.iwords[bbase + 7u];
+        ap.iwords[bbase + 7u] = sh_pack.s_exch + sh_sexch_sum;
+        ap.iwords[bbase + 9u] = sh_pack.iv.x;
+        ap.iwords[bbase + 10u] = sh_pack.iv.y;
+        ap.iwords[bbase + 11u] = sh_pack.iv.z;
+        ap.iwords[bbase + 12u] = sh_pack.iv.w;
+        ap.iwords[bbase + 13u] = sh_pack.s_cas;
 
-        ubuf.words[bbase + 6u] += ubuf.words[bbase + 7u];
-        ubuf.words[bbase + 7u] = sh_pack.u_exch + sh_exch_sum;
-        ubuf.words[bbase + 11u] = sh_pack.uv.x + sh_pack.uv.y + sh_pack.uv.z;
-        ubuf.words[bbase + 12u] = sh_pack.uv.w;
-        ubuf.words[bbase + 13u] = sh_uarr[1] ^ sh_uarr[2] ^ sh_uarr[3];
-        ubuf.words[bbase + 14u] = sh_pack.u_cas * 10u + sh_cas_wins;
+        ap.uwords[bbase + 6u] += ap.uwords[bbase + 7u];
+        ap.uwords[bbase + 7u] = sh_pack.u_exch + sh_exch_sum;
+        ap.uwords[bbase + 11u] = sh_pack.uv.x + sh_pack.uv.y + sh_pack.uv.z;
+        ap.uwords[bbase + 12u] = sh_pack.uv.w;
+        ap.uwords[bbase + 13u] = sh_uarr[1] ^ sh_uarr[2] ^ sh_uarr[3];
+        ap.uwords[bbase + 14u] = sh_pack.u_cas * 10u + sh_cas_wins;
     }
     if (tid < 8u) {
-        ibuf.words[bbase + 16u + tid] = sh_iarr[tid];
+        ap.iwords[bbase + 16u + tid] = sh_iarr[tid];
     }
 }

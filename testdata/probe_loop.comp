@@ -2,13 +2,12 @@
 // 1024 invocations (16 CPU chunks): barrier() in a loop with a uniform,
 // non-constant trip count; each round reads a neighbour across chunk edges.
 layout(local_size_x = 32, local_size_y = 32) in;
-readonly buffer Cfg { uint w[]; } cfg;
-buffer O { float d[]; } o;
+push P { readonly uint* w; float* d; } p;
 shared float v[1024];
 void main() {
     uint i = gl_LocalInvocationIndex;
     uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
-    uint n = (cfg.w[0] & 7u) + 3u;
+    uint n = (p.w[0] & 7u) + 3u;
     v[i] = float(i);
     memoryBarrierShared();
     barrier();
@@ -19,5 +18,5 @@ void main() {
         memoryBarrierShared();
         barrier();
     }
-    o.d[wg * 1024u + i] = v[i] + float(n) * 1000.0;
+    p.d[wg * 1024u + i] = v[i] + float(n) * 1000.0;
 }

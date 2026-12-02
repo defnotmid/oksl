@@ -3,9 +3,10 @@ package oksl
 import "core:fmt"
 import "core:strings"
 
-// SPIR-V 1.0 emission for Vulkan through SDL_GPU: one fragment entry
-// "main" reading `uv` (location 0) and writing a vec4 (location 0); the
-// uniform block at set 3 binding 0 and channels at set 2 binding n.
+// SPIR-V 1.6 emission for Vulkan 1.3 (`PhysicalStorageBuffer64`): push
+// constant block, descriptor tables at set 0 (bindings 0..2 for sampled
+// images, storage images, and samplers when used), and stage interface
+// variables/built-ins listed in Checked.interface.
 
 @(private)
 Op :: enum u32 {
@@ -144,7 +145,6 @@ Op :: enum u32 {
 	Branch                   = 249,
 	Branch_Conditional       = 250,
 	Switch                   = 251,
-	Kill                     = 252,
 	Return                   = 253,
 	Return_Value             = 254,
 	Unreachable              = 255,
@@ -214,8 +214,6 @@ SC_UNIFORM_CONSTANT :: 0
 @(private)
 SC_INPUT :: 1
 @(private)
-SC_UNIFORM :: 2
-@(private)
 SC_OUTPUT :: 3
 @(private)
 SC_WORKGROUP :: 4
@@ -239,8 +237,6 @@ MEM_ALIGNED :: 2
 
 @(private)
 DEC_BLOCK :: 2
-@(private)
-DEC_BUFFER_BLOCK :: 3
 @(private)
 DEC_COL_MAJOR :: 5
 @(private)
@@ -350,11 +346,7 @@ Spv :: struct {
 	push_types:  map[Type]u32,
 	block_var:   u32,
 	block_type:  u32,
-	// Storage buffer block types: read-only, read-write and write-only.
-	buffer_type:    u32,
-	rw_buffer_type: u32,
-	wo_buffer_type: u32,
-	psb_types:      map[Psb_Key]u32,
+	psb_types:   map[Psb_Key]u32,
 	workgroup_size_id: u32,
 	// Member index of each user uniform symbol in the block.
 	members:     map[Sym_Id]u32,
@@ -397,9 +389,7 @@ emit_spirv :: proc(u: ^Unit, c: ^Checked) -> []u32 {
 	s.loops = make([dynamic]Loop_Target)
 
 	inst(&s.caps, .Capability, 1) // Shader
-	if u.layout == .Oplat {
-		inst(&s.caps, .Capability, CAP_PSB_ADDR)
-	}
+	inst(&s.caps, .Capability, CAP_PSB_ADDR)
 	s.glsl = new_id(&s)
 	inst_str(&s.imports, .Ext_Inst_Import, {s.glsl}, "GLSL.std.450")
 
@@ -407,15 +397,13 @@ emit_spirv :: proc(u: ^Unit, c: ^Checked) -> []u32 {
 	for f in c.funcs {
 		s.func_ids[f] = new_id(&s)
 	}
-	_ = s.u
 	for f in c.funcs {
 		emit_function(&s, f)
 	}
 	entry := s.func_ids[c.entry]
 
 	header := make([dynamic]u32)
-	addr_model := u32(ADDR_MODEL_PSB64) if u.layout == .Oplat else u32(0)
-	inst(&header, .Memory_Model, addr_model, 1) // PhysicalStorageBuffer64 or Logical, GLSL450
+	inst(&header, .Memory_Model, ADDR_MODEL_PSB64, 1) // PhysicalStorageBuffer64, GLSL450
 	ep := make([dynamic]u32, context.temp_allocator)
 	stage := STAGE_RULES[u.stage]
 	append(&ep, stage.execution_model, entry)
@@ -430,8 +418,7 @@ emit_spirv :: proc(u: ^Unit, c: ^Checked) -> []u32 {
 	}
 
 	out := make([dynamic]u32)
-	version := u32(0x00010600) if u.layout == .Oplat else u32(0x00010000)
-	append(&out, 0x07230203, version, 0, s.next_id, 0)
+	append(&out, 0x07230203, 0x00010600, 0, s.next_id, 0) // SPIR-V 1.6
 	append(&out, ..s.caps[:])
 	append(&out, ..s.imports[:])
 	append(&out, ..header[:])
@@ -803,55 +790,6 @@ workgroup_size_const :: proc(s: ^Spv) -> u32 {
 // ---- module interface ------------------------------------------------------------------
 
 @(private)
-Block_Member :: struct {
-	name:   string,
-	type:   Type,
-	offset: int,
-}
-
-// The uniform rows come first in Input.
-BUILTIN_MEMBER_COUNT :: int(Input.Channel_Time) + 1
-
-// The block's first members: every uniform input, in offset order.
-@(private)
-builtin_members :: proc() -> (out: [BUILTIN_MEMBER_COUNT]Block_Member) {
-	i := 0
-	for in_ in UNIFORM_INPUTS {
-		out[i] = {INPUTS[in_].name, INPUTS[in_].type, INPUTS[in_].offset}
-		i += 1
-	}
-	return
-}
-
-@(private)
-builtin_member_index :: proc(offset: int) -> u32 {
-	for m, i in builtin_members() {
-		if m.offset == offset {
-			return u32(i)
-		}
-	}
-	return 0
-}
-
-// The type a uniform member has in the block: bools become uints and
-// arrays get their std140 stride.
-@(private)
-block_member_type :: proc(s: ^Spv, t: Type) -> u32 {
-	st := t
-	if st.base == .Bool {
-		st.base = .Uint
-	}
-	if st.array > 0 {
-		elem := type_id(s, elem_type(st))
-		id := new_id(s)
-		inst(&s.globals, .Type_Array, id, elem, const_u32(s, u32(st.array)))
-		inst(&s.annotations, .Decorate, id, DEC_ARRAY_STRIDE, u32(std140_array_stride(st)))
-		return id
-	}
-	return type_id(s, st)
-}
-
-@(private)
 declare_interface :: proc(s: ^Spv) {
 	c := s.checked
 	for row in c.interface {
@@ -894,40 +832,8 @@ declare_interface :: proc(s: ^Spv) {
 			name(s, v, sym.name)
 			append(&s.header, v)
 			s.sym_ids[row.sym] = v
-		case .Uniform_Block:
-			declare_uniform_block(s, row)
 		case .Push_Block:
 			declare_push_block(s)
-		case .Channel:
-			v := new_id(s)
-			inst(&s.globals, .Variable, ptr_type(s, SC_UNIFORM_CONSTANT, type_id(s, sym_type(s.u, row.sym))), v, SC_UNIFORM_CONSTANT)
-			inst(&s.annotations, .Decorate, v, DEC_DESCRIPTOR_SET, u32(row.set))
-			inst(&s.annotations, .Decorate, v, DEC_BINDING, u32(row.binding))
-			name(s, v, s.u.syms[row.sym].name)
-			s.sym_ids[row.sym] = v
-		case .Storage_Image:
-			t := sym_type(s.u, row.sym)
-			v := new_id(s)
-			inst(&s.globals, .Variable, ptr_type(s, SC_UNIFORM_CONSTANT, storage_image_type(s, t)), v, SC_UNIFORM_CONSTANT)
-			inst(&s.annotations, .Decorate, v, DEC_DESCRIPTOR_SET, u32(row.set))
-			inst(&s.annotations, .Decorate, v, DEC_BINDING, u32(row.binding))
-			if image_readonly(t) {
-				inst(&s.annotations, .Decorate, v, DEC_NON_WRITABLE)
-			}
-			if image_writeonly(t) {
-				inst(&s.annotations, .Decorate, v, DEC_NON_READABLE)
-			}
-			name(s, v, s.u.syms[row.sym].name)
-			s.sym_ids[row.sym] = v
-		case .Buffer:
-			v := new_id(s)
-			bd := s.u.buffer_decls[c.buffer_decls[s.u.syms[row.sym].index]]
-			bt := buffer_type(s) if bd.readonly else (wo_buffer_type(s) if bd.writeonly else rw_buffer_type(s))
-			inst(&s.globals, .Variable, ptr_type(s, SC_UNIFORM, bt), v, SC_UNIFORM)
-			inst(&s.annotations, .Decorate, v, DEC_DESCRIPTOR_SET, u32(row.set))
-			inst(&s.annotations, .Decorate, v, DEC_BINDING, u32(row.binding))
-			name(s, v, s.u.syms[row.sym].name)
-			s.sym_ids[row.sym] = v
 		}
 	}
 
@@ -937,9 +843,7 @@ declare_interface :: proc(s: ^Spv) {
 		v := new_id(s)
 		inst(&s.globals, .Variable, ptr_type(s, SC_PRIVATE, t), v, SC_PRIVATE, const_null(s, t))
 		name(s, v, s.u.syms[g].name)
-		if s.u.layout == .Oplat {
-			append(&s.header, v)
-		}
+		append(&s.header, v)
 		s.sym_ids[g] = v
 	}
 	for sh in c.shared_vars {
@@ -947,64 +851,9 @@ declare_interface :: proc(s: ^Spv) {
 		v := new_id(s)
 		inst(&s.globals, .Variable, ptr_type(s, SC_WORKGROUP, t), v, SC_WORKGROUP)
 		name(s, v, s.u.syms[sh].name)
-		if s.u.layout == .Oplat {
-			append(&s.header, v)
-		}
+		append(&s.header, v)
 		s.sym_ids[sh] = v
 	}
-}
-
-// A storage buffer as words: `struct { uint words[]; }`, read-only, in
-// SPIR-V 1.0's form (BufferBlock in the Uniform class). Loads build the
-// elements from words at their std430 offsets (buffer_value).
-@(private)
-buffer_type :: proc(s: ^Spv) -> u32 {
-	if s.buffer_type != 0 {
-		return s.buffer_type
-	}
-	words := new_id(s)
-	inst(&s.globals, .Type_Runtime_Array, words, type_id(s, T_UINT))
-	inst(&s.annotations, .Decorate, words, DEC_ARRAY_STRIDE, 4)
-	s.buffer_type = new_id(s)
-	inst(&s.globals, .Type_Struct, s.buffer_type, words)
-	inst(&s.annotations, .Decorate, s.buffer_type, DEC_BUFFER_BLOCK)
-	inst(&s.annotations, .Member_Decorate, s.buffer_type, 0, DEC_OFFSET, 0)
-	inst(&s.annotations, .Member_Decorate, s.buffer_type, 0, DEC_NON_WRITABLE)
-	name(s, s.buffer_type, "Oksl_Words")
-	return s.buffer_type
-}
-
-@(private)
-rw_buffer_type :: proc(s: ^Spv) -> u32 {
-	if s.rw_buffer_type != 0 {
-		return s.rw_buffer_type
-	}
-	words := new_id(s)
-	inst(&s.globals, .Type_Runtime_Array, words, type_id(s, T_UINT))
-	inst(&s.annotations, .Decorate, words, DEC_ARRAY_STRIDE, 4)
-	s.rw_buffer_type = new_id(s)
-	inst(&s.globals, .Type_Struct, s.rw_buffer_type, words)
-	inst(&s.annotations, .Decorate, s.rw_buffer_type, DEC_BUFFER_BLOCK)
-	inst(&s.annotations, .Member_Decorate, s.rw_buffer_type, 0, DEC_OFFSET, 0)
-	name(s, s.rw_buffer_type, "Oksl_Words_RW")
-	return s.rw_buffer_type
-}
-
-@(private)
-wo_buffer_type :: proc(s: ^Spv) -> u32 {
-	if s.wo_buffer_type != 0 {
-		return s.wo_buffer_type
-	}
-	words := new_id(s)
-	inst(&s.globals, .Type_Runtime_Array, words, type_id(s, T_UINT))
-	inst(&s.annotations, .Decorate, words, DEC_ARRAY_STRIDE, 4)
-	s.wo_buffer_type = new_id(s)
-	inst(&s.globals, .Type_Struct, s.wo_buffer_type, words)
-	inst(&s.annotations, .Decorate, s.wo_buffer_type, DEC_BUFFER_BLOCK)
-	inst(&s.annotations, .Member_Decorate, s.wo_buffer_type, 0, DEC_OFFSET, 0)
-	inst(&s.annotations, .Member_Decorate, s.wo_buffer_type, 0, DEC_NON_READABLE)
-	name(s, s.wo_buffer_type, "Oksl_Words_WO")
-	return s.wo_buffer_type
 }
 
 // A typed PhysicalStorageBuffer block: `struct { T w[]; }`, Block +
@@ -1040,160 +889,6 @@ psb_block_type :: proc(s: ^Spv, elem_t: Type, readonly := true, writeonly := fal
 	name(s, blk, fmt.tprintf("Oksl_Psb_%s_%d", tag, len(s.psb_types)))
 	s.psb_types[key] = blk
 	return blk
-}
-
-// The value of type `t` at `word` words past word `base` of buffer `v`:
-// scalars and vectors from their words, fixed arrays, and structs from their
-// fields at `buf_field_offset` (`std430` under Sdl_Gpu, Odin under Oplat).
-@(private)
-buffer_value :: proc(s: ^Spv, v: u32, t: Type, base: u32, word: int, sc := u32(SC_UNIFORM), aligned := u32(0)) -> u32 {
-	u := s.u
-	if t.array > 0 {
-		et := elem_type(t)
-		step := buf_stride(u, et) / 4
-		parts := make([dynamic]u32, context.temp_allocator)
-		for i in 0 ..< int(t.array) {
-			append(&parts, buffer_value(s, v, et, base, word + i * step, sc, aligned))
-		}
-		return construct(s, type_id(s, t), ..parts[:])
-	}
-	if t.base == .Struct {
-		parts := make([dynamic]u32, context.temp_allocator)
-		for f, i in struct_fields(u, t.strukt) {
-			ft := ty(u, f.type)
-			off := buf_field_offset(u, t.strukt, i32(i))
-			append(&parts, buffer_value(s, v, ft, base, word + off / 4, sc, aligned))
-		}
-		return construct(s, type_id(s, t), ..parts[:])
-	}
-	if is_matrix(t) {
-		ct := column_type(t)
-		step := odin_matrix_stride(t) / 4
-		cols: [4]u32
-		for c in 0 ..< int(t.cols) {
-			cols[c] = buffer_value(s, v, ct, base, word + c * step, sc, aligned)
-		}
-		return construct(s, type_id(s, t), ..cols[:t.cols])
-	}
-	if is_handle(t) {
-		return buffer_value(s, v, T_UINT, base, word, sc, aligned)
-	}
-	t_uint := type_id(s, T_UINT)
-	comps: [4]u32
-	for i in 0 ..< int(t.rows) {
-		w := base if word + i == 0 else binop_raw(s, .I_Add, t_uint, base, const_u32(s, u32(word + i)))
-		ptr := new_id(s)
-		inst(&s.body, .Access_Chain, ptr_type(s, sc, t_uint), ptr, v, const_u32(s, 0), w)
-		comps[i] = new_id(s)
-		if aligned != 0 {
-			inst(&s.body, .Load, t_uint, comps[i], ptr, MEM_ALIGNED, aligned)
-		} else {
-			inst(&s.body, .Load, t_uint, comps[i], ptr)
-		}
-		if t.base != .Uint {
-			comps[i] = unop(s, .Bitcast, type_id(s, scalar_of(t)), comps[i])
-		}
-	}
-	if t.rows == 1 {
-		return comps[0]
-	}
-	return construct(s, type_id(s, t), ..comps[:t.rows])
-}
-
-// Writes value `val` of type `t` to `word` words past word `base` of buffer `v`.
-@(private)
-buffer_store :: proc(s: ^Spv, v: u32, t: Type, base: u32, word: int, val: u32, sc := u32(SC_UNIFORM), aligned := u32(0)) {
-	u := s.u
-	if t.array > 0 {
-		et := elem_type(t)
-		et_id := type_id(s, et)
-		step := buf_stride(u, et) / 4
-		for i in 0 ..< int(t.array) {
-			fv := extract(s, et_id, val, u32(i))
-			buffer_store(s, v, et, base, word + i * step, fv, sc, aligned)
-		}
-		return
-	}
-	if t.base == .Struct {
-		for f, i in struct_fields(u, t.strukt) {
-			ft := ty(u, f.type)
-			off := buf_field_offset(u, t.strukt, i32(i))
-			fv := extract(s, type_id(s, ft), val, u32(i))
-			buffer_store(s, v, ft, base, word + off / 4, fv, sc, aligned)
-		}
-		return
-	}
-	if is_matrix(t) {
-		ct := column_type(t)
-		ct_id := type_id(s, ct)
-		step := odin_matrix_stride(t) / 4
-		for c in 0 ..< int(t.cols) {
-			fv := extract(s, ct_id, val, u32(c))
-			buffer_store(s, v, ct, base, word + c * step, fv, sc, aligned)
-		}
-		return
-	}
-	t_uint := type_id(s, T_UINT)
-	st := type_id(s, scalar_of(t))
-	for i in 0 ..< int(t.rows) {
-		comp := val if t.rows == 1 else extract(s, st, val, u32(i))
-		if t.base != .Uint {
-			comp = unop(s, .Bitcast, t_uint, comp)
-		}
-		w := base if word + i == 0 else binop_raw(s, .I_Add, t_uint, base, const_u32(s, u32(word + i)))
-		ptr := new_id(s)
-		inst(&s.body, .Access_Chain, ptr_type(s, sc, t_uint), ptr, v, const_u32(s, 0), w)
-		if aligned != 0 {
-			inst(&s.body, .Store, ptr, comp, MEM_ALIGNED, aligned)
-		} else {
-			inst(&s.body, .Store, ptr, comp)
-		}
-	}
-}
-
-// The uniform block: the inputs' members, then the user uniforms.
-@(private)
-declare_uniform_block :: proc(s: ^Spv, row: Interface_Var) {
-	c := s.checked
-	members := make([dynamic]Block_Member, context.temp_allocator)
-	if c.header {
-		for m in builtin_members() {
-			append(&members, m)
-		}
-	}
-	first_user := len(members)
-	for id in c.uniforms {
-		sym := s.u.syms[id]
-		append(&members, Block_Member{sym.name, ty(s.u, sym.type), sym.index})
-	}
-	member_types := make([dynamic]u32)
-	for m in members {
-		append(&member_types, block_member_type(s, m.type))
-	}
-	s.member_types = member_types[:]
-	s.block_type = new_id(s)
-	words := make([dynamic]u32, context.temp_allocator)
-	append(&words, s.block_type)
-	append(&words, ..member_types[:])
-	inst_words(&s.globals, .Type_Struct, words[:])
-	inst(&s.annotations, .Decorate, s.block_type, DEC_BLOCK)
-	name(s, s.block_type, "Oksl_Uniforms")
-	for m, i in members {
-		inst(&s.annotations, .Member_Decorate, s.block_type, u32(i), DEC_OFFSET, u32(m.offset))
-		if is_matrix(elem_type(m.type)) {
-			inst(&s.annotations, .Member_Decorate, s.block_type, u32(i), DEC_COL_MAJOR)
-			inst(&s.annotations, .Member_Decorate, s.block_type, u32(i), DEC_MATRIX_STRIDE, 16)
-		}
-		inst_str(&s.debug, .Member_Name, {s.block_type, u32(i)}, m.name)
-	}
-	for id, i in c.uniforms {
-		s.members[id] = u32(first_user + i)
-	}
-	s.block_var = new_id(s)
-	inst(&s.globals, .Variable, ptr_type(s, SC_UNIFORM, s.block_type), s.block_var, SC_UNIFORM)
-	inst(&s.annotations, .Decorate, s.block_var, DEC_DESCRIPTOR_SET, u32(row.set))
-	inst(&s.annotations, .Decorate, s.block_var, DEC_BINDING, u32(row.binding))
-	name(s, s.block_var, "u")
 }
 
 // Decorated SPIR-V type for a push block member or nested aggregate under Odin
@@ -1353,12 +1048,10 @@ emit_function :: proc(s: ^Spv, fid: Func_Id) {
 	for p in ps {
 		pt := ty(u, p.type)
 		switch {
-		case is_handle(pt) || (pt.base == .Image && u.layout == .Oplat):
+		case is_handle(pt) || pt.base == .Image:
 			append(&param_types, type_id(s, T_UINT))
-		case pt.base == .Sampler && u.layout == .Oplat:
+		case pt.base == .Sampler:
 			append(&param_types, type_id(s, vec_type(.Uint, 2)))
-		case pt.base == .Sampler || pt.base == .Image:
-			append(&param_types, ptr_type(s, SC_UNIFORM_CONSTANT, type_id(s, pt)))
 		case p.qual != .In:
 			append(&param_types, ptr_type(s, SC_FUNCTION, type_id(s, pt)))
 		case:
@@ -1372,15 +1065,6 @@ emit_function :: proc(s: ^Spv, fid: Func_Id) {
 	for &pid, i in param_ids {
 		pid = new_id(s)
 		inst(&header, .Function_Parameter, param_types[i], pid)
-		pt := ty(u, ps[i].type)
-		if pt.base == .Image && u.layout != .Oplat {
-			if image_readonly(pt) {
-				inst(&s.annotations, .Decorate, pid, DEC_NON_WRITABLE)
-			}
-			if image_writeonly(pt) {
-				inst(&s.annotations, .Decorate, pid, DEC_NON_READABLE)
-			}
-		}
 	}
 	first := new_id(s)
 	s.cur_block = first

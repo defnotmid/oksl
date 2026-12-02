@@ -97,7 +97,7 @@ main :: proc() {
 		}
 	}
 
-	m, errs, ok := oksl.compile(SHADER_SRC, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	m, errs, ok := oksl.compile(SHADER_SRC, {profile = .Glsl, stage = .Vertex})
 	if !ok {
 		fmt.eprintfln("compile failed: %s", oksl.format_errors(errs, context.temp_allocator))
 		os.exit(1)
@@ -158,7 +158,7 @@ main :: proc() {
 
 	run_pass :: proc(p: ^oksl.Program, uniforms: []u8, spans: []oksl.Gpu_Span, pos: [][4]f32, varyings: []f32, scratch: ^oksl.Scratch) {
 		for done := 0; done < VERT_TOTAL; done += VERT_BATCH {
-			oksl.run_vertex(p, uniforms, nil, VERT_BATCH, pos, varyings, scratch, {spans = spans})
+			oksl.run_vertex(p, uniforms, VERT_BATCH, pos, varyings, scratch, {spans = spans})
 		}
 	}
 
@@ -175,10 +175,10 @@ main :: proc() {
 	var_i := make([]f32, VERT_BATCH * m.program.varying_floats)
 	defer delete(var_i)
 
-	oksl.run_vertex(&m.program, uniforms, nil, VERT_BATCH, pos, varyings, &scratch, {spans = spans[:]})
+	oksl.run_vertex(&m.program, uniforms, VERT_BATCH, pos, varyings, &scratch, {spans = spans[:]})
 	sb, si := m.program.jit_body, m.program.jit_init
 	m.program.jit_body, m.program.jit_init = nil, nil
-	oksl.run_vertex(&m.program, uniforms, nil, VERT_BATCH, pos_i, var_i, &scratch, {spans = spans[:]})
+	oksl.run_vertex(&m.program, uniforms, VERT_BATCH, pos_i, var_i, &scratch, {spans = spans[:]})
 	m.program.jit_body, m.program.jit_init = sb, si
 
 	for i in 0 ..< VERT_BATCH {

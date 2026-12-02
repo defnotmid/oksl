@@ -222,16 +222,6 @@ jit_x64_init :: proc "contextless" () -> bool {
 @(private) OFF_CI_FN512 :: i32(offset_of(Chan_Img, fn512))
 
 @(private)
-Bound_Tex_Stub :: struct {
-	bound_patch: int,
-	ret_off:     int,
-	stub_off:    int,
-	stub_end:    int,
-	pc:          i32,
-	comp_mask:   u8,
-}
-
-@(private)
 Load_Buf_Stub :: struct {
 	unif_patch: int,
 	big_patch:  int,
@@ -246,17 +236,14 @@ Load_Buf_Stub :: struct {
 Jit_Arch_Emitter :: struct {
 	// Slots holding a constant that isn't NaN (Program.consts; nothing
 	// else writes them).
-	num_const:        []bool,
-	helper_ymm_calls: [dynamic]int,
-	unif_oob_calls:   [dynamic]int,
-	big_buf_calls:    [dynamic]int,
-	bound_tex:        [dynamic]Bound_Tex_Stub,
-	load_bufs:        [dynamic]Load_Buf_Stub,
-	helper_ymm_off:   int,
-	unif_oob_off:     int,
-	big_buf_off:      int,
-	fma:              bool, // FMA3 for the bound channels' exact products
-	f16c:             bool, // F16C for fetch_one's halves
+	num_const:      []bool,
+	unif_oob_calls: [dynamic]int,
+	big_buf_calls:  [dynamic]int,
+	load_bufs:      [dynamic]Load_Buf_Stub,
+	unif_oob_off:   int,
+	big_buf_off:    int,
+	fma:            bool, // FMA3 for the bound channels' exact products
+	f16c:           bool, // F16C for fetch_one's halves
 }
 
 @(private)
@@ -265,10 +252,8 @@ jit_arch_init :: proc(e: ^Jit_Emitter, p: ^Program, num_slots: int, fma, f16c: b
 	for c in p.consts {
 		e.num_const[c[0]] = (c[1] & 0x7fff_ffff) <= 0x7f80_0000
 	}
-	e.helper_ymm_calls = make([dynamic]int, 0, 8, heap)
 	e.unif_oob_calls = make([dynamic]int, 0, 8, heap)
 	e.big_buf_calls = make([dynamic]int, 0, 8, heap)
-	e.bound_tex = make([dynamic]Bound_Tex_Stub, 0, 8, heap)
 	e.load_bufs = make([dynamic]Load_Buf_Stub, 0, 8, heap)
 	e.fma = fma && jit_fma_ready
 	e.f16c = f16c && jit_f16c_ready
@@ -276,12 +261,9 @@ jit_arch_init :: proc(e: ^Jit_Emitter, p: ^Program, num_slots: int, fma, f16c: b
 
 @(private)
 jit_arch_reset :: proc(e: ^Jit_Emitter) {
-	clear(&e.helper_ymm_calls)
 	clear(&e.unif_oob_calls)
 	clear(&e.big_buf_calls)
-	clear(&e.bound_tex)
 	clear(&e.load_bufs)
-	e.helper_ymm_off = 0
 	e.unif_oob_off = 0
 	e.big_buf_off = 0
 }
@@ -289,10 +271,8 @@ jit_arch_reset :: proc(e: ^Jit_Emitter) {
 @(private)
 jit_arch_destroy :: proc(e: ^Jit_Emitter, heap: runtime.Allocator) {
 	delete(e.num_const, heap)
-	delete(e.helper_ymm_calls)
 	delete(e.unif_oob_calls)
 	delete(e.big_buf_calls)
-	delete(e.bound_tex)
 	delete(e.load_bufs)
 }
 
@@ -2098,30 +2078,6 @@ emit_helper_call :: proc(buf: ^[dynamic]u8, fn: Jit_Help_Fn, in_ptr: ^Instr) {
 	emit_bytes(buf, 0xFF, 0xD0)       // call rax
 }
 
-// Internal SysV-bridging subroutine for cold unbound texture callbacks when
-// 3+ `ymm8..15` registers hold live basic-block values:
-//   in:  rbp = ^Jit_Ctx, rsi = ^Instr, r13d = exec, rax = Jit_Help_Fn
-//   out: preserves rbp, rbx, r12..r14 and ymm8..15.
-@(private)
-emit_helper_ymm_sub :: proc(buf: ^[dynamic]u8) {
-	// Entry rsp % 16 == 8 (after `call`); 264 + 8 = 272 == 0 (mod 16) before `call rax`.
-	emit_bytes(buf, 0x48, 0x81, 0xEC) // sub rsp, 264
-	emit_u32(buf, 264)
-	for i in 0 ..< 8 {
-		emit_vex_rm(buf, 1, 0, 1, 0, 0x11, u8(8 + i), 0, GPR_RSP, i32(i * 32))
-	}
-	emit_bytes(buf, 0xC5, 0xF8, 0x77) // vzeroupper
-	emit_bytes(buf, 0x48, 0x89, 0xEF) // mov rdi, rbp
-	emit_bytes(buf, 0x44, 0x89, 0xEA) // mov edx, r13d
-	emit_bytes(buf, 0xFF, 0xD0)       // call rax
-	for i in 0 ..< 8 {
-		emit_vex_rm(buf, 1, 0, 1, 0, 0x10, u8(8 + i), 0, GPR_RSP, i32(i * 32))
-	}
-	emit_bytes(buf, 0x48, 0x81, 0xC4) // add rsp, 264
-	emit_u32(buf, 264)
-	emit_b(buf, 0xC3) // ret
-}
-
 // Internal AVX2 subroutine for cold uniform Load_Buf edge cases (n in 2..4,
 // straddling Jit_Buf.len or wrapping u32(max)):
 //   in:  rax = u64(u32(w0)), rcx = Jit_Buf.len, rsi = Jit_Buf.ptr, edx = n (2..4)
@@ -2534,7 +2490,6 @@ finish_fused_cmp :: #force_inline proc(e: ^Jit_Emitter, cond: i32, pc_mc: int, i
 jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) {
 	entry_exec_end := jit_plan_fn(e, p, code, is_init)
 	n_code := len(code)
-	rw := e.rw[:n_code]
 	pc_off := e.pc_off[:n_code + 1]
 
 	// Prologue: 5 callee-saved GPRs (40 B + 8 B ret addr = 48 B -> 16-byte aligned rsp).
@@ -3775,7 +3730,7 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 						vmovaps_rr(&e.buf, 2, yb)
 					}
 				} else {
-					// The lod in memory, for the stub's paths that read it.
+					// The lod in memory, for the paths that read it.
 					for &cs, idx in e.cache {
 						if cs.slot == b && cs.dirty {
 							vmovaps_store(&e.buf, b, u8(8 + idx))
@@ -3784,7 +3739,7 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 					}
 				}
 				if in_.n == 3 {
-					// A sampler2DArray's layer coordinate in memory, for the stub.
+					// A sampler2DArray's layer coordinate in memory.
 					for &cs, idx in e.cache {
 						if cs.slot == a + 2 && cs.dirty {
 							vmovaps_store(&e.buf, a + 2, u8(8 + idx))
@@ -3793,79 +3748,98 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 					}
 				}
 			}
-			chan_disp := i32(in_.k) * size_of(Chan_Img) - JIT_CHAN_BYTES
-			emit_bytes(&e.buf, 0x48, 0x8B) // mov rsi, [rbx + chan_disp + OFF_CHAN_PTR]
-			emit_modrm_mem(&e.buf, GPR_RSI, GPR_RBX, chan_disp + OFF_CHAN_PTR)
-			emit_bytes(&e.buf, 0x48, 0x85, 0xF6) // test rsi, rsi
-			emit_bytes(&e.buf, 0x0F, 0x85)       // jnz bound_tex
-			bound_patch := len(e.buf)
-			emit_i32(&e.buf, 0)
-
-			// Unbound callback path: flush any dirty cached input slots to [rbx]
-			// and save/restore only the ymm8..15 registers still live after `pc`.
-			for cs, idx in e.cache {
-				if cs.slot < 0 || !cs.dirty {
-					continue
-				}
-				for r in rw[pc].reads {
-					if cs.slot >= r.start && cs.slot < r.start + r.n {
-						vmovaps_store(&e.buf, cs.slot, u8(8 + idx))
-						break
-					}
-				}
-			}
-			save_regs: [8]u8
-			n_save := 0
-			for &cs, idx in e.cache {
+			// Drop cache entries overwritten by `dst..dst+3` or dead after this pc;
+			// bound subroutines preserve ymm8..15 so live values stay cached.
+			for &cs in e.cache {
 				if cs.slot < 0 {
 					continue
 				}
 				if (cs.slot >= dst && cs.slot < dst + 4) || cs.last_use <= e.pc {
 					cs = {slot = -1, last_use = -1, dirty = false, stamp = 0}
+				}
+			}
+			if comp_mask != 0 {
+				chan_disp := i32(in_.k) * size_of(Chan_Img) - JIT_CHAN_BYTES
+				emit_bytes(&e.buf, 0x48, 0x8B) // mov rsi, [rbx + chan_disp + OFF_CHAN_PTR]
+				emit_modrm_mem(&e.buf, GPR_RSI, GPR_RBX, chan_disp + OFF_CHAN_PTR)
+				emit_bytes(&e.buf, 0x48, 0x8D) // lea rdi, [rbx + chan_disp]
+				emit_modrm_mem(&e.buf, GPR_RDI, GPR_RBX, chan_disp)
+				if in_.op == .Texel_Fetch && in_.n == 3 {
+					// A sampler2DArray's: its layer p.z, outside [0, n_layers) as a
+					// level outside the levels (all ones).
+					vmovaps_load(&e.buf, 3, in_.a + 2)
+					vpbroadcastd_mem(&e.buf, 5, GPR_RDI, OFF_CI_NLAYERS)
+					vop_d_tab(&e.buf, 0xFA, 5, 5, OFF_TAB_ONE_U)
+					vop38_d(&e.buf, 0x3B, 6, 3, 5) // vpminud
+					vop_d(&e.buf, 0x76, 6, 6, 3)   // in range
+					vop_d(&e.buf, 0x76, 7, 7, 7)
+					vop_d(&e.buf, 0xEF, 6, 6, 7)
+					vop_d(&e.buf, 0xEB, 2, 2, 6)
+					emit_b(&e.buf, 0xBA) // mov edx, live components | flip y << 8
+					emit_u32(&e.buf, u32(comp_mask) | u32(in_.d & 1) << 8)
+					x_call(&e.buf, &e.fetch_calls)
+				} else if in_.op == .Texel_Fetch {
+					// A 2D image's: one level inline (rsi = its texels).
+					emit_chan_fetch_one(&e.buf, &e.fetch_calls, comp_mask, (in_.d & 1) != 0, e.f16c)
 				} else {
-					save_regs[n_save] = u8(8 + idx)
-					n_save += 1
+					// F32, one level, Nearest, both axes clamped: inline (rsi = its texels).
+					x_cmp_b(&e.buf, GPR_RDI, OFF_CI_NEAR_ROUTE, 0)
+					general := x_jump(&e.buf, JCC_JNE)
+					l0 := chan_disp + OFF_CI_LEVELS
+					if e.fma {
+						emit_chan_nearest_xy_fma(&e.buf, GPR_RBX, chan_disp)
+					} else {
+						emit_chan_nearest_xy(&e.buf, GPR_RBX, l0)
+					}
+					vpbroadcastd_mem(&e.buf, 6, GPR_RBX, l0 + OFF_LV_PITCH)
+					vop38_d(&e.buf, 0x40, 1, 1, 6)
+					vop_d(&e.buf, 0xFE, 4, 1, 0)
+					emit_bytes(&e.buf, 0x0F, 0xB6) // movzx ecx, byte [rbx + shift]
+					emit_modrm_mem(&e.buf, GPR_RCX, GPR_RBX, chan_disp + OFF_CI_SHIFT)
+					x_bcast_gpr(&e.buf, 6, GPR_RCX)
+					vop38_d(&e.buf, 0x47, 4, 4, 6)
+					emit_vex_rm(&e.buf, 1, 0, 1, 0, 0x28, 5, 0, GPR_R14, OFF_TAB_ALL1)
+					emit_chan_gather_rgba(&e.buf, GPR_RBX, chan_disp, 4, 5, comp_mask)
+					sampled := x_jump(&e.buf, 0)
+					x_land(&e.buf, general)
+					if in_.op == .Texture_Bias {
+						// With levels, the bias plus the level the quad's derivatives pick.
+						emit_b(&e.buf, 0x83) // cmp dword [rdi + n_levels], 1
+						emit_modrm_mem(&e.buf, 7, GPR_RDI, OFF_CI_NLEV)
+						emit_b(&e.buf, 1)
+						one := x_jump(&e.buf, JCC_JBE)
+						emit_chan_quad_levels(&e.buf, in_.b)
+						x_land(&e.buf, one)
+					} else {
+						vmovaps_load(&e.buf, 2, in_.b) // the lod (in memory: flushed above)
+					}
+					if in_.n == 3 {
+						// A sampler2DArray's layer: clamp(round_even(r), 0,
+						// layers - 1), NaN as 0 (bound_layer).
+						vmovaps_load(&e.buf, 3, in_.a + 2)
+						vroundps(&e.buf, 3, 3, 0x08)
+						vzero(&e.buf, 4)
+						vop_ps(&e.buf, 0x5F, 3, 3, 4)
+						vbroadcastss_mem(&e.buf, 4, GPR_RDI, OFF_CI_LTOP)
+						vop_ps(&e.buf, 0x5D, 3, 3, 4)
+						x_ps2dq_t(&e.buf, 3, 3)
+					}
+					emit_b(&e.buf, 0xBA) // mov edx, live components
+					emit_u32(&e.buf, u32(comp_mask))
+					x_cmp_b(&e.buf, GPR_RDI, OFF_CI_LIN_ROUTE, 0)
+					not_lin := x_jump(&e.buf, JCC_JNE)
+					x_call(&e.buf, &e.bilinear_calls)
+					lin_done := x_jump(&e.buf, 0)
+					x_land(&e.buf, not_lin)
+					x_call(&e.buf, &e.sample_calls)
+					x_land(&e.buf, lin_done)
+					x_land(&e.buf, sampled)
 				}
-			}
-			fn := jit_help_texel_fetch if in_.op == .Texel_Fetch else jit_help_texture
-			if p.stage == .Compute {
-				// No quads: the callback runs for the running lanes only, as in
-				// the interpreter (the helpers call it for ctx.lanes, which
-				// nothing else reads after the prologue in compute).
-				emit_bytes(&e.buf, 0x44, 0x88) // mov byte [rbp + lanes], r13b
-				emit_modrm_mem(&e.buf, GPR_R13, GPR_RBP, OFF_CTX_LANES)
-			}
-			if n_save == 0 {
-				emit_helper_call(&e.buf, fn, &code[pc])
-			} else if n_save <= 2 {
-				frame := u8(n_save * 32)
-				emit_bytes(&e.buf, 0x48, 0x83, 0xEC, frame)
-				for i in 0 ..< n_save {
-					emit_vex_rm(&e.buf, 1, 0, 1, 0, 0x11, save_regs[i], 0, GPR_RSP, i32(i * 32))
+				for i in 0 ..< i32(4) {
+					if (comp_mask & (u8(1) << uint(i))) != 0 {
+						vmovaps_store(&e.buf, in_.dst + i, u8(i))
+					}
 				}
-				emit_helper_call(&e.buf, fn, &code[pc])
-				for i in 0 ..< n_save {
-					emit_vex_rm(&e.buf, 1, 0, 1, 0, 0x10, save_regs[i], 0, GPR_RSP, i32(i * 32))
-				}
-				emit_bytes(&e.buf, 0x48, 0x83, 0xC4, frame)
-			} else {
-				emit_bytes(&e.buf, 0x48, 0xBE) // movabs rsi, &code[pc]
-				emit_u64(&e.buf, u64(uintptr(&code[pc])))
-				emit_bytes(&e.buf, 0x48, 0xB8) // movabs rax, fn
-				emit_u64(&e.buf, u64(uintptr(rawptr(fn))))
-				emit_b(&e.buf, 0xE8) // call helper_ymm_sub
-				append(&e.helper_ymm_calls, len(e.buf))
-				emit_i32(&e.buf, 0)
-			}
-			if comp_mask == 0 {
-				patch_i32(e.buf[:], bound_patch, i32(len(e.buf) - (bound_patch + 4)))
-			} else {
-				append(&e.bound_tex, Bound_Tex_Stub {
-					bound_patch = bound_patch,
-					ret_off     = len(e.buf),
-					pc          = i32(pc),
-					comp_mask   = comp_mask,
-				})
 			}
 
 		case .Texture_Size:
@@ -4153,95 +4127,6 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 		rel := i32(epilogue_off - (ep + 4))
 		patch_i32(e.buf[:], ep, rel)
 	}
-	for &stub in e.bound_tex {
-		stub.stub_off = len(e.buf)
-		patch_i32(e.buf[:], stub.bound_patch, i32(len(e.buf) - (stub.bound_patch + 4)))
-		in_ := code[stub.pc]
-		chan_disp := i32(in_.k) * size_of(Chan_Img) - JIT_CHAN_BYTES
-		emit_bytes(&e.buf, 0x48, 0x8D) // lea rdi, [rbx + chan_disp]
-		emit_modrm_mem(&e.buf, GPR_RDI, GPR_RBX, chan_disp)
-		if in_.op == .Texel_Fetch && in_.n == 3 {
-			// A sampler2DArray's: its layer p.z, outside [0, n_layers) as a
-			// level outside the levels (all ones).
-			vmovaps_load(&e.buf, 3, in_.a + 2)
-			vpbroadcastd_mem(&e.buf, 5, GPR_RDI, OFF_CI_NLAYERS)
-			vop_d_tab(&e.buf, 0xFA, 5, 5, OFF_TAB_ONE_U)
-			vop38_d(&e.buf, 0x3B, 6, 3, 5) // vpminud
-			vop_d(&e.buf, 0x76, 6, 6, 3)   // in range
-			vop_d(&e.buf, 0x76, 7, 7, 7)
-			vop_d(&e.buf, 0xEF, 6, 6, 7)
-			vop_d(&e.buf, 0xEB, 2, 2, 6)
-			emit_b(&e.buf, 0xBA) // mov edx, live components | flip y << 8
-			emit_u32(&e.buf, u32(stub.comp_mask) | u32(in_.d & 1) << 8)
-			x_call(&e.buf, &e.fetch_calls)
-		} else if in_.op == .Texel_Fetch {
-			// A 2D image's: one level inline (rsi = its texels).
-			emit_chan_fetch_one(&e.buf, &e.fetch_calls, stub.comp_mask, (in_.d & 1) != 0, e.f16c)
-		} else {
-			// F32, one level, Nearest, both axes clamped: inline (rsi = its texels).
-			x_cmp_b(&e.buf, GPR_RDI, OFF_CI_NEAR_ROUTE, 0)
-			general := x_jump(&e.buf, JCC_JNE)
-			l0 := chan_disp + OFF_CI_LEVELS
-			if e.fma {
-				emit_chan_nearest_xy_fma(&e.buf, GPR_RBX, chan_disp)
-			} else {
-				emit_chan_nearest_xy(&e.buf, GPR_RBX, l0)
-			}
-			vpbroadcastd_mem(&e.buf, 6, GPR_RBX, l0 + OFF_LV_PITCH)
-			vop38_d(&e.buf, 0x40, 1, 1, 6)
-			vop_d(&e.buf, 0xFE, 4, 1, 0)
-			emit_bytes(&e.buf, 0x0F, 0xB6) // movzx ecx, byte [rbx + shift]
-			emit_modrm_mem(&e.buf, GPR_RCX, GPR_RBX, chan_disp + OFF_CI_SHIFT)
-			x_bcast_gpr(&e.buf, 6, GPR_RCX)
-			vop38_d(&e.buf, 0x47, 4, 4, 6)
-			emit_vex_rm(&e.buf, 1, 0, 1, 0, 0x28, 5, 0, GPR_R14, OFF_TAB_ALL1)
-			emit_chan_gather_rgba(&e.buf, GPR_RBX, chan_disp, 4, 5, stub.comp_mask)
-			sampled := x_jump(&e.buf, 0)
-			x_land(&e.buf, general)
-			if in_.op == .Texture_Bias {
-				// With levels, the bias plus the level the quad's derivatives pick.
-				emit_b(&e.buf, 0x83) // cmp dword [rdi + n_levels], 1
-				emit_modrm_mem(&e.buf, 7, GPR_RDI, OFF_CI_NLEV)
-				emit_b(&e.buf, 1)
-				one := x_jump(&e.buf, JCC_JBE)
-				emit_chan_quad_levels(&e.buf, in_.b)
-				x_land(&e.buf, one)
-			} else {
-				vmovaps_load(&e.buf, 2, in_.b) // the lod (in memory: the main site flushed it)
-			}
-			if in_.n == 3 {
-				// A sampler2DArray's layer: clamp(round_even(r), 0,
-				// layers - 1), NaN as 0 (bound_layer).
-				vmovaps_load(&e.buf, 3, in_.a + 2)
-				vroundps(&e.buf, 3, 3, 0x08)
-				vzero(&e.buf, 4)
-				vop_ps(&e.buf, 0x5F, 3, 3, 4)
-				vbroadcastss_mem(&e.buf, 4, GPR_RDI, OFF_CI_LTOP)
-				vop_ps(&e.buf, 0x5D, 3, 3, 4)
-				x_ps2dq_t(&e.buf, 3, 3)
-			}
-			emit_b(&e.buf, 0xBA) // mov edx, live components
-			emit_u32(&e.buf, u32(stub.comp_mask))
-			x_cmp_b(&e.buf, GPR_RDI, OFF_CI_LIN_ROUTE, 0)
-			not_lin := x_jump(&e.buf, JCC_JNE)
-			x_call(&e.buf, &e.bilinear_calls)
-			lin_done := x_jump(&e.buf, 0)
-			x_land(&e.buf, not_lin)
-			x_call(&e.buf, &e.sample_calls)
-			x_land(&e.buf, lin_done)
-			x_land(&e.buf, sampled)
-		}
-		for i in 0 ..< i32(4) {
-			if (stub.comp_mask & (u8(1) << uint(i))) != 0 {
-				vmovaps_store(&e.buf, in_.dst + i, u8(i))
-			}
-		}
-		emit_b(&e.buf, 0xE9) // jmp ret_off
-		ret_patch := len(e.buf)
-		emit_i32(&e.buf, 0)
-		patch_i32(e.buf[:], ret_patch, i32(stub.ret_off - (ret_patch + 4)))
-		stub.stub_end = len(e.buf)
-	}
 	for &stub in e.load_bufs {
 		stub.stub_off = len(e.buf)
 		patch_i32(e.buf[:], stub.unif_patch, i32(len(e.buf) - (stub.unif_patch + 4)))
@@ -4315,14 +4200,6 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 		emit_chan_decode_sub(&e.buf)
 		for cp in e.decode_calls {
 			patch_i32(e.buf[:], cp, i32(e.chan_decode_off - (cp + 4)))
-		}
-	}
-	if len(e.helper_ymm_calls) > 0 {
-		helper_ymm_off := len(e.buf)
-		e.helper_ymm_off = helper_ymm_off
-		emit_helper_ymm_sub(&e.buf)
-		for cp in e.helper_ymm_calls {
-			patch_i32(e.buf[:], cp, i32(helper_ymm_off - (cp + 4)))
 		}
 	}
 	if len(e.unif_oob_calls) > 0 {

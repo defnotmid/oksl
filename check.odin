@@ -7,9 +7,9 @@ import "core:strings"
 // Semantic analysis: resolves names and overloads, types every expression,
 // adds implicit conversions, lowers sampling (SkSL's `child.eval`, GLSL's
 // texture family) onto one explicit-lod sample and `saturate` onto clamp,
-// lays out the uniform block, finds or synthesizes the entry point and
-// rejects recursion. Where the profiles differ it consults PROFILE_RULES
-// and the features they leave (dialect.odin).
+// lays out push blocks / fixed-rule uniform records, finds or synthesizes
+// the entry point and rejects recursion. Where the profiles differ it
+// consults PROFILE_RULES and the features they leave (dialect.odin).
 
 Checked :: struct {
 	// Reached functions, callees before callers; the last is the stage's
@@ -17,7 +17,7 @@ Checked :: struct {
 	funcs:         []Func_Id,
 	entry:         Func_Id,
 	// What the entry reads and writes: stage inputs and outputs, then the
-	// resources.
+	// push block resource row.
 	interface:     []Interface_Var,
 	// Private globals in declaration order (their decls hold initializers).
 	globals:       []Sym_Id,
@@ -26,30 +26,18 @@ Checked :: struct {
 	inputs_used:   Inputs,
 	// The sampler symbol bound to each channel the shader uses.
 	channels:      [SAMPLER_COUNT]Sym_Id,
-	// Storage buffers and images in SDL_GPU binding order (readonly first,
-	// then read-write / writeonly), and each buffer's declaration.
-	buffers:        []Sym_Id,
-	buffer_decls:   []Buffer_Decl_Id,
-	images:         []Sym_Id,
-	num_ro_buffers: int,
-	num_ro_images:  int,
-	local_size:     [3]u32,
-	// Options.num_work_groups_uniform: gl_NumWorkGroups' uniform (0 when
-	// unused or off).
-	num_groups_uniform: Sym_Id,
-	// (1 + taps) environments of block_stride bytes: `uniforms` holds the
-	// first's, then each tap's copies (stage.odin).
+	local_size:    [3]u32,
+	// Size of the fixed-rule Odin uniform record (or push block) in bytes.
 	block_size:     int,
-	block_stride:   int,
-	taps:           int,
-	// The block starts with the inputs (PROFILE_RULES' header).
+	// The record starts with the inputs (PROFILE_RULES' header).
 	header:         bool,
 	// Floats in the varyings' record (Interface_Var.offset).
 	varying_floats: int,
-	push:           Push_Checked,
+	push:                Push_Checked,
 	// Static (tex, smp) handle pairs / fixed-rule channels resolved for VM & backends.
-	oplat_channels:     []Oplat_Channel,
-	oplat_handle_exprs: map[Expr_Id]Oplat_Handle_Ref,
+	oplat_channels:      []Oplat_Channel,
+	oplat_handle_exprs:  map[Expr_Id]Oplat_Handle_Ref,
+	channel_res_indices: []Channel_Res_Index,
 }
 
 Oplat_Channel :: struct {
@@ -73,6 +61,13 @@ Push_Checked :: struct {
 }
 
 @(private)
+Channel_Res_Index :: struct {
+	expr:   Expr_Id,
+	ch_sym: Sym_Id,
+	pos:    Pos,
+}
+
+@(private)
 is_prelude_src :: proc "contextless" (src: Source) -> bool {
 	return src == .Prelude || src == .Vertex_Prelude || src == .Fragment_Prelude
 }
@@ -92,19 +87,17 @@ Checker :: struct {
 	uniforms:        [dynamic]Sym_Id,
 	// The symbol of each input (declared up front, or bound by a uniform
 	// declaration), and the ones the shader uses.
-	input_syms:      [Input]Sym_Id,
-	inputs_used:     Inputs,
-	channels:        [SAMPLER_COUNT]Sym_Id,
-	buffers:         [dynamic]Sym_Id,
-	buffer_decls:    [dynamic]Buffer_Decl_Id,
-	images:          [dynamic]Sym_Id,
-	num_ro_buffers:  int,
-	num_ro_images:   int,
-	local_size:      [3]u32,
-	local_size_seen: [3]bool,
-	has_workgroup:   bool,
-	workgroup_bad:   bool,
-	// Channels the source names as iChannelN (GLSL keeps them for those).
+	input_syms:          [Input]Sym_Id,
+	declared_inputs:     Inputs,
+	inputs_used:         Inputs,
+	channels:            [SAMPLER_COUNT]Sym_Id,
+	declared_samplers:   [dynamic]Sym_Id,
+	channel_res_indices: [dynamic]Channel_Res_Index,
+	local_size:          [3]u32,
+	local_size_seen:     [3]bool,
+	has_workgroup:       bool,
+	workgroup_bad:       bool,
+	// Channels the source names as iChannelN in reachable code (GLSL keeps them for those).
 	named_channels:  bit_set[0 ..< SAMPLER_COUNT],
 	frag_coord:      Sym_Id,
 	gl_frag_coord:   Sym_Id,
@@ -133,7 +126,7 @@ Checker :: struct {
 	// Set while checking a synthesized entry, which writes gl_FragCoord or
 	// sk_FragCoord.
 	entry_writes:  bool,
-	// Layout.Oplat push block tracking.
+	// Push block tracking.
 	has_push_top:       bool,
 	push:               Push_Checked,
 	push_sym:           Sym_Id,
@@ -144,21 +137,23 @@ Checker :: struct {
 check :: proc(u: ^Unit) -> (out: Checked, ok: bool) {
 	context.allocator = u.allocator
 	c := Checker {
-		u                  = u,
-		rules              = &PROFILE_RULES[u.profile],
-		struct_index       = make(map[string]i32),
-		scopes             = make([dynamic]map[string]Sym_Id),
-		pending            = make(map[string][dynamic]Func_Decl_Id),
-		resolved_decls     = make([]i32, len(u.func_decls)),
-		by_name            = make(map[string][dynamic]Func_Id),
-		globals            = make([dynamic]Sym_Id),
-		shared_vars        = make([dynamic]Sym_Id),
-		uniforms           = make([dynamic]Sym_Id),
-		push_fields        = make([dynamic]Sym_Id),
-		oplat_handle_exprs = make(map[Expr_Id]Oplat_Handle_Ref),
-		local_size         = {1, 1, 1},
-		next_offset        = OFFSET_USER if PROFILE_RULES[u.profile].header else 0,
-		push               = {record_struct = -1},
+		u                   = u,
+		rules               = &PROFILE_RULES[u.profile],
+		struct_index        = make(map[string]i32),
+		scopes              = make([dynamic]map[string]Sym_Id),
+		pending             = make(map[string][dynamic]Func_Decl_Id),
+		resolved_decls      = make([]i32, len(u.func_decls)),
+		by_name             = make(map[string][dynamic]Func_Id),
+		globals             = make([dynamic]Sym_Id),
+		shared_vars         = make([dynamic]Sym_Id),
+		uniforms            = make([dynamic]Sym_Id),
+		declared_samplers   = make([dynamic]Sym_Id),
+		channel_res_indices = make([dynamic]Channel_Res_Index),
+		push_fields         = make([dynamic]Sym_Id),
+		oplat_handle_exprs  = make(map[Expr_Id]Oplat_Handle_Ref),
+		local_size          = {1, 1, 1},
+		next_offset         = OFFSET_USER if PROFILE_RULES[u.profile].header else 0,
+		push                = {record_struct = -1},
 	}
 	error_count := len(u.errors)
 	push_scope(&c)
@@ -200,95 +195,90 @@ check :: proc(u: ^Unit) -> (out: Checked, ok: bool) {
 	if u.stage == .Compute && !c.has_workgroup && len(u.errors) == error_count {
 		add_error(&c, {line = 1, col = 1}, .Missing_Local_Size)
 	}
-	if u.stage == .Compute && (len(c.buffers) > 0 || c.push.present) {
+	if u.stage == .Compute && c.push.present {
 		for e in u.exprs {
 			if e.kind == .Buffer_Load && e.value == 0 {
 				sym := u.syms[e.sym]
-				wo := sym.writeonly if sym.storage == .Push_Ptr else u.buffer_decls[c.buffer_decls[sym.index]].writeonly
-				if wo {
+				if sym.writeonly {
 					add_error(&c, e.pos, .Write_Only, sym.name)
 				}
 			}
 		}
 	}
-	if u.stage == .Compute {
-		infer_image_param_formats(&c)
-		order_compute_resources(&c)
-	}
 
-	// The adapters check like user code, so they come before the tables
-	// are copied out.
-	main: Func_Id
+	user_entry: Func_Id
 	switch c.rules.entry {
 	case .Main:
-		main = find_main(&c)
+		user_entry = find_main(&c)
 	case .Main_Image:
-		main = shadertoy_entry(&c)
+		user_entry = find_main_image(&c)
 	case .Void_Main:
-		main = void_main(&c)
+		user_entry = void_main(&c)
 	}
-	// Every use is known once the source is checked (the entry adds none).
-	if !c.rules.header {
-		layout_used_uniforms(&c)
-	}
-	if u.layout == .Oplat {
-		if c.has_push_top {
-			for id in c.uniforms {
-				add_error(&c, u.syms[id].pos, .Push_Mixed_Decl, u.syms[id].name, a = "uniform")
+	if user_entry != 0 && len(u.errors) == error_count {
+		// Recompute usage from only reachable functions and global initializers
+		// so unreachable code cannot shape uniforms, channels, varyings or builtins.
+		reached := order_functions(&c, user_entry)
+		if len(u.errors) == error_count {
+			collect_reachable_usage(&c, reached[:])
+			assign_declared_samplers(&c)
+			if u.stage == .Compute {
+				infer_image_param_formats(&c, reached[:])
 			}
-		} else {
-			has_channels := false
-			for ch in c.channels {
-				if ch != 0 {
-					has_channels = true
-					break
+			main := user_entry
+			if c.rules.entry == .Main_Image {
+				main = shadertoy_synthesize_main(&c, user_entry)
+				if main != 0 {
+					if u.funcs[user_entry].writes_state {
+						u.funcs[main].writes_state = true
+					}
+					append(&reached, main)
 				}
 			}
-			if c.rules.header || len(c.uniforms) > 0 || has_channels {
-				layout_oplat_fixed_rule(&c)
+			if !c.rules.header {
+				layout_used_uniforms(&c)
+			}
+			if c.has_push_top {
+				for id in c.uniforms {
+					add_error(&c, u.syms[id].pos, .Push_Mixed_Decl, u.syms[id].name, a = "uniform")
+				}
+			} else {
+				has_channels := false
+				for ch in c.channels {
+					if ch != 0 {
+						has_channels = true
+						break
+					}
+				}
+				if c.rules.header || len(c.uniforms) > 0 || has_channels {
+					layout_oplat_fixed_rule(&c)
+				}
+			}
+			if main != 0 && len(u.errors) == error_count {
+				out.entry, out.interface = stage_entry(&c, main)
+				if len(u.errors) == error_count && out.entry != 0 {
+					append(&reached, out.entry)
+					out.funcs = reached[:]
+					out.oplat_channels = collect_oplat_channels(&c, out.entry)
+				}
 			}
 		}
-	}
-	if main != 0 && len(u.errors) == error_count {
-		// What main and the globals' initializers reach, callees first: the
-		// taps copy it (when it is sound), the entry comes last.
-		reached := order_functions(&c, main)
-		out.entry, out.interface = stage_entry(&c, main, &reached if len(u.errors) == error_count else nil)
-		if len(u.errors) == error_count && out.entry != 0 {
-			append(&reached, out.entry)
-			out.funcs = reached[:]
-			if u.layout == .Oplat {
-				out.oplat_channels = collect_oplat_channels(&c, out.entry)
-			}
-		}
+	} else if !c.has_push_top {
+		assign_declared_samplers(&c)
 	}
 	out.globals = c.globals[:]
 	out.shared_vars = c.shared_vars[:]
 	out.uniforms = c.uniforms[:]
 	out.inputs_used = c.inputs_used
 	out.channels = c.channels
-	out.buffers = c.buffers[:]
-	out.buffer_decls = c.buffer_decls[:]
-	out.images = c.images[:]
-	out.num_ro_buffers = c.num_ro_buffers
-	out.num_ro_images = c.num_ro_images
 	out.local_size = c.local_size
-	if c.u.num_groups_uniform {
-		out.num_groups_uniform = c.gl_num_groups
-	}
-	if c.push.fixed_rule {
-		out.block_stride = c.next_offset
-		out.block_size = c.next_offset
-	} else {
-		out.block_stride = round_up(c.next_offset, 16)
-		out.taps = len(u.taps)
-		out.block_size = out.block_stride * (1 + out.taps)
-	}
+	out.block_size = c.next_offset
 	out.header = c.rules.header
 	out.varying_floats = c.varying_floats
 	out.push = c.push
 	out.push.fields = c.push_fields[:]
 	out.oplat_handle_exprs = c.oplat_handle_exprs
+	out.channel_res_indices = c.channel_res_indices[:]
 	return out, len(u.errors) == error_count
 }
 
@@ -324,28 +314,17 @@ add_error :: proc(ck: ^Checker, pos: Pos, code: Error_Code, name := "", a := "",
 }
 
 // Declares the dialect's inputs (GLSL: Shadertoy's) in the global scope.
-// They count as used once referenced. Channels the source names keep
-// their slot; a `uniform sampler2D` takes a free one.
+// They count as used once referenced in reachable code. Channels the source
+// names keep their slot; a `uniform sampler2D` takes a free one afterwards.
 @(private)
 declare_inputs :: proc(c: ^Checker) {
 	u := c.u
 	for in_ in c.rules.inputs {
 		info := INPUTS[in_]
-		s := Symbol{name = info.name, type = intern(u, info.type), index = input_offset(in_, u.layout), is_const = true}
+		s := Symbol{name = info.name, type = intern(u, info.type), index = info.offset, is_const = true}
 		s.storage = .Channel if in_ in CHANNEL_INPUTS else .Builtin_Uniform
 		c.input_syms[in_] = add_sym(c, s)
 		declare(c, c.input_syms[in_])
-	}
-	if c.rules.inputs & CHANNEL_INPUTS == {} {
-		return
-	}
-	for e in u.exprs {
-		if e.kind != .Ident || len(e.name) != len("iChannel0") || !strings.has_prefix(e.name, "iChannel") {
-			continue
-		}
-		if n := int(e.name[len(e.name) - 1]) - '0'; n >= 0 && n < CHANNEL_COUNT {
-			c.named_channels += {n}
-		}
 	}
 }
 
@@ -355,12 +334,17 @@ use_input :: proc(c: ^Checker, s: Sym_Id) {
 	sym := c.u.syms[s]
 	#partial switch sym.storage {
 	case .Builtin_Uniform:
-		if in_, ok := input_at_offset(sym.index, c.u.layout); ok {
+		if in_, ok := input_at_offset(sym.index); ok {
 			c.inputs_used += {in_}
 		}
 	case .Channel:
-		c.channels[sym.index] = s
-		c.inputs_used += {Input(int(Input.Channel0) + sym.index)}
+		if sym.index >= 0 {
+			c.channels[sym.index] = s
+			c.inputs_used += {Input(int(Input.Channel0) + sym.index)}
+		}
+		if sym.decl == 0 && sym.index >= 0 && sym.index < CHANNEL_COUNT {
+			c.named_channels += {sym.index}
+		}
 	}
 }
 
@@ -522,14 +506,7 @@ builtin_symbol :: proc(c: ^Checker, name: string) -> Sym_Id {
 			return 0
 		}
 		if c.gl_num_groups == 0 {
-			if c.u.num_groups_uniform {
-				// A uniform of the block on the GPU (laid out with the used
-				// ones); the CPU reads it from run_compute's groups.
-				c.gl_num_groups = add_sym(c, Symbol{name = NUM_GROUPS_SYM, type = intern(c.u, vec_type(.Uint, 3)), storage = .Uniform, is_const = true, index = -1})
-				append(&c.uniforms, c.gl_num_groups)
-			} else {
-				c.gl_num_groups = add_sym(c, Symbol{name = name, type = intern(c.u, vec_type(.Uint, 3)), storage = .Stage_In, is_const = true})
-			}
+			c.gl_num_groups = add_sym(c, Symbol{name = name, type = intern(c.u, vec_type(.Uint, 3)), storage = .Stage_In, is_const = true})
 		}
 		return c.gl_num_groups
 	case "gl_LocalInvocationIndex":
@@ -552,7 +529,7 @@ builtin_symbol :: proc(c: ^Checker, name: string) -> Sym_Id {
 		in_ := Input.Channel_Resolution
 		if c.input_syms[in_] == 0 {
 			info := INPUTS[in_]
-			c.input_syms[in_] = add_sym(c, Symbol{name = name, type = intern(c.u, info.type), storage = .Builtin_Uniform, index = input_offset(in_, c.u.layout), is_const = true})
+			c.input_syms[in_] = add_sym(c, Symbol{name = name, type = intern(c.u, info.type), storage = .Builtin_Uniform, index = info.offset, is_const = true})
 		}
 		c.inputs_used += {in_}
 		return c.input_syms[in_]
@@ -572,7 +549,7 @@ resolve_type :: proc(c: ^Checker, spec_id: Spec_Id, array_size: Expr_Id = 0, uns
 	}
 	spec := u.specs[spec_id]
 	t: Type
-	if bt, is_builtin := builtin_type(spec.name, u.dialect, u.layout == .Oplat && u.profile == .Glsl); is_builtin {
+	if bt, is_builtin := builtin_type(spec.name, u.dialect, u.profile == .Glsl); is_builtin {
 		t = bt
 	} else if idx, is_struct := c.struct_index[spec.name]; is_struct {
 		t = Type{base = .Struct, strukt = idx}
@@ -615,7 +592,7 @@ declare_struct :: proc(c: ^Checker, sd_id: Struct_Decl_Id) {
 	for i in sd.fields.start ..< sd.fields.start + sd.fields.count {
 		f := u.vars[i]
 		ft := resolve_type(c, f.spec, f.array_size)
-		if ft.base == .Sampler || ft.base == .Image || (is_handle(elem_type(ft)) && (u.layout != .Oplat || ft.array < 0)) {
+		if ft.base == .Sampler || ft.base == .Image || (is_handle(elem_type(ft)) && ft.array < 0) {
 			a := image_base_name(ft) if ft.base == .Image else tn(c, ft)
 			add_error(c, f.pos, .Struct_Sampler, a = a)
 		}
@@ -649,58 +626,15 @@ check_init :: proc(c: ^Checker, v: Var_Id, t: ^Type) {
 	}
 }
 
-// A storage buffer block (parse_buffer_block): one runtime-sized array of
-// buffer elements, std430 (readonly outside compute). The symbol is the
-// instance, or the member without one; accesses are Buffer_Loads.
+// GLSL `buffer` blocks are rejected under the oplat layout.
 @(private)
 declare_buffer :: proc(c: ^Checker, b: Buffer_Decl_Id) {
-	u := c.u
-	bd := u.buffer_decls[b]
-	if u.layout == .Oplat {
-		if c.has_push_top {
-			add_error(c, bd.pos, .Push_Mixed_Decl, bd.block, a = "buffer")
-		} else {
-			add_error(c, bd.pos, .Oplat_Unsupported_Resource, a = "buffer")
-		}
-		return
+	bd := c.u.buffer_decls[b]
+	if c.has_push_top {
+		add_error(c, bd.pos, .Push_Mixed_Decl, bd.block, a = "buffer")
+	} else {
+		add_error(c, bd.pos, .Oplat_Unsupported_Resource, a = "buffer")
 	}
-	v := Var_Id(bd.members.start)
-	if bd.members.count != 1 || !u.vars[v].unsized {
-		add_error(c, bd.pos, .Buffer_Member, bd.block)
-		return
-	}
-	d := u.vars[v]
-	t := resolve_type(c, d.spec, 0, false)
-	if is_error(t) {
-		return
-	}
-	switch {
-	case bd.readonly && bd.writeonly:
-		add_error(c, bd.pos, .Readonly_Writeonly, bd.block)
-		return
-	case !bd.readonly && .Writable_Buffers not_in u.features:
-		add_error(c, d.pos, .Buffer_Writable, bd.block)
-		return
-	case bd.packing != "" && bd.packing != "std430":
-		add_error(c, d.pos, .Buffer_Layout, bd.block, a = bd.packing)
-		return
-	case bd.bad_layout:
-		return
-	}
-	if _, _, ok := std430(u, t); !ok {
-		add_error(c, d.pos, .Buffer_Element, a = tn(c, t))
-		return
-	}
-	if len(c.buffers) >= 256 {
-		add_error(c, bd.pos, .Too_Many_Channels, a = "storage buffer", n = 256)
-		return
-	}
-	name := bd.instance if bd.instance != "" else d.name
-	id := add_sym(c, Symbol{name = name, pos = d.pos, type = intern(u, t), storage = .Buffer, is_const = bd.readonly, index = len(c.buffers), decl = v})
-	append(&c.buffers, id)
-	append(&c.buffer_decls, b)
-	u.vars[v].sym = id
-	declare(c, id)
 }
 
 // Validates a push field type recursively for Odin layout compatibility (no
@@ -805,15 +739,11 @@ validate_pointer_pointee :: proc(c: ^Checker, pos: Pos, field_name: string, t: T
 	return false
 }
 
-// `push Name { fields } inst;` (Layout.Oplat, GLSL profile).
+// `push Name { fields } inst;` (GLSL profile).
 @(private)
 declare_push :: proc(c: ^Checker, id: Push_Decl_Id) {
 	u := c.u
 	pd := u.push_decls[id]
-	if u.layout != .Oplat {
-		add_error(c, pd.pos, .Push_Layout, pd.name)
-		return
-	}
 	if u.profile != .Glsl {
 		add_error(c, pd.pos, .Push_Profile, pd.name)
 		return
@@ -1178,69 +1108,15 @@ validate_image_type :: proc(c: ^Checker, pos: Pos, name: string, t: ^Type, forma
 		add_error(c, pos, .Image_Format_Mismatch, a = IMAGE_FORMAT_NAMES[format], b = image_base_name(t^), c = want_img)
 		return false
 	}
-	if u.layout == .Oplat && format != .Rgba8 && format != .Rgba16f {
+	if format != .Rgba8 && format != .Rgba16f {
 		add_error(c, pos, .Oplat_Image_Format, name, a = IMAGE_FORMAT_NAMES[format])
-		return false
-	}
-	if u.layout != .Oplat && !readonly && !writeonly && (format == .Rgba8 || format == .Rgba16f || format == .Rgba32f) {
-		add_error(c, pos, .Image_RW_Format, name, a = IMAGE_FORMAT_NAMES[format])
 		return false
 	}
 	t^ = with_image_qual(t^, format, readonly, writeonly)
 	return true
 }
 
-// Orders storage buffers and storage images as SDL_GPU binds them: readonly
-// first (in declaration order), then read-write / writeonly (in declaration
-// order), updating each symbol's index to match.
-@(private)
-order_compute_resources :: proc(c: ^Checker) {
-	u := c.u
-	if len(c.buffers) > 0 {
-		bufs := make([dynamic]Sym_Id, 0, len(c.buffers))
-		decls := make([dynamic]Buffer_Decl_Id, 0, len(c.buffer_decls))
-		for b, i in c.buffers {
-			bd := c.buffer_decls[i]
-			if u.buffer_decls[bd].readonly {
-				append(&bufs, b)
-				append(&decls, bd)
-			}
-		}
-		c.num_ro_buffers = len(bufs)
-		for b, i in c.buffers {
-			bd := c.buffer_decls[i]
-			if !u.buffer_decls[bd].readonly {
-				append(&bufs, b)
-				append(&decls, bd)
-			}
-		}
-		for b, i in bufs {
-			u.syms[b].index = i
-		}
-		c.buffers = bufs
-		c.buffer_decls = decls
-	}
-	if len(c.images) > 0 {
-		imgs := make([dynamic]Sym_Id, 0, len(c.images))
-		for im in c.images {
-			if image_readonly(sym_type(u, im)) {
-				append(&imgs, im)
-			}
-		}
-		c.num_ro_images = len(imgs)
-		for im in c.images {
-			if !image_readonly(sym_type(u, im)) {
-				append(&imgs, im)
-			}
-		}
-		for im, i in imgs {
-			u.syms[im].index = i
-		}
-		c.images = imgs
-	}
-}
-
-// The buffer or oplat push pointer `id` reads when indexed (`words` or `inst.words`), or 0.
+// The oplat push pointer `id` reads when indexed (`words` or `inst.words`), or 0.
 @(private)
 buffer_ref :: proc(c: ^Checker, id: Expr_Id) -> Sym_Id {
 	u := c.u
@@ -1266,14 +1142,7 @@ buffer_ref :: proc(c: ^Checker, id: Expr_Id) -> Sym_Id {
 	if u.syms[s].storage == .Push_Ptr && member == "" && c.push.instance == "" {
 		return s
 	}
-	if u.syms[s].storage != .Buffer {
-		return 0
-	}
-	instance := u.buffer_decls[c.buffer_decls[u.syms[s].index]].instance
-	if (member == "") != (instance == "") || (member != "" && member != u.vars[u.syms[s].decl].name) {
-		return 0
-	}
-	return s
+	return 0
 }
 
 @(private)
@@ -1326,19 +1195,15 @@ declare_global :: proc(c: ^Checker, v: Var_Id) {
 			add_error(c, d.pos, .Handle_Struct_Copy, a = tn(c, t))
 			return
 		}
-		if u.layout == .Oplat {
-			if c.has_push_top {
-				if t.base == .Sampler || t.base == .Image || !is_prelude_src(d.pos.src) {
-					what := "sampler" if t.base == .Sampler else ("image" if t.base == .Image else "uniform")
-					add_error(c, d.pos, .Push_Mixed_Decl, d.name, a = what)
-					return
-				}
-			} else {
-				if t.base == .Image {
-					add_error(c, d.pos, .Oplat_Unsupported_Resource, a = "image")
-					return
-				}
+		if c.has_push_top {
+			if t.base == .Sampler || t.base == .Image || !is_prelude_src(d.pos.src) {
+				what := "sampler" if t.base == .Sampler else ("image" if t.base == .Image else "uniform")
+				add_error(c, d.pos, .Push_Mixed_Decl, d.name, a = what)
+				return
 			}
+		} else if t.base == .Image {
+			add_error(c, d.pos, .Oplat_Unsupported_Resource, a = "image")
+			return
 		}
 		if d.init != 0 {
 			add_error(c, d.pos, .Uniform_Initializer)
@@ -1365,44 +1230,13 @@ declare_global :: proc(c: ^Checker, v: Var_Id) {
 				add_error(c, d.pos, .Header_Sampler_Array, a = tn(c, t), b = tn(c, T_SAMPLER))
 				return
 			}
-			// Samplers and children take channel slots in declaration order,
-			// after the iChannelN the source names: the inputs' rows hold
-			// a header's channel sizes, so it has CHANNEL_COUNT.
-			count := CHANNEL_COUNT if c.rules.header else SAMPLER_COUNT
-			slot := -1
-			for ch in 0 ..< count {
-				if c.channels[ch] == 0 && ch not_in c.named_channels {
-					slot = ch
-					break
-				}
-			}
-			if slot < 0 {
-				add_error(c, d.pos, .Too_Many_Channels, a = tn(c, T_SAMPLER), n = i64(count))
-				return
-			}
+			// Channel slot assignment waits until reachable named iChannelN
+			// slots are known (`assign_declared_samplers`).
 			s.type = intern(u, t)
 			s.storage = .Channel
-			s.index = slot
+			s.index = -1
 			id := add_sym(c, s)
-			c.channels[slot] = id
-			u.vars[v].sym = id
-			declare(c, id)
-			return
-		}
-		if t.base == .Image {
-			if !validate_image_type(c, d.pos, d.name, &t, d.format, d.readonly, d.writeonly, d.bad_layout) {
-				return
-			}
-			if len(c.images) >= IMAGE_COUNT {
-				add_error(c, d.pos, .Too_Many_Images, n = IMAGE_COUNT)
-				return
-			}
-			s.type = intern(u, t)
-			s.storage = .Storage_Image
-			s.is_const = true
-			s.index = len(c.images)
-			id := add_sym(c, s)
-			append(&c.images, id)
+			append(&c.declared_samplers, id)
 			u.vars[v].sym = id
 			declare(c, id)
 			return
@@ -1418,25 +1252,20 @@ declare_global :: proc(c: ^Checker, v: Var_Id) {
 			}
 			s.type = intern(u, t)
 			s.storage = .Builtin_Uniform
-			s.index = input_offset(in_, u.layout)
+			s.index = INPUTS[in_].offset
 			s.is_const = true
 			id := add_sym(c, s)
 			c.input_syms[in_] = id
+			c.declared_inputs += {in_}
 			c.inputs_used += {in_}
 			u.vars[v].sym = id
 			declare(c, id)
 			return
 		}
-		align, size := std140(t)
 		s.type = intern(u, t)
 		s.storage = .Uniform
-		// Without the inputs header, only used uniforms are laid out, once
-		// all are checked (check).
+		// Laid out by `layout_oplat_fixed_rule` once reachable uses are known.
 		s.index = -1
-		if c.rules.header {
-			s.index = round_up(c.next_offset, align)
-			c.next_offset = s.index + size
-		}
 		id := add_sym(c, s)
 		u.vars[v].sym = id
 		append(&c.uniforms, id)
@@ -1460,7 +1289,7 @@ declare_global :: proc(c: ^Checker, v: Var_Id) {
 		if .Storage_Images not_in u.features {
 			add_error(c, d.pos, missing_feature(u.profile, u.stage, .Storage_Images), bname)
 		} else {
-			add_error(c, d.pos, .Image_Not_Uniform if bname[0] == 'i' else .Sampler_Not_Uniform, a = bname)
+			add_error(c, d.pos, .Handle_Not_Push, d.name, a = bname)
 		}
 		return
 	}
@@ -1609,21 +1438,201 @@ resolve_func_decl :: proc(c: ^Checker, fd_id: Func_Decl_Id) -> Func_Id {
 	return f
 }
 
-// Propagates storage-image formats from call-site arguments to image parameters
-// across user calls, diagnosing conflicting formats passed to the same parameter.
+// Recomputes symbol/input/channel usage from only reachable functions and
+// top-level global initializers, pruning lazily-declared built-ins only used
+// in unreachable functions.
 @(private)
-infer_image_param_formats :: proc(c: ^Checker) {
+collect_reachable_usage :: proc(c: ^Checker, reached: []Func_Id) {
 	u := c.u
-	if len(c.images) == 0 && u.stage != .Compute {
+	bit_array.clear(&c.used)
+	c.inputs_used = c.declared_inputs
+	c.channels = {}
+	c.named_channels = {}
+
+	visit_expr :: proc(c: ^Checker, id: Expr_Id) {
+		if id == 0 {
+			return
+		}
+		u := c.u
+		e := u.exprs[id]
+		if e.sym != 0 {
+			bit_array.set(&c.used, int(e.sym))
+			use_input(c, e.sym)
+		}
+		visit_expr(c, e.a)
+		visit_expr(c, e.b)
+		visit_expr(c, e.c)
+		for a in list(u, e.args) {
+			visit_expr(c, Expr_Id(a))
+		}
+	}
+	visit_stmt :: proc(c: ^Checker, id: Stmt_Id) {
+		if id == 0 {
+			return
+		}
+		u := c.u
+		st := u.stmts[id]
+		for b in list(u, st.body) {
+			visit_stmt(c, Stmt_Id(b))
+		}
+		for d in list(u, st.decls) {
+			visit_expr(c, u.vars[d].init)
+		}
+		visit_expr(c, st.expr)
+		visit_stmt(c, st.init)
+		visit_expr(c, st.step)
+		visit_stmt(c, st.then_)
+		visit_stmt(c, st.else_)
+	}
+
+	for g in c.globals {
+		if u.syms[g].decl != 0 {
+			visit_expr(c, u.vars[u.syms[g].decl].init)
+		}
+	}
+	for f in reached {
+		visit_stmt(c, u.func_decls[u.funcs[f].decl].body)
+	}
+
+	drop_global :: proc(c: ^Checker, sym: Sym_Id) {
+		if sym == 0 {
+			return
+		}
+		kept := 0
+		for g in c.globals {
+			if g != sym {
+				c.globals[kept] = g
+				kept += 1
+			}
+		}
+		resize(&c.globals, kept)
+	}
+	if c.frag_coord != 0 && !bit_array.get(&c.used, int(c.frag_coord)) {
+		drop_global(c, c.frag_coord)
+		c.frag_coord = 0
+	}
+	if c.gl_frag_coord != 0 && !bit_array.get(&c.used, int(c.gl_frag_coord)) {
+		drop_global(c, c.gl_frag_coord)
+		c.gl_frag_coord = 0
+	}
+	builtins := [?]^Sym_Id {
+		&c.gl_position,
+		&c.gl_front_facing,
+		&c.gl_vertex_id,
+		&c.gl_instance_id,
+		&c.gl_sample_mask,
+		&c.gl_global_id,
+		&c.gl_local_id,
+		&c.gl_group_id,
+		&c.gl_num_groups,
+		&c.gl_local_index,
+	}
+	for bp in builtins {
+		if bp^ != 0 && !bit_array.get(&c.used, int(bp^)) {
+			bp^ = 0
+		}
+	}
+	if c.gl_group_size != 0 && !bit_array.get(&c.used, int(c.gl_group_size)) {
+		u.syms[c.gl_group_size].index = -1
+		c.gl_group_size = 0
+	}
+	if cr := c.input_syms[.Channel_Resolution]; cr != 0 && u.syms[cr].decl == 0 && u.syms[cr].name == "$channel_resolution" && !bit_array.get(&c.used, int(cr)) {
+		u.syms[cr].index = -1
+		c.input_syms[.Channel_Resolution] = 0
+	}
+}
+
+// Assigns channel slots to explicitly declared sampler/shader uniforms after
+// reachable named iChannelN slots have been reserved, and patches synthesized
+// `$channel_resolution[slot]` indices.
+@(private)
+assign_declared_samplers :: proc(c: ^Checker) {
+	u := c.u
+	count := CHANNEL_COUNT if c.rules.header else SAMPLER_COUNT
+	for id in c.declared_samplers {
+		slot := -1
+		for ch in 0 ..< count {
+			if c.channels[ch] == 0 && ch not_in c.named_channels {
+				slot = ch
+				break
+			}
+		}
+		if slot < 0 {
+			add_error(c, u.syms[id].pos, .Too_Many_Channels, a = tn(c, T_SAMPLER), n = i64(count))
+			continue
+		}
+		u.syms[id].index = slot
+		c.channels[slot] = id
+		if bit_array.get(&c.used, int(id)) {
+			c.inputs_used += {Input(int(Input.Channel0) + slot)}
+		}
+	}
+	for cr in c.channel_res_indices {
+		if cr.ch_sym != 0 && u.syms[cr.ch_sym].index >= 0 {
+			u.exprs[cr.expr].value = u64(u.syms[cr.ch_sym].index)
+		}
+	}
+}
+
+// Propagates storage-image formats from call-site arguments to image parameters
+// across user calls in reachable code, diagnosing conflicting formats passed to
+// the same parameter.
+@(private)
+infer_image_param_formats :: proc(c: ^Checker, reached: []Func_Id) {
+	u := c.u
+	if u.stage != .Compute {
 		return
 	}
+	call_exprs := make([dynamic]Expr_Id, context.temp_allocator)
+	ident_exprs := make([dynamic]Expr_Id, context.temp_allocator)
+	collect_expr :: proc(u: ^Unit, id: Expr_Id, calls, idents: ^[dynamic]Expr_Id) {
+		if id == 0 {
+			return
+		}
+		e := u.exprs[id]
+		if e.kind == .Call && e.call == .User && e.func != 0 {
+			append(calls, id)
+		} else if e.kind == .Ident && e.sym != 0 {
+			append(idents, id)
+		}
+		collect_expr(u, e.a, calls, idents)
+		collect_expr(u, e.b, calls, idents)
+		collect_expr(u, e.c, calls, idents)
+		for a in list(u, e.args) {
+			collect_expr(u, Expr_Id(a), calls, idents)
+		}
+	}
+	collect_stmt :: proc(u: ^Unit, id: Stmt_Id, calls, idents: ^[dynamic]Expr_Id) {
+		if id == 0 {
+			return
+		}
+		st := u.stmts[id]
+		for b in list(u, st.body) {
+			collect_stmt(u, Stmt_Id(b), calls, idents)
+		}
+		for d in list(u, st.decls) {
+			collect_expr(u, u.vars[d].init, calls, idents)
+		}
+		collect_expr(u, st.expr, calls, idents)
+		collect_stmt(u, st.init, calls, idents)
+		collect_expr(u, st.step, calls, idents)
+		collect_stmt(u, st.then_, calls, idents)
+		collect_stmt(u, st.else_, calls, idents)
+	}
+	for g in c.globals {
+		if u.syms[g].decl != 0 {
+			collect_expr(u, u.vars[u.syms[g].decl].init, &call_exprs, &ident_exprs)
+		}
+	}
+	for f in reached {
+		collect_stmt(u, u.func_decls[u.funcs[f].decl].body, &call_exprs, &ident_exprs)
+	}
+
 	reported := make(map[u32]bool, context.temp_allocator)
 	for {
 		changed := false
-		for e in u.exprs {
-			if e.kind != .Call || e.call != .User || e.func == 0 {
-				continue
-			}
+		for cid in call_exprs {
+			e := u.exprs[cid]
 			fn := u.funcs[e.func]
 			ps := fparams(u, e.func)
 			args := list(u, e.args)
@@ -1646,9 +1655,9 @@ infer_image_param_formats :: proc(c: ^Checker) {
 					p.type = nt
 					if p.sym != 0 {
 						u.syms[p.sym].type = nt
-						for &ex in u.exprs {
-							if ex.kind == .Ident && ex.sym == p.sym {
-								ex.type = nt
+						for eid in ident_exprs {
+							if u.exprs[eid].sym == p.sym {
+								u.exprs[eid].type = nt
 							}
 						}
 					}
@@ -1971,7 +1980,7 @@ check_local :: proc(c: ^Checker, v: Var_Id) {
 		if .Storage_Images not_in u.features {
 			add_error(c, d.pos, missing_feature(u.profile, u.stage, .Storage_Images), bname)
 		} else {
-			add_error(c, d.pos, .Image_Not_Uniform if bname[0] == 'i' else .Sampler_Not_Uniform, a = bname)
+			add_error(c, d.pos, .Handle_Not_Push, d.name, a = bname)
 		}
 		return
 	}
@@ -2300,12 +2309,6 @@ check_expr_inner :: proc(c: ^Checker, id: Expr_Id) -> Type {
 		}
 		if u.syms[s].storage == .Work_Group_Size && !c.has_workgroup {
 			add_error(c, e.pos, .Work_Group_Size_Before_Decl)
-			return T_ERROR
-		}
-		if u.syms[s].storage == .Buffer {
-			member := u.vars[u.syms[s].decl].name
-			instance := u.buffer_decls[c.buffer_decls[u.syms[s].index]].instance
-			add_error(c, e.pos, .Buffer_Use, fmt.tprintf("%s.%s", instance, member) if instance != "" else member)
 			return T_ERROR
 		}
 		if u.syms[s].storage == .Push_Ptr {
@@ -2800,7 +2803,7 @@ check_lvalue :: proc(c: ^Checker, id: Expr_Id) -> bool {
 		}
 		s := u.syms[e.sym]
 		switch s.storage {
-		case .Uniform, .Builtin_Uniform, .Channel, .Storage_Image, .Stage_In, .Buffer, .Push_Field, .Push_Block, .Push_Ptr, .Push_Texture, .Push_Sampler, .Push_Image:
+		case .Uniform, .Builtin_Uniform, .Channel, .Stage_In, .Push_Field, .Push_Block, .Push_Ptr, .Push_Texture, .Push_Sampler, .Push_Image:
 			add_error(c, e.pos, .Read_Only, s.name)
 			return false
 		case .Work_Group_Size:
@@ -2824,18 +2827,7 @@ check_lvalue :: proc(c: ^Checker, id: Expr_Id) -> bool {
 		return check_lvalue(c, e.a)
 	case .Buffer_Load:
 		sym := u.syms[e.sym]
-		if sym.storage == .Push_Ptr {
-			if sym.readonly {
-				add_error(c, e.pos, .Read_Only, sym.name)
-				return false
-			}
-			if c.cur_func != 0 {
-				u.funcs[c.cur_func].writes_state = true
-			}
-			return true
-		}
-		bd := u.buffer_decls[c.buffer_decls[sym.index]]
-		if bd.readonly {
+		if sym.readonly {
 			add_error(c, e.pos, .Read_Only, sym.name)
 			return false
 		}
@@ -2893,7 +2885,7 @@ check_call :: proc(c: ^Checker, id: Expr_Id) -> Type {
 			return check_texture(c, id)
 		}
 	case "textureProj":
-		if u.layout == .Oplat && u.dialect == .GLSL {
+		if u.dialect == .GLSL {
 			add_error(c, e.pos, .Unsupported_Texture_Call, e.name)
 			return T_ERROR
 		}
@@ -2902,7 +2894,7 @@ check_call :: proc(c: ^Checker, id: Expr_Id) -> Type {
 			return T_ERROR
 		}
 	case "textureGather", "textureGatherOffset", "textureGatherOffsets", "textureProjLod", "textureProjGrad", "textureProjOffset", "textureProjLodOffset", "textureProjGradOffset", "textureOffset", "textureLodOffset", "textureGradOffset", "texelFetchOffset", "textureQueryLod", "textureQueryLevels", "shadow2D", "shadow2DProj":
-		if u.layout == .Oplat && u.dialect == .GLSL {
+		if u.dialect == .GLSL {
 			add_error(c, e.pos, .Unsupported_Texture_Call, e.name)
 			return T_ERROR
 		}
@@ -3021,7 +3013,8 @@ check_eval :: proc(c: ^Checker, id: Expr_Id) -> Type {
 	res := Expr_Id(len(u.exprs))
 	append(&u.exprs, Expr{kind = .Ident, pos = e.pos, name = "$channel_resolution"})
 	index := Expr_Id(len(u.exprs))
-	append(&u.exprs, Expr{kind = .Int_Lit, pos = e.pos, value = u64(u.syms[child.sym].index)})
+	append(&u.exprs, Expr{kind = .Int_Lit, pos = e.pos, value = u64(max(u.syms[child.sym].index, 0))})
+	append(&c.channel_res_indices, Channel_Res_Index{expr = index, ch_sym = child.sym, pos = child.pos})
 	element := Expr_Id(len(u.exprs))
 	append(&u.exprs, Expr{kind = .Index, pos = e.pos, a = res, b = index})
 	size := Expr_Id(len(u.exprs))
@@ -3073,7 +3066,7 @@ check_texture :: proc(c: ^Checker, id: Expr_Id) -> Type {
 		add_error(c, e.pos, missing_feature(c.u.profile, c.u.stage, .Implicit_Lod), e.name)
 		return T_ERROR
 	}
-	if u.layout == .Oplat && u.profile == .Glsl && (len(args) == 0 || expr_type(u, args[0]).base != .Sampler) {
+	if u.profile == .Glsl && (len(args) == 0 || expr_type(u, args[0]).base != .Sampler) {
 		return check_texture_handles(c, id)
 	}
 	want := 3 if e.name == "textureLod" || e.name == "texelFetch" else (4 if e.name == "textureGrad" else 2)
@@ -3119,7 +3112,8 @@ check_texture :: proc(c: ^Checker, id: Expr_Id) -> Type {
 		res := Expr_Id(len(u.exprs))
 		append(&u.exprs, Expr{kind = .Ident, pos = e.pos, name = "$channel_resolution"})
 		index := Expr_Id(len(u.exprs))
-		append(&u.exprs, Expr{kind = .Int_Lit, pos = e.pos, value = u64(u.syms[s.sym].index)})
+		append(&u.exprs, Expr{kind = .Int_Lit, pos = e.pos, value = u64(max(u.syms[s.sym].index, 0))})
+		append(&c.channel_res_indices, Channel_Res_Index{expr = index, ch_sym = s.sym, pos = s.pos})
 		element := Expr_Id(len(u.exprs))
 		append(&u.exprs, Expr{kind = .Index, pos = e.pos, a = res, b = index})
 		size := Expr_Id(len(u.exprs))
@@ -3525,27 +3519,14 @@ check_atomic_op :: proc(c: ^Checker, id: Expr_Id) -> Type {
 	case re.kind == .Ident && re.sym != 0 && u.syms[re.sym].storage == .Shared:
 	case re.kind == .Buffer_Load && re.sym != 0:
 		sym := u.syms[re.sym]
-		if sym.storage == .Push_Ptr {
-			if sym.readonly {
-				add_error(c, e.pos, .Read_Only, sym.name)
-				return T_ERROR
-			}
-			if sym.writeonly {
-				u.exprs[cur].value = 1
-				add_error(c, e.pos, .Write_Only, sym.name)
-				return T_ERROR
-			}
-		} else {
-			bd := u.buffer_decls[c.buffer_decls[sym.index]]
-			if bd.readonly {
-				add_error(c, e.pos, .Read_Only, sym.name)
-				return T_ERROR
-			}
-			if bd.writeonly {
-				u.exprs[cur].value = 1
-				add_error(c, e.pos, .Write_Only, sym.name)
-				return T_ERROR
-			}
+		if sym.readonly {
+			add_error(c, e.pos, .Read_Only, sym.name)
+			return T_ERROR
+		}
+		if sym.writeonly {
+			u.exprs[cur].value = 1
+			add_error(c, e.pos, .Write_Only, sym.name)
+			return T_ERROR
 		}
 	case:
 		add_error(c, e.pos, .Atomic_Target, e.name)
@@ -3799,20 +3780,15 @@ check_builtin :: proc(c: ^Checker, id: Expr_Id, b: Builtin) -> Type {
 	return T_ERROR
 }
 
-// The uniforms the source uses, laid out std140 from the block's start in
-// declaration order; the others are left out of the block.
+// Filters GLSL uniforms to those referenced in reachable code; the others
+// keep index = -1 and are left out of the Odin uniform record.
 @(private)
 layout_used_uniforms :: proc(c: ^Checker) {
-	u := c.u
 	used := make([dynamic]Sym_Id)
 	for id in c.uniforms {
-		if !bit_array.get(&c.used, int(id)) {
-			continue
+		if bit_array.get(&c.used, int(id)) {
+			append(&used, id)
 		}
-		align, size := std140(sym_type(u, id))
-		u.syms[id].index = round_up(c.next_offset, align)
-		c.next_offset = u.syms[id].index + size
-		append(&used, id)
 	}
 	c.uniforms = used
 }
@@ -3993,11 +3969,11 @@ collect_oplat_channels :: proc(c: ^Checker, entry: Func_Id) -> []Oplat_Channel {
 	return res
 }
 
-// Lays out loose uniforms under Layout.Oplat as `push Oksl_Push { readonly Oksl_Uniforms* u; ... }`.
+// Lays out loose uniforms as `push Oksl_Push { readonly Oksl_Uniforms* u; ... }`.
 @(private)
 layout_oplat_fixed_rule :: proc(c: ^Checker) {
 	u := c.u
-	off := ODIN_OFFSET_USER if c.rules.header else 0
+	off := OFFSET_USER if c.rules.header else 0
 	max_align := 4
 	record_ok := true
 	for id in c.uniforms {
@@ -4044,13 +4020,24 @@ layout_oplat_fixed_rule :: proc(c: ^Checker) {
 	rec_size := round_up(off, max_align)
 	c.next_offset = rec_size
 
+	push_pos := Pos{line = 1, col = 1}
+	if len(c.uniforms) > 0 {
+		push_pos = u.syms[c.uniforms[0]].pos
+	} else {
+		for ch in 0 ..< SAMPLER_COUNT {
+			if c.channels[ch] != 0 {
+				push_pos = u.syms[c.channels[ch]].pos
+				break
+			}
+		}
+	}
 	u_sym := add_sym(c, Symbol{
 		name     = "u",
 		type     = intern(u, Type{base = .Struct, strukt = st_id}),
 		storage  = .Push_Ptr,
 		is_const = true,
 		readonly = true,
-		pos      = {line = 1, col = 1},
+		pos      = push_pos,
 		index    = 0,
 	})
 	c.push = {
@@ -4058,7 +4045,7 @@ layout_oplat_fixed_rule :: proc(c: ^Checker) {
 		fixed_rule    = true,
 		record_struct = st_id,
 		name          = "Oksl_Push",
-		pos           = {line = 1, col = 1},
+		pos           = push_pos,
 	}
 	append(&c.push_fields, u_sym)
 	bit_array.set(&c.used, int(u_sym))
@@ -4287,10 +4274,3 @@ builtin_args_ok :: proc(c: ^Checker, info: Builtin_Info, args: []Expr_Id) -> boo
 	}
 	return false
 }
-
-// Options.num_work_groups_uniform's uniform: a name no shader can declare
-// (as stage_entry's $uv and $color), so it never meets a user uniform in
-// lookups or in the backends' member names (MSL: oksl_num_work_groups,
-// outside the ok_ prefix of every user field).
-@(private)
-NUM_GROUPS_SYM :: "$num_work_groups"

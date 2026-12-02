@@ -11,13 +11,10 @@ struct TileEntry {
     float weight;
 };
 
-readonly buffer Source {
-    vec4 samples[];
-} src;
-
-writeonly buffer OutTiles {
-    vec4 tiles[];
-} dst;
+push TileOddPush {
+    readonly vec4* samples;
+    writeonly vec4* tiles;
+} p;
 
 shared TileEntry sh_entries[96];
 shared float sh_sum[96];
@@ -47,7 +44,7 @@ void main() {
     uint tid = gl_LocalInvocationIndex;
     uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     uint idx = (wg * 96u + tid) & 1023u;
-    vec4 s = src.samples[idx];
+    vec4 s = p.samples[idx];
     TileEntry e;
     e.motion = s.xy;
     e.coc = s.z;
@@ -69,6 +66,6 @@ void main() {
 
     if (tid == 0u) {
         TileEntry win = sh_entries[0];
-        dst.tiles[wg] = vec4(win.motion, win.coc, sh_sum[0]);
+        p.tiles[wg] = vec4(win.motion, win.coc, sh_sum[0]);
     }
 }

@@ -356,85 +356,8 @@ builtin_type :: proc(name: string, dialect := Dialect.SkSL, allow_handles := fal
 	return {}, false
 }
 
-// ---- std140 layout ----------------------------------------------------------------
-
-// Base alignment and size of a uniform under std140.
-std140 :: proc(t: Type) -> (align, size: int) {
-	if t.array > 0 {
-		e := elem_type(t)
-		_, es := std140(e)
-		stride := round_up(es, 16)
-		return 16, stride * int(t.array)
-	}
-	if t.cols > 0 {
-		return 16, 16 * int(t.cols)
-	}
-	switch t.rows {
-	case 1:
-		return 4, 4
-	case 2:
-		return 8, 8
-	case 3:
-		return 16, 12
-	}
-	return 16, 16
-}
-
-// Byte stride between elements of a std140 uniform array.
-std140_array_stride :: proc(t: Type) -> int {
-	_, es := std140(elem_type(t))
-	return round_up(es, 16)
-}
-
 round_up :: proc "contextless" (v, a: int) -> int {
 	return (v + a - 1) / a * a
-}
-
-// A buffer element's std430 size and alignment in bytes, when it can be
-// one: float, int and uint, their vectors, and structs of those (a field
-// at the next multiple of its alignment, a struct's size a multiple of
-// its largest). An array of `t` has element stride `std430_stride(u, t)`
-// (`round_up(size, align)`, so vec3[] steps by 16 bytes while a struct's
-// vec3 field takes 12).
-std430 :: proc(u: ^Unit, t: Type) -> (size, align: int, ok: bool) {
-	switch {
-	case (t.base == .Float || t.base == .Int || t.base == .Uint) && t.cols == 0 && t.array == 0:
-		n := int(t.rows)
-		align = 4 if n == 1 else (8 if n == 2 else 16)
-		return 4 * n, align, true
-	case t.base == .Struct && t.array == 0:
-		for f in struct_fields(u, t.strukt) {
-			fs, fa := std430(u, ty(u, f.type)) or_return
-			size = round_up(size, fa) + fs
-			align = max(align, fa)
-		}
-		return round_up(size, align), align, align > 0
-	}
-	return
-}
-
-// Byte stride between elements of a std430 runtime-sized array `T[]`.
-std430_stride :: proc(u: ^Unit, t: Type) -> int {
-	size, align, _ := std430(u, t)
-	return round_up(size, align) if align > 0 else 0
-}
-
-// Byte offset of field `field` inside struct `st` under std430 layout
-// (0 when `st` is not a valid std430 buffer struct).
-std430_field_offset :: proc(u: ^Unit, st: i32, field: i32) -> int {
-	off := 0
-	for f, i in struct_fields(u, st) {
-		size, align, ok := std430(u, ty(u, f.type))
-		if !ok {
-			return 0
-		}
-		off = round_up(off, align)
-		if i32(i) == field {
-			return off
-		}
-		off += size
-	}
-	return off
 }
 
 // GLSL ES 3.10 MAX_COMPUTE_SHARED_MEMORY_SIZE minimum (16 KB).
@@ -601,22 +524,13 @@ odin_field_offset :: proc(u: ^Unit, st: i32, field: i32) -> int {
 	return off
 }
 
-// Element byte stride in a storage buffer or oplat push pointer (`std430` under
-// `Layout.Sdl_Gpu`, Odin struct layout under `Layout.Oplat`).
+// Element byte stride in an oplat push pointer (Odin struct layout).
 buf_stride :: proc(u: ^Unit, t: Type) -> int {
-	if u.layout == .Oplat {
-		size, _, ok := odin_layout(u, t)
-		return size if ok else 0
-	}
-	return std430_stride(u, t)
+	size, _, ok := odin_layout(u, t)
+	return size if ok else 0
 }
 
-// Field byte offset inside struct `st` in a storage buffer or oplat push
-// pointer (`std430` under `Layout.Sdl_Gpu`, Odin struct layout under
-// `Layout.Oplat`).
+// Field byte offset inside struct `st` in an oplat push pointer (Odin struct layout).
 buf_field_offset :: proc(u: ^Unit, st: i32, field: i32) -> int {
-	if u.layout == .Oplat {
-		return odin_field_offset(u, st, field)
-	}
-	return std430_field_offset(u, st, field)
+	return odin_field_offset(u, st, field)
 }

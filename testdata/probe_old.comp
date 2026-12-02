@@ -1,7 +1,7 @@
 #version 310 es
 // Isolates Metal's lost return value: where do the olds of a shared atomic go?
 layout(local_size_x = 4) in;
-buffer B { uint d[]; } b;
+push P { uint* d; } b;
 shared uint s[16];
 void main() {
     uint i = gl_LocalInvocationIndex;

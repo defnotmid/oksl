@@ -1,7 +1,7 @@
 // Renders every shader in testdata/ (.sksl, .glsl Shadertoy code and .frag
 // GLSL fragment shaders, by oksl.SOURCE_EXTENSIONS) and runs the testdata
-// compute shaders with oplat's gpu/ package (Vulkan 1.3 or Metal 3, shaders
-// compiled with Layout.Oplat) against oksl's CPU VM, and compares the results.
+// compute shaders with oplat's gpu/ package (Vulkan 1.3 or Metal 3)
+// against oksl's CPU VM, and compares the results.
 //
 // Pinned against oplat tag v0.1.7 (commit c2f49a6):
 //     odin run tools/gpu_parity -collection:oplat=/path/to/oplat-v0.1.7 -- [out_dir] [testdata_dir]
@@ -115,11 +115,8 @@ main :: proc() {
 			free_all(context.temp_allocator)
 			continue
 		}
-		oplat_path, _ := filepath.join({data_dir, "oplat", fmt.tprintf("%s.frag", name)}, context.temp_allocator)
-		src_path := oplat_path if os.exists(oplat_path) else path
-		src, _ := os.read_entire_file(src_path, context.allocator)
-		options, _ := oksl.options_of_path(src_path)
-		options.layout = .Oplat
+		src, _ := os.read_entire_file(path, context.allocator)
+		options, _ := oksl.options_of_path(path)
 		m, errors, ok := oksl.compile(string(src), options)
 		delete(src)
 		if !ok {
@@ -140,6 +137,17 @@ main :: proc() {
 			}
 			rec_ptr = g.up_ptr
 			span_buf[0] = {base = u64(rec_ptr), bytes = g.up_cpu[:padded]}
+			spans = span_buf[:]
+		} else if name == "pointee_handles" {
+			words := slice.reinterpret([]u32, g.up_cpu[:32])
+			words[0] = u32(g.tex[0])
+			words[1] = u32(g.smp_lin_rep)
+			words[2] = 0
+			words[3] = 0
+			tint := [4]f32{1, 0.8, 0.6, 1}
+			copy(g.up_cpu[16:32], slice.bytes_from_ptr(&tint, 16))
+			rec_ptr = g.up_ptr
+			span_buf[0] = {base = u64(rec_ptr), bytes = g.up_cpu[:32]}
 			spans = span_buf[:]
 		} else {
 			for f in m.push.fields {
@@ -190,8 +198,7 @@ main :: proc() {
 	report_max("gl_SampleMask", mask_d, mask_ok, &failed, &checks)
 
 	checks += facing_checks(&g, &failed)
-	oplat_dir, _ := filepath.join({data_dir, "oplat"}, context.temp_allocator)
-	checks += run_compute_checks(&g, oplat_dir, &failed)
+	checks += run_compute_checks(&g, data_dir, &failed)
 	checks += bound_formats_check(&g, &scratch, &failed)
 	checks += bound_layers_check(&g, &scratch, &failed)
 
@@ -258,7 +265,7 @@ gpu_init :: proc(g: ^Gpu) -> bool {
 		return false
 	}
 
-	vm, verrs, vok := oksl.compile(LAYER_VS_OPLAT, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	vm, verrs, vok := oksl.compile(LAYER_VS_OPLAT, {profile = .Glsl, stage = .Vertex})
 	defer oksl.destroy(vm)
 	if !vok {
 		fmt.eprint(oksl.format_errors(verrs))
@@ -635,7 +642,7 @@ void main() {
 	}
 	out_c = res[b.comp];
 }`
-	m, errs, ok := oksl.compile(src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	m, errs, ok := oksl.compile(src, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(m)
 	if !ok {
 		return oksl.format_errors(errs, context.temp_allocator), false
@@ -715,9 +722,9 @@ layout(location = 0) out vec4 c;
 void main() { c = vColor; }`
 
 vertex_id_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
-	vm, verrs, vok := oksl.compile(OPLAT_VERTEX_ID_VS, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	vm, verrs, vok := oksl.compile(OPLAT_VERTEX_ID_VS, {profile = .Glsl, stage = .Vertex})
 	defer oksl.destroy(vm)
-	fm, ferrs, fok := oksl.compile(OPLAT_VERTEX_ID_FS, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	fm, ferrs, fok := oksl.compile(OPLAT_VERTEX_ID_FS, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(fm)
 	if !vok || !fok {
 		fmt.eprint(oksl.format_errors(verrs), oksl.format_errors(ferrs))
@@ -758,9 +765,9 @@ vertex_id_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
 }
 
 vertex_id_indexed_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
-	vm, verrs, vok := oksl.compile(OPLAT_VERTEX_ID_VS, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	vm, verrs, vok := oksl.compile(OPLAT_VERTEX_ID_VS, {profile = .Glsl, stage = .Vertex})
 	defer oksl.destroy(vm)
-	fm, ferrs, fok := oksl.compile(OPLAT_VERTEX_ID_FS, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	fm, ferrs, fok := oksl.compile(OPLAT_VERTEX_ID_FS, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(fm)
 	if !vok || !fok {
 		fmt.eprint(oksl.format_errors(verrs), oksl.format_errors(ferrs))
@@ -824,7 +831,7 @@ vertex_id_cpu_compare :: proc(vm: ^oksl.Module, pb: []u8, spans: []oksl.Gpu_Span
 	varyings := make([]f32, 6 * record, context.temp_allocator)
 	scratch: oksl.Scratch
 	defer oksl.scratch_destroy(&scratch)
-	oksl.run_vertex(&vm.program, pb, nil, 6, positions[:], varyings, &scratch, {spans = spans, first_vertex = first})
+	oksl.run_vertex(&vm.program, pb, 6, positions[:], varyings, &scratch, {spans = spans, first_vertex = first})
 	px: [6][2]f32
 	for p, i in positions {
 		px[i] = {(p.x / p.w + 1) * 0.5 * W, (1 - p.y / p.w) * 0.5 * H}
@@ -866,9 +873,9 @@ void main() {
 }`
 
 instance_id_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
-	vm, verrs, vok := oksl.compile(OPLAT_INSTANCE_ID_VS, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	vm, verrs, vok := oksl.compile(OPLAT_INSTANCE_ID_VS, {profile = .Glsl, stage = .Vertex})
 	defer oksl.destroy(vm)
-	fm, ferrs, fok := oksl.compile(OPLAT_VERTEX_ID_FS, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	fm, ferrs, fok := oksl.compile(OPLAT_VERTEX_ID_FS, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(fm)
 	if !vok || !fok {
 		fmt.eprint(oksl.format_errors(verrs), oksl.format_errors(ferrs))
@@ -913,7 +920,7 @@ instance_id_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
 	defer oksl.scratch_destroy(&scratch)
 	spans := [1]oksl.Gpu_Span{{base = u64(g.up_ptr), bytes = rbytes}}
 	for inst in 0 ..< parity.INSTANCE_COUNT {
-		oksl.run_vertex(&vm.program, pb, nil, 6, positions[:], varyings, &scratch, {spans = spans[:], instance = FIRST + inst})
+		oksl.run_vertex(&vm.program, pb, 6, positions[:], varyings, &scratch, {spans = spans[:], instance = FIRST + inst})
 		px: [6][2]f32
 		for p, i in positions {
 			px[i] = {(p.x / p.w + 1) * 0.5 * W, (1 - p.y / p.w) * 0.5 * H}
@@ -940,7 +947,7 @@ instance_id_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
 }
 
 sample_mask_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
-	m, errs, cok := oksl.compile(parity.SAMPLE_MASK_FS, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	m, errs, cok := oksl.compile(parity.SAMPLE_MASK_FS, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(m)
 	if !cok {
 		fmt.eprint(oksl.format_errors(errs))
@@ -995,9 +1002,9 @@ void main() {
 }`
 
 facing_checks :: proc(g: ^Gpu, failed: ^int) -> int {
-	vm, verrs, vok := oksl.compile(OPLAT_FACING_VS, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	vm, verrs, vok := oksl.compile(OPLAT_FACING_VS, {profile = .Glsl, stage = .Vertex})
 	defer oksl.destroy(vm)
-	fm, ferrs, fok := oksl.compile(OPLAT_FACING_FS, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	fm, ferrs, fok := oksl.compile(OPLAT_FACING_FS, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(fm)
 	if !vok || !fok {
 		fmt.eprint(oksl.format_errors(verrs), oksl.format_errors(ferrs))
@@ -1010,7 +1017,7 @@ facing_checks :: proc(g: ^Gpu, failed: ^int) -> int {
 	varyings := make([]f32, 6 * record, context.temp_allocator)
 	scratch: oksl.Scratch
 	defer oksl.scratch_destroy(&scratch)
-	oksl.run_vertex(&vm.program, nil, nil, 6, positions[:], varyings, &scratch)
+	oksl.run_vertex(&vm.program, nil, 6, positions[:], varyings, &scratch)
 	at := vm.stage_outputs[0].offset
 	px: [6][2]f32
 	for p, i in positions {
@@ -1237,7 +1244,7 @@ make_r32f_fmt_levels :: proc() -> [parity.BOUND_FMT_LEVELS][]u8 {
 }
 
 bound_formats_check :: proc(g: ^Gpu, scratch: ^oksl.Scratch, failed: ^int) -> int {
-	m, errs, ok := oksl.compile(OPLAT_BOUND_FMT_FRAG, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	m, errs, ok := oksl.compile(OPLAT_BOUND_FMT_FRAG, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(m)
 	if !ok {
 		fmt.println(oksl.format_errors(errs, context.temp_allocator))
@@ -1369,7 +1376,7 @@ compare_bound :: proc(gpu_f, cpu_f: [][4]f32, tol: f32) -> (string, bool) {
 }
 
 bound_fetch_check :: proc(g: ^Gpu, texs: [5]gpu.Texture, scratch: ^oksl.Scratch, failed: ^int) -> int {
-	m, errs, ok := oksl.compile(OPLAT_BOUND_FETCH_FRAG, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	m, errs, ok := oksl.compile(OPLAT_BOUND_FETCH_FRAG, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(m)
 	if !ok {
 		fmt.println(oksl.format_errors(errs, context.temp_allocator))
@@ -1453,7 +1460,7 @@ bound_fetch_check :: proc(g: ^Gpu, texs: [5]gpu.Texture, scratch: ^oksl.Scratch,
 }
 
 bound_layers_check :: proc(g: ^Gpu, scratch: ^oksl.Scratch, failed: ^int) -> int {
-	m, errs, ok := oksl.compile(OPLAT_BOUND_LAYERS_FRAG, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	m, errs, ok := oksl.compile(OPLAT_BOUND_LAYERS_FRAG, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(m)
 	if !ok {
 		fmt.println(oksl.format_errors(errs, context.temp_allocator))

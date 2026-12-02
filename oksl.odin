@@ -1,80 +1,47 @@
-// oksl compiles shaders to SPIR-V and MSL for SDL_GPU, and to a program the
-// CPU interpreter runs, with no external compiler. One front end (lexer,
+// oksl compiles shaders to SPIR-V 1.6 and MSL, and to a program the CPU
+// interpreter / JIT runs, with no external compiler. One front end (lexer,
 // preprocessor, parser, checker) takes three kinds of source: SkSL (Skia
 // runtime effects, `half4 main(float2 coord)`), Shadertoy's GLSL ES 3
-// (`mainImage`, through `compile_shadertoy`) and GLSL ES 3.0 fragment
-// shaders (`void main()` with in and out variables, `compile_glsl`). See
-// README.md.
+// (`mainImage`, through `compile_shadertoy`) and GLSL ES fragment / vertex /
+// compute shaders (`void main()`, `compile_glsl`). See README.md.
 package oksl
 
 import "core:fmt"
 import "core:mem/virtual"
 import "core:strings"
 
-Layout :: enum u8 {
-	Sdl_Gpu,
-	Oplat,
-}
-
 Options :: struct {
 	// The kind of source (dialect.odin): Skia's SkSL effects, Shadertoy's
-	// GLSL or a GLSL ES 3.0 fragment shader.
-	profile:  Profile,
+	// GLSL or a GLSL fragment / vertex / compute shader.
+	profile:   Profile,
 	// The pipeline stage (the profile's PROFILE_RULES stages).
-	stage:    Stage,
-	// Target ABI/layout (.Sdl_Gpu by default, or .Oplat for Vulkan 1.3 / Metal 3).
-	layout:   Layout,
+	stage:     Stage,
 	// Source preprocessed and checked ahead of the shader's own, whose
 	// macros apply to it: a host's built-in declarations and #defines.
 	// Its errors are the Prelude's; uniforms and inputs it declares that
 	// the shader never uses are left out (GLSL profile).
-	prelude:  string,
+	prelude:   string,
 	// Shadertoy: return mainImage's colour as it is (unclamped, with its
 	// alpha) rather than clamped and opaque, for a pass that renders into a
 	// float target another pass reads (compile_program's buffers).
 	unclamped: bool,
 	// Skip outputs the host does not need.
-	no_spirv: bool,
-	no_msl:   bool,
-	no_cpu:   bool,
-	// Compute: gl_NumWorkGroups is a uvec3 the checker adds to the uniform
-	// block, read by SPIR-V and MSL, for hosts that pass the dispatch's
-	// group count in the uniform block: write the dispatch's group count as
-	// three u32s at Module.num_work_groups_offset. The CPU reads run_compute's
-	// `groups`, which it knows, whatever the block holds.
-	num_work_groups_uniform: bool,
-	// Vertex shaders: runs of main for other environments, each giving the
-	// vertex's position there (a motion blur's shutter opening). In
-	// compile_pipeline, the vertex stage's.
-	taps:     []Tap,
+	no_spirv:  bool,
+	no_msl:    bool,
+	no_cpu:    bool,
 }
 
-// One more run of what a vertex shader's main does toward gl_Position,
-// before main itself, as a copy of the statements the position depends on
-// (in main, the functions it reaches and the globals' initializers): in tap
-// N each uniform reads at its offset plus (N + 1) * `Module.block_stride`,
-// the attributes listed read their twins, gl_Position goes to `position`,
-// and the shader's own outputs and globals are private to the copy.
-Tap :: struct {
-	// An `out vec4` (declared in the prelude) the run's gl_Position goes to.
-	position:   string,
-	// Attributes the run reads from twins, `in` variables of the same type:
-	// {"position", "o3dOpenPosition"}. A twin the copy never reads is no
-	// input.
-	attributes: [][2]string,
-}
-
-// A user uniform in the block (after the built-ins at OFFSET_USER).
+// A user uniform in the Odin uniform record (after the built-ins at OFFSET_USER).
 Uniform_Info :: struct {
 	name:   string,
 	type:   Type,
-	// Byte offset in the uniform block, std140.
+	// Byte offset in the Odin uniform record.
 	offset: int,
 	// Bytes the uniform occupies (arrays: count * stride).
 	size:   int,
 	// Array element count, 0 for non-arrays.
 	count:  int,
-	// Byte stride between array elements (16 under std140).
+	// Byte stride between array elements (Odin layout).
 	stride: int,
 }
 
@@ -94,20 +61,7 @@ Stage_Var_Info :: struct {
 	offset:   int,
 }
 
-// Storage images a compute shader may declare.
-IMAGE_COUNT :: 16
-
-// A storage buffer: element i of `element` (std430) at byte i * stride.
-Storage_Buffer_Info :: struct {
-	// The block's name (`buffer Name { ... }`).
-	name:      string,
-	element:   Type,
-	stride:    int,
-	readonly:  bool,
-	writeonly: bool,
-}
-
-// A struct member's reflection (std430 byte offset when `std430` applies).
+// A struct member's reflection (Odin layout byte offset).
 Struct_Field_Info :: struct {
 	name:   string,
 	type:   Type,
@@ -148,76 +102,45 @@ Push_Info :: struct {
 	fields: []Push_Field_Info,
 }
 
-// A 2D storage image (`uniform layout(<format>) image2D/uimage2D/iimage2D`).
-Storage_Image_Info :: struct {
-	name:      string,
-	format:    Image_Format,
-	readonly:  bool,
-	writeonly: bool,
-}
-
 Module :: struct {
-	// SPIR-V 1.0 fragment module; entry point "main".
-	spirv:         []u32,
-	// Metal source; entry point MSL_ENTRY.
-	msl:           string,
-	// The uniforms of the block's first environment (the shader's own;
-	// not Options.num_work_groups_uniform's).
-	uniforms:      []Uniform_Info,
-	// Options.num_work_groups_uniform: the byte offset in the block of the
-	// uvec3 a GPU reads gl_NumWorkGroups from (write the dispatch's group
-	// count there as three u32s); -1 when the shader does not read it or
-	// the option is off.
-	num_work_groups_offset: int,
-	// Size of the uniform block in bytes (a multiple of 16): (1 + taps)
-	// environments of `block_stride` bytes, each laid out as `uniforms`.
-	block_size:    int,
-	block_stride:  int,
-	taps:          int,
+	// SPIR-V 1.6 module; entry point SPIRV_ENTRY ("main").
+	spirv:          []u32,
+	// Metal source; entry point MSL_ENTRY ("oksl_main").
+	msl:            string,
+	// The uniforms of the fixed-rule Odin uniform record.
+	uniforms:       []Uniform_Info,
+	// Size of the fixed-rule Odin uniform record in bytes (0 for shaders with
+	// an explicit `push` block; their push block size is `push.size`).
+	block_size:     int,
 	// The inputs (INPUTS rows) the shader reads.
-	inputs_used:   Inputs,
-	// Channels the shader samples; bind at least `num_samplers` samplers.
-	channels_used: bit_set[0 ..< SAMPLER_COUNT],
+	inputs_used:    Inputs,
+	// Channels the module binds: every declared `uniform shader` or
+	// `uniform sampler2D`, used or not, and each iChannelN reachable code
+	// names; bind at least `num_samplers` samplers.
+	channels_used:  bit_set[0 ..< SAMPLER_COUNT],
 	// The channels that are sampler2DArrays: bind 2D array textures.
 	channel_arrays: bit_set[0 ..< SAMPLER_COUNT],
-	num_samplers:  int,
+	num_samplers:   int,
 	// The name each channel binds by: a `uniform shader` child, "iChannelN"
 	// or a `uniform sampler2D` ("" when unused).
-	channel_names: [SAMPLER_COUNT]string,
+	channel_names:  [SAMPLER_COUNT]string,
 	// Where the source first names each channel (for diagnostics).
-	channel_pos:   [SAMPLER_COUNT]Pos,
-	// 1 with a uniform block, else 0: SDL_GPU's num_uniform_buffers, which
-	// Metal's storage buffer indices follow.
-	num_uniform_buffers:            int,
-	// SDL_GPU resource counts for graphics and compute pipelines.
-	num_readonly_storage_textures:  int,
-	num_readonly_storage_buffers:   int,
-	num_readwrite_storage_textures: int,
-	num_readwrite_storage_buffers:  int,
-	// Storage buffers in SDL_GPU binding order (readonly first, then
-	// read-write / writeonly, each in declaration order; Run_Options.buffers
-	// on the CPU).
-	storage_buffers: []Storage_Buffer_Info,
-	// Storage images in SDL_GPU binding order (readonly first, then
-	// read-write / writeonly, each in declaration order; Run_Options.images
-	// on the CPU).
-	storage_images:  []Storage_Image_Info,
-	// Declared structs (`Type.strukt`) when the module binds storage buffers.
-	structs:         []Buffer_Struct_Info,
+	channel_pos:    [SAMPLER_COUNT]Pos,
+	// Declared structs (`Type.strukt`) under the push block layout.
+	structs:        []Buffer_Struct_Info,
 	// Compute workgroup dimensions (`layout(local_size_*) in;`); zero for
 	// graphics stages.
-	threadcount:     [3]u32,
-	profile:         Profile,
-	stage:           Stage,
-	layout:          Layout,
-	// Push block reflection under Layout.Oplat (zero when absent).
-	push:            Push_Info,
+	threadcount:    [3]u32,
+	profile:        Profile,
+	stage:          Stage,
+	// Push block reflection (zero when absent).
+	push:           Push_Info,
 	// Floats per vertex in the varyings' record (Stage_Var_Info.offset).
 	varying_floats: int,
-	stage_inputs:  []Stage_Var_Info,
-	stage_outputs: []Stage_Var_Info,
-	program:       Program,
-	arena:         virtual.Arena,
+	stage_inputs:   []Stage_Var_Info,
+	stage_outputs:  []Stage_Var_Info,
+	program:        Program,
+	arena:          virtual.Arena,
 }
 
 SPIRV_ENTRY :: "main"
@@ -244,21 +167,9 @@ compile :: proc(source: string, options := Options{}) -> (m: ^Module, errors: []
 @(private)
 module_front :: proc(source: string, options: Options, src, prelude_src: Source) -> (u: ^Unit, toks: []Token, ok: bool) {
 	u = new(Unit)
-	unit_init(u, options.profile, context.allocator, buffer_pass = options.unclamped, stage = options.stage, taps = options.taps, num_groups_uniform = options.num_work_groups_uniform, layout = options.layout)
+	unit_init(u, options.profile, context.allocator, buffer_pass = options.unclamped, stage = options.stage)
 	if options.stage not_in PROFILE_RULES[options.profile].stages {
 		append(&u.errors, Error{pos = {line = 1, col = 1, src = src}, code = .Stage_Unsupported, a = PROFILE_NAMES[options.profile], b = STAGE_NAMES[options.stage]})
-		return u, nil, false
-	}
-	if len(options.taps) > 0 && options.stage != .Vertex {
-		append(&u.errors, Error{pos = {line = 1, col = 1, src = src}, code = .Tap_Stage, a = STAGE_NAMES[options.stage]})
-		return u, nil, false
-	}
-	if len(options.taps) > 0 && options.layout == .Oplat {
-		append(&u.errors, Error{pos = {line = 1, col = 1, src = src}, code = .Oplat_Taps})
-		return u, nil, false
-	}
-	if options.num_work_groups_uniform && options.layout == .Oplat {
-		append(&u.errors, Error{pos = {line = 1, col = 1, src = src}, code = .Oplat_Num_Work_Groups})
 		return u, nil, false
 	}
 	pp: Preprocessor
@@ -330,39 +241,76 @@ module_emit :: proc(m: ^Module, u: ^Unit, c: ^Checked, options: Options) {
 	context.allocator = u.allocator
 
 	m.block_size = c.block_size
-	m.block_stride = c.block_stride
-	m.taps = c.taps
 	m.inputs_used = c.inputs_used
-	// The taps' copies follow the first environment's uniforms.
 	uniforms := make([dynamic]Uniform_Info)
-	m.num_work_groups_offset = -1
-	if c.num_groups_uniform != 0 {
-		m.num_work_groups_offset = u.syms[c.num_groups_uniform].index
-	}
 	for sid in c.uniforms {
 		s := u.syms[sid]
-		if s.index >= c.block_stride {
-			break
-		}
-		if sid == c.num_groups_uniform {
-			// Not the shader's: it has its own field.
-			continue
-		}
 		t := ty(u, s.type)
-		size := 0
-		if u.layout == .Oplat {
-			size, _, _ = odin_layout(u, t)
-		} else {
-			_, size = std140(t)
-		}
+		size, _, _ := odin_layout(u, t)
 		info := Uniform_Info{name = s.name, type = t, offset = s.index, size = size}
 		if t.array > 0 {
 			info.count = int(t.array)
-			info.stride = odin_array_stride(u, t) if u.layout == .Oplat else std140_array_stride(t)
+			info.stride = odin_array_stride(u, t)
 		}
 		append(&uniforms, info)
 	}
 	m.uniforms = uniforms[:]
+	Res_Pos :: struct {
+		idx: int,
+		pos: Pos,
+	}
+	update_pos :: proc(pos_out: ^[SAMPLER_COUNT]Pos, idx: int, pos: Pos) {
+		if idx < 0 || pos.line <= 0 {
+			return
+		}
+		best := &pos_out[idx]
+		if best.line == 0 || pos.line < best.line || (pos.line == best.line && pos.col < best.col) {
+			best^ = pos
+		}
+	}
+	// Walk reachable functions and global initializers to find the earliest
+	// source mention of each channel (ignore unreachable expressions), including
+	// textureSize/.eval sites rewritten to `$channel_resolution[index]`.
+	scan_channel_pos_expr :: proc(u: ^Unit, id: Expr_Id, ch_idx: []int, res_ch: []Res_Pos, pos_out: ^[SAMPLER_COUNT]Pos) {
+		if id == 0 {
+			return
+		}
+		if int(id) < len(res_ch) && res_ch[id].idx >= 0 {
+			update_pos(pos_out, res_ch[id].idx, res_ch[id].pos)
+		}
+		e := u.exprs[id]
+		if e.kind == .Ident && int(e.sym) < len(ch_idx) {
+			update_pos(pos_out, ch_idx[e.sym], e.pos)
+		}
+		scan_channel_pos_expr(u, e.a, ch_idx, res_ch, pos_out)
+		scan_channel_pos_expr(u, e.b, ch_idx, res_ch, pos_out)
+		scan_channel_pos_expr(u, e.c, ch_idx, res_ch, pos_out)
+		for a in list(u, e.args) {
+			scan_channel_pos_expr(u, Expr_Id(a), ch_idx, res_ch, pos_out)
+		}
+	}
+	scan_channel_pos_stmt :: proc(u: ^Unit, id: Stmt_Id, ch_idx: []int, res_ch: []Res_Pos, pos_out: ^[SAMPLER_COUNT]Pos) {
+		if id == 0 {
+			return
+		}
+		st := u.stmts[id]
+		for b in list(u, st.body) {
+			scan_channel_pos_stmt(u, Stmt_Id(b), ch_idx, res_ch, pos_out)
+		}
+		for d in list(u, st.decls) {
+			scan_channel_pos_expr(u, u.vars[d].init, ch_idx, res_ch, pos_out)
+		}
+		scan_channel_pos_expr(u, st.expr, ch_idx, res_ch, pos_out)
+		scan_channel_pos_stmt(u, st.init, ch_idx, res_ch, pos_out)
+		scan_channel_pos_expr(u, st.step, ch_idx, res_ch, pos_out)
+		scan_channel_pos_stmt(u, st.then_, ch_idx, res_ch, pos_out)
+		scan_channel_pos_stmt(u, st.else_, ch_idx, res_ch, pos_out)
+	}
+	ch_idx := make([]int, len(u.syms), context.temp_allocator)
+	for &idx in ch_idx {
+		idx = -1
+	}
+	best_pos: [SAMPLER_COUNT]Pos
 	for ch, i in c.channels {
 		if ch == 0 {
 			continue
@@ -373,23 +321,31 @@ module_emit :: proc(m: ^Module, u: ^Unit, c: ^Checked, options: Options) {
 		}
 		m.num_samplers = i + 1
 		m.channel_names[i] = strings.clone(u.syms[ch].name)
-		// Where the source first names the channel.
 		m.channel_pos[i] = u.syms[ch].pos
-		for e in u.exprs {
-			if e.kind == .Ident && e.sym == ch {
-				m.channel_pos[i] = e.pos
-				break
-			}
+		ch_idx[ch] = i
+	}
+	res_ch := make([]Res_Pos, len(u.exprs), context.temp_allocator)
+	for &rp in res_ch {
+		rp.idx = -1
+	}
+	for cr in c.channel_res_indices {
+		if cr.expr != 0 && int(cr.expr) < len(res_ch) && cr.ch_sym != 0 && int(cr.ch_sym) < len(ch_idx) {
+			res_ch[cr.expr] = {idx = ch_idx[cr.ch_sym], pos = cr.pos}
 		}
 	}
-	buffers := make([]Storage_Buffer_Info, len(c.buffers))
-	for b, i in c.buffers {
-		t := sym_type(u, b)
-		stride := std430_stride(u, t)
-		bd := u.buffer_decls[c.buffer_decls[i]]
-		buffers[i] = {strings.clone(bd.block), t, stride, bd.readonly, bd.writeonly}
+	for g in c.globals {
+		if u.syms[g].decl != 0 {
+			scan_channel_pos_expr(u, u.vars[u.syms[g].decl].init, ch_idx, res_ch, &best_pos)
+		}
 	}
-	m.storage_buffers = buffers
+	for f in c.funcs {
+		scan_channel_pos_stmt(u, u.func_decls[u.funcs[f].decl].body, ch_idx, res_ch, &best_pos)
+	}
+	for ch, i in c.channels {
+		if ch != 0 && best_pos[i].line > 0 {
+			m.channel_pos[i] = best_pos[i]
+		}
+	}
 	if c.push.present {
 		fields := make([]Push_Field_Info, len(c.push.fields))
 		for sid, i in c.push.fields {
@@ -437,9 +393,6 @@ module_emit :: proc(m: ^Module, u: ^Unit, c: ^Checked, options: Options) {
 			align  = c.push.align,
 			fields = fields,
 		}
-		if !c.push.fixed_rule {
-			m.block_size = c.push.size
-		}
 		if len(u.structs) > 0 {
 			structs := make([]Buffer_Struct_Info, len(u.structs))
 			for sd, st_idx in u.structs {
@@ -454,36 +407,13 @@ module_emit :: proc(m: ^Module, u: ^Unit, c: ^Checked, options: Options) {
 			}
 			m.structs = structs
 		}
-	} else if len(c.buffers) > 0 && len(u.structs) > 0 {
-		structs := make([]Buffer_Struct_Info, len(u.structs))
-		for sd, st_idx in u.structs {
-			sf := struct_fields(u, i32(st_idx))
-			fields := make([]Struct_Field_Info, len(sf))
-			sz, al, sok := std430(u, Type{base = .Struct, strukt = i32(st_idx)})
-			for f, fi in sf {
-				fields[fi] = {strings.clone(f.name), ty(u, f.type), std430_field_offset(u, i32(st_idx), i32(fi))}
-			}
-			structs[st_idx] = {strings.clone(sd.name), sz if sok else 0, al if sok else 0, fields}
-		}
-		m.structs = structs
 	}
-	images := make([]Storage_Image_Info, len(c.images))
-	for im, i in c.images {
-		t := sym_type(u, im)
-		images[i] = {strings.clone(u.syms[im].name), image_format_of(t), image_readonly(t), image_writeonly(t)}
-	}
-	m.storage_images = images
-	m.num_readonly_storage_buffers = c.num_ro_buffers
-	m.num_readwrite_storage_buffers = len(c.buffers) - c.num_ro_buffers
-	m.num_readonly_storage_textures = c.num_ro_images
-	m.num_readwrite_storage_textures = len(c.images) - c.num_ro_images
 	if u.stage == .Compute {
 		m.threadcount = c.local_size
 	}
 	inputs := make([dynamic]Stage_Var_Info)
 	outputs := make([dynamic]Stage_Var_Info)
 	for row in c.interface {
-		m.num_uniform_buffers += 1 if row.kind == .Uniform_Block else 0
 		if row.kind == .Stage_In || row.kind == .Stage_Out {
 			s := u.syms[row.sym]
 			info := Stage_Var_Info{strings.clone(s.name), ty(u, s.type), int(row.binding), row.flat, int(row.offset)}
@@ -508,7 +438,7 @@ module_emit :: proc(m: ^Module, u: ^Unit, c: ^Checked, options: Options) {
 			m.stage_inputs = m.stage_inputs[:kept]
 		}
 	}
-	if u.layout == .Oplat && (!options.no_spirv || !options.no_msl) {
+	if !options.no_spirv || !options.no_msl {
 		inline_oplat_ptr_helpers(u, c)
 	}
 	if !options.no_spirv {
@@ -519,7 +449,6 @@ module_emit :: proc(m: ^Module, u: ^Unit, c: ^Checked, options: Options) {
 	}
 	m.profile = u.profile
 	m.stage = u.stage
-	m.layout = u.layout
 	m.varying_floats = c.varying_floats
 }
 
@@ -598,14 +527,6 @@ set_uniform :: proc(m: ^Module, block: []u8, name: string, values: []f32, index 
 		return false
 	}
 	et := elem_type(u.type)
-	col_stride := odin_matrix_stride(et) if m.layout == .Oplat else 16
-	write_values(block, u.offset + index * u.stride, et, values, col_stride)
+	write_values(block, u.offset + index * u.stride, et, values, odin_matrix_stride(et))
 	return true
 }
-
-// The vertex shader hosts draw oksl layers with, in GLSL: a quad in target
-// pixels (location 0, vec2, y down) with uvs (location 1, vec2), which it
-// writes at location 0 for the layer profiles' fragment shaders, and the
-// target size in its block (`size`, vec4, xy used). A host compiles it
-// once: compile(LAYER_VERTEX_GLSL, {profile = .Glsl, stage = .Vertex}).
-LAYER_VERTEX_GLSL :: #load("testdata/layer.vert", string)

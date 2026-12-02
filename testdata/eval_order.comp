@@ -1,7 +1,6 @@
 #version 310 es
 precision highp float;
 precision highp int;
-precision highp uimage2D;
 
 layout(local_size_x = 4, local_size_y = 4) in;
 
@@ -10,12 +9,24 @@ struct Pair {
     uint b;
 };
 
-layout(std430) buffer OutBuf {
-    uint w[];
+push EvalPush {
+    uint* w;
+    layout(rgba8) highp image2D rw_img;
+    mat2 uMatArr0;
+    mat2 uMatArr1;
 } out_buf;
 
-layout(r32ui) uniform highp uimage2D rw_img;
-uniform mat2 uMatArr[2];
+mat2 pick_mat(uint i) {
+    return i == 0u ? out_buf.uMatArr0 : out_buf.uMatArr1;
+}
+
+void img_store_u(ivec2 coord, uint v) {
+    imageStore(out_buf.rw_img, coord, vec4(float(v & 255u) / 255.0, 0.0, 0.0, 1.0));
+}
+
+uint img_load_u(ivec2 coord) {
+    return uint(round(imageLoad(out_buf.rw_img, coord).x * 255.0));
+}
 
 void set_val(out uint dst, uint val) {
     dst = val;
@@ -103,20 +114,20 @@ void main() {
     // imageStore with side-effecting value mutating coord, plus fenced read-back.
     ivec2 tile = ivec2(int(gid.x) * 7, int(gid.y) * 4);
     ivec2 ip = tile;
-    imageStore(rw_img, ip, uvec4(uint(bumpi(ip)) + seed * 10u));
+    img_store_u(ip, uint(bumpi(ip)) + seed * 10u);
     ivec2 ip2 = tile + ivec2(2, 0);
-    imageStore(rw_img, ip2 + ivec2(0, 2), uvec4(uint(ip2.x) + uint(bumpi(ip2)) + seed));
-    out_buf.w[base + 9u] = imageLoad(rw_img, tile).x * 1000u + imageLoad(rw_img, tile + ivec2(2, 2)).x;
+    img_store_u(ip2 + ivec2(0, 2), uint(ip2.x) + uint(bumpi(ip2)) + seed);
+    out_buf.w[base + 9u] = img_load_u(tile) * 1000u + img_load_u(tile + ivec2(2, 2));
     out_buf.w[base + 10u] = uint(ip.x * 100 + ip.y * 10 + ip2.x + ip2.y);
 
     // WAR + RAW image read-modify-write loop (both separate-statement and inline).
     ivec2 war_p = tile + ivec2(3, 1);
-    imageStore(rw_img, war_p, uvec4(seed));
+    img_store_u(war_p, seed);
     uint war_acc = 0u;
     for (int wi = 0; wi < 4; ++wi) {
-        uint prev = imageLoad(rw_img, war_p).x;
-        imageStore(rw_img, war_p, uvec4(prev + 10u));
-        imageStore(rw_img, war_p, imageLoad(rw_img, war_p) + uvec4(3u));
+        uint prev = img_load_u(war_p);
+        img_store_u(war_p, prev + 10u);
+        img_store_u(war_p, img_load_u(war_p) + 3u);
         war_acc = war_acc * 10u + (prev % 10u);
     }
 
@@ -159,16 +170,16 @@ void main() {
 
     // Uniform matrix array dynamic indexing with side-effecting subscripts.
     uint mn = 0u;
-    uint um0 = uint(uMatArr[mn++][mn].y * 10.0);
+    uint um0 = uint(pick_mat(mn++)[mn].y * 10.0);
     uint mr = 1u;
-    uint um1 = uint(uMatArr[mr][mr--].x * 10.0);
+    uint um1 = uint(pick_mat(mr)[mr--].x * 10.0);
     out_buf.w[base + 16u] = um0 * 100u + um1 + mn * 10u + mr;
 
     // Void `?:` arms (imageStore built-ins, void out calls, and inout-vs-plain-void calls).
     ivec2 vt_p = tile + ivec2(4, 0);
-    ((id & 1u) == 0u) ? imageStore(rw_img, vt_p, uvec4(seed + 5u)) : imageStore(rw_img, vt_p, uvec4(seed + 6u));
+    ((id & 1u) == 0u) ? img_store_u(vt_p, seed + 5u) : img_store_u(vt_p, seed + 6u);
     uint vf_v = 0u;
     ((id & 2u) == 0u) ? set_val(vf_v, seed + 11u) : set_val(vf_v, seed + 22u);
     ((id & 1u) == 0u) ? add_void(vf_v, 30u) : nop_void();
-    out_buf.w[base + 17u] = imageLoad(rw_img, vt_p).x * 100u + vf_v;
+    out_buf.w[base + 17u] = img_load_u(vt_p) * 100u + vf_v;
 }

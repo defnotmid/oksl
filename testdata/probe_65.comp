@@ -1,7 +1,7 @@
 #version 310 es
 // 65 invocations: two chunks, the second with one lane.
 layout(local_size_x = 65) in;
-buffer O { uint d[]; } o;
+push P { uint* d; } o;
 shared uint s[65];
 shared uint sum;
 void main() {

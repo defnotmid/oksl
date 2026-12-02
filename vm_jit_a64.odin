@@ -118,33 +118,14 @@ jit_a64_init_tables :: proc "contextless" () {
 	}
 }
 
-// Cold callback stub for an in-block .Texture/.Texture_Bias/.Texel_Fetch when
-// its channel has no bound image (ctx.chan[k].ptr == nil).
-@(private)
-A64_Tex_Stub :: struct {
-	unbound_patch: int,
-	ret_off:       int,
-	stub_off:      int,
-	stub_end:      int,
-	pc:            i32,
-	comp_mask:     u8,
-	n_dirty:       u8,
-	n_save:        u8,
-	dirty_slots:   [8]i32,
-	dirty_regs:    [8]u8,
-	save_regs:     [8]u8,
-}
-
 @(private)
 Jit_Arch_Emitter :: struct {
-	unbound_tex:    [dynamic]A64_Tex_Stub,
 	load_buf_calls: [4][dynamic]int,
 }
 
 @(private)
 jit_arch_init :: proc(e: ^Jit_Emitter, p: ^Program, num_slots: int, fma, f16c: bool, heap: runtime.Allocator) {
 	assert(uintptr(&jit_a64_tables) % 16 == 0)
-	e.unbound_tex = make([dynamic]A64_Tex_Stub, 0, 8, heap)
 	for i in 0 ..< 4 {
 		e.load_buf_calls[i] = make([dynamic]int, 0, 8, heap)
 	}
@@ -152,7 +133,6 @@ jit_arch_init :: proc(e: ^Jit_Emitter, p: ^Program, num_slots: int, fma, f16c: b
 
 @(private)
 jit_arch_reset :: proc(e: ^Jit_Emitter) {
-	clear(&e.unbound_tex)
 	for i in 0 ..< 4 {
 		clear(&e.load_buf_calls[i])
 	}
@@ -160,7 +140,6 @@ jit_arch_reset :: proc(e: ^Jit_Emitter) {
 
 @(private)
 jit_arch_destroy :: proc(e: ^Jit_Emitter, heap: runtime.Allocator) {
-	delete(e.unbound_tex)
 	for i in 0 ..< 4 {
 		delete(e.load_buf_calls[i])
 	}
@@ -1999,7 +1978,8 @@ a_emit_fetch_one :: proc(e: ^Jit_Emitter, comp_mask: u8, flip: bool) {
 // (possibly nil when len == 0), x2 = bufs[k].len (<= 2^32), pair 4 (v8, v9)
 // = 8 per-lane 32-bit word indices `idx * stride + offset`; returns loaded
 // words in pairs 0 ..< n (0 for any out-of-bounds word, wrapping 32 bits as
-// jit_help_load_buf and the interpreter do). Preserves v16..v31 and x19..x23.
+// SPIR-V and Metal do, same semantics as vm_run's buffer accessors).
+// Preserves v16..v31 and x19..x23.
 @(private)
 a_emit_load_buf_sub :: proc(e: ^Jit_Emitter, n: i32) {
 	// Fast bounds check across all 8 lanes via NEON umax + umaxv: if
@@ -3074,43 +3054,19 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 					pmov(e, 3, ya2)
 				}
 			}
-			stub := A64_Tex_Stub {
-				pc        = i32(pc),
-				comp_mask = comp_mask,
-			}
-			for cs, idx in e.cache {
-				if cs.slot < 0 || !cs.dirty {
-					continue
-				}
-				for r in e.rw[pc].reads {
-					if cs.slot >= r.start && cs.slot < r.start + r.n {
-						stub.dirty_slots[stub.n_dirty] = cs.slot
-						stub.dirty_regs[stub.n_dirty] = u8(8 + idx)
-						stub.n_dirty += 1
-						break
-					}
-				}
-			}
-			for &cs, idx in e.cache {
+			for &cs in e.cache {
 				if cs.slot < 0 {
 					continue
 				}
 				if (cs.slot >= dst && cs.slot < dst + 4) || cs.last_use <= e.pc {
 					cs = {slot = -1, last_use = -1, dirty = false, stamp = 0}
-				} else {
-					stub.save_regs[stub.n_save] = u8(8 + idx)
-					stub.n_save += 1
 				}
 			}
-			a_chan_record(e, i32(in_.k))
-			a_ldr_x(e, 15, A_X0, OFF_CHAN_PTR)
-			stub.unbound_patch = len(e.buf)
-			ai(e, 0xb400000f) // cbz x15, unbound_stub
 			if comp_mask != 0 {
+				a_chan_record(e, i32(in_.k))
+				a_ldr_x(e, 15, A_X0, OFF_CHAN_PTR)
 				a_emit_bound_tex(e, &code[pc], comp_mask)
 			}
-			stub.ret_off = len(e.buf)
-			append(&e.unbound_tex, stub)
 			for k in i32(0) ..< 4 {
 				if (comp_mask & (u8(1) << uint(k))) != 0 {
 					copy_to_dst(e, dst + k, u8(k))
@@ -3341,41 +3297,6 @@ jit_emit_fn :: proc(e: ^Jit_Emitter, p: ^Program, code: []Instr, is_init: bool) 
 	}
 	for ep in e.epilogues {
 		a_patch(e, ep, epilogue_off)
-	}
-	for &stub in e.unbound_tex {
-		stub.stub_off = len(e.buf)
-		a_land(e, stub.unbound_patch)
-		in_ := code[stub.pc]
-		for i in 0 ..< int(stub.n_dirty) {
-			jit_st_slot(e, stub.dirty_slots[i], stub.dirty_regs[i])
-		}
-		n_save := int(stub.n_save)
-		frame := u32(n_save * 32)
-		if n_save > 0 {
-			ai(e, 0xd10003ff | frame << 10) // sub sp, sp, #frame
-			for i in 0 ..< n_save {
-				a_pair_mem(e, false, stub.save_regs[i], A_SP, i64(i * 32))
-			}
-		}
-		if p.stage == .Compute {
-			ai(e, 0x39000000 | u32(OFF_CTX_LANES) << 10 | u32(A_CTX) << 5 | u32(A_EXEC)) // strb w22, [x19, #lanes]
-		}
-		fn := rawptr(jit_help_texel_fetch) if in_.op == .Texel_Fetch else rawptr(jit_help_texture)
-		a_call(e, fn, &code[stub.pc])
-		if n_save > 0 {
-			for i in 0 ..< n_save {
-				a_pair_mem(e, true, stub.save_regs[i], A_SP, i64(i * 32))
-			}
-			ai(e, 0x910003ff | frame << 10) // add sp, sp, #frame
-		}
-		for k in u8(0) ..< 4 {
-			if (stub.comp_mask & (u8(1) << k)) != 0 {
-				a_pair_mem(e, true, k, A_SLOTS, i64(in_.dst + i32(k)) * 32)
-			}
-		}
-		back := a_branch(e, -1)
-		a_patch(e, back, stub.ret_off)
-		stub.stub_end = len(e.buf)
 	}
 	// The bound channels' subroutines the code calls (decode_sub last: the
 	// others call it).

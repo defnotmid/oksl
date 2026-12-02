@@ -1134,7 +1134,7 @@ void main() {
 // ---- Check 1: triangle + all_types -----------------------------------------------------
 
 check_triangle :: proc(ctx: ^Vk_Ctx) -> bool {
-	p, errs, ok := oksl.compile_pipeline({vertex = VS_SRC, fragment = FS_SRC}, {layout = .Oplat})
+	p, errs, ok := oksl.compile_pipeline({vertex = VS_SRC, fragment = FS_SRC})
 	defer oksl.destroy_pipeline(p)
 	if !ok {
 		fmt.eprint(oksl.format_errors(errs))
@@ -1177,7 +1177,7 @@ check_triangle :: proc(ctx: ^Vk_Ctx) -> bool {
 	defer delete(pos)
 	varys := make([]f32, 3 * p.vertex.varying_floats)
 	defer delete(varys)
-	oksl.run_vertex(&p.vertex.program, push_bytes, nil, 3, pos, varys, &scratch)
+	oksl.run_vertex(&p.vertex.program, push_bytes, 3, pos, varys, &scratch)
 	fvar := []oksl.Varying{{a = {varys[0], varys[1], varys[2], varys[3]}}}
 	cpu_px := make([]u8, W * H * 4)
 	defer delete(cpu_px)
@@ -1192,13 +1192,13 @@ check_triangle :: proc(ctx: ^Vk_Ctx) -> bool {
 }
 
 check_all_types :: proc(ctx: ^Vk_Ctx) -> bool {
-	vm, verrs, vok := oksl.compile(FULLSCREEN_VS, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	vm, verrs, vok := oksl.compile(FULLSCREEN_VS, {profile = .Glsl, stage = .Vertex})
 	defer oksl.destroy(vm)
 	if !vok {
 		fmt.eprint(oksl.format_errors(verrs))
 		return false
 	}
-	fm, ferrs, fok := oksl.compile(ALL_TYPES_FS, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	fm, ferrs, fok := oksl.compile(ALL_TYPES_FS, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(fm)
 	if !fok {
 		fmt.eprint(oksl.format_errors(ferrs))
@@ -1259,13 +1259,13 @@ check_all_types :: proc(ctx: ^Vk_Ctx) -> bool {
 // ---- Check 2: discard terminating ------------------------------------------------------
 
 check_discard_terminate :: proc(ctx: ^Vk_Ctx) -> bool {
-	vm, verrs, vok := oksl.compile(FULLSCREEN_VS, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	vm, verrs, vok := oksl.compile(FULLSCREEN_VS, {profile = .Glsl, stage = .Vertex})
 	defer oksl.destroy(vm)
 	if !vok {
 		fmt.eprint(oksl.format_errors(verrs))
 		return false
 	}
-	fm, ferrs, fok := oksl.compile(DISCARD_TERM_FS, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	fm, ferrs, fok := oksl.compile(DISCARD_TERM_FS, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(fm)
 	if !fok {
 		fmt.eprint(oksl.format_errors(ferrs))
@@ -1316,7 +1316,7 @@ check_discard_terminate :: proc(ctx: ^Vk_Ctx) -> bool {
 // ---- Check 3: indexed depth through a pointer ------------------------------------------
 
 check_indexed_depth :: proc(ctx: ^Vk_Ctx) -> bool {
-	p, errs, ok := oksl.compile_pipeline({vertex = R2_VS_SRC, fragment = R2_FS_SRC}, {layout = .Oplat})
+	p, errs, ok := oksl.compile_pipeline({vertex = R2_VS_SRC, fragment = R2_FS_SRC})
 	defer oksl.destroy_pipeline(p)
 	if !ok {
 		fmt.eprint(oksl.format_errors(errs))
@@ -1385,7 +1385,7 @@ check_indexed_depth :: proc(ctx: ^Vk_Ctx) -> bool {
 		vp: [1][4]f32
 		vv := make([]f32, p.vertex.varying_floats)
 		defer delete(vv)
-		oksl.run_vertex(&p.vertex.program, push_bytes, nil, 1, vp[:], vv, &scratch, {first_vertex = vtx, spans = spans})
+		oksl.run_vertex(&p.vertex.program, push_bytes, 1, vp[:], vv, &scratch, {first_vertex = vtx, spans = spans})
 		vert_pos[vtx] = vp[0]
 		copy(vert_var[vtx * p.vertex.varying_floats:], vv)
 	}
@@ -1451,13 +1451,13 @@ void mainImage(out vec4 c, in vec2 p) {
 	c = vec4(uv.x * uScale, uv.y, iTime * 0.25, 1.0);
 }
 `
-	vm, verrs, vok := oksl.compile(vs_src, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	vm, verrs, vok := oksl.compile(vs_src, {profile = .Glsl, stage = .Vertex})
 	defer oksl.destroy(vm)
 	if !vok {
 		fmt.eprint(oksl.format_errors(verrs))
 		return false
 	}
-	fm, ferrs, fok := oksl.compile(fs_src, {profile = .Shadertoy, stage = .Fragment, layout = .Oplat})
+	fm, ferrs, fok := oksl.compile(fs_src, {profile = .Shadertoy, stage = .Fragment})
 	defer oksl.destroy(fm)
 	if !fok {
 		fmt.eprint(oksl.format_errors(ferrs))
@@ -1540,13 +1540,13 @@ void main() {
 	), 0.0, 1.0);
 	fragColor = vec4(rgb, 1.0);
 }`
-	vm, verrs, vok := oksl.compile(vs_src, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	vm, verrs, vok := oksl.compile(vs_src, {profile = .Glsl, stage = .Vertex})
 	defer oksl.destroy(vm)
 	if !vok {
 		fmt.eprint(oksl.format_errors(verrs))
 		return false
 	}
-	fm, ferrs, fok := oksl.compile(fs_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	fm, ferrs, fok := oksl.compile(fs_src, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(fm)
 	if !fok {
 		fmt.eprint(oksl.format_errors(ferrs))
@@ -1657,7 +1657,7 @@ void main() {
 	vec4 b = helper(d.tex, d.smp_b, v_uv * 1.5, d.lod);
 	fragColor = 0.5 * (a + b);
 }`
-	pipe_m, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src}, {layout = .Oplat})
+	pipe_m, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src})
 	defer oksl.destroy_pipeline(pipe_m)
 	if !ok {
 		fmt.eprint(oksl.format_errors(errs))
@@ -1789,13 +1789,13 @@ void main() {
 	vec4 f = texelFetch(d.arr, ivec3(1, 2, int(d.layer)), 0);
 	fragColor = vec4(0.5 * (s.rgb + f.rgb), float(sz.z) * 0.25);
 }`
-	vm, verrs, vok := oksl.compile(vs_src, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	vm, verrs, vok := oksl.compile(vs_src, {profile = .Glsl, stage = .Vertex})
 	defer oksl.destroy(vm)
 	if !vok {
 		fmt.eprint(oksl.format_errors(verrs))
 		return false
 	}
-	fm, ferrs, fok := oksl.compile(fs_src, {profile = .Glsl, stage = .Fragment, layout = .Oplat})
+	fm, ferrs, fok := oksl.compile(fs_src, {profile = .Glsl, stage = .Fragment})
 	defer oksl.destroy(fm)
 	if !fok {
 		fmt.eprint(oksl.format_errors(ferrs))
@@ -1882,13 +1882,13 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 	vec2 uv = fragCoord / iResolution.xy;
 	fragColor = texture(iChannel0, uv) * uGain;
 }`
-	vm, verrs, vok := oksl.compile(vs_src, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	vm, verrs, vok := oksl.compile(vs_src, {profile = .Glsl, stage = .Vertex})
 	defer oksl.destroy(vm)
 	if !vok {
 		fmt.eprint(oksl.format_errors(verrs))
 		return false
 	}
-	fm, ferrs, fok := oksl.compile(fs_src, {profile = .Shadertoy, stage = .Fragment, layout = .Oplat})
+	fm, ferrs, fok := oksl.compile(fs_src, {profile = .Shadertoy, stage = .Fragment})
 	defer oksl.destroy(fm)
 	if !fok {
 		fmt.eprint(oksl.format_errors(ferrs))
@@ -1976,13 +1976,13 @@ void main() {
 	v_uv = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
 	gl_Position = vec4(pos, 0.0, 1.0);
 }`
-	vm, verrs, vok := oksl.compile(vs_src, {profile = .Glsl, stage = .Vertex, layout = .Oplat})
+	vm, verrs, vok := oksl.compile(vs_src, {profile = .Glsl, stage = .Vertex})
 	defer oksl.destroy(vm)
 	if !vok {
 		fmt.eprint(oksl.format_errors(verrs))
 		return false
 	}
-	fm, ferrs, fok := oksl.compile(fs_src, {profile = profile, stage = .Fragment, layout = .Oplat})
+	fm, ferrs, fok := oksl.compile(fs_src, {profile = profile, stage = .Fragment})
 	defer oksl.destroy(fm)
 	if !fok {
 		fmt.eprint(oksl.format_errors(ferrs))
@@ -2124,7 +2124,7 @@ void main() {
 		hist:        u64,
 		size:        [2]u32,
 	}
-	m, errs, ok := oksl.compile(comp_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	m, errs, ok := oksl.compile(comp_src, {profile = .Glsl, stage = .Compute})
 	defer oksl.destroy(m)
 	if !ok {
 		fmt.eprint(oksl.format_errors(errs))
@@ -2218,7 +2218,7 @@ void main() {
 	return max_u8 <= 1 && max_rw_u8 <= 1 && hist_ok
 }
 
-NV12_OPLAT_SRC :: #load("../../testdata/oplat/nv12.comp", string)
+NV12_OPLAT_SRC :: #load("../../testdata/nv12.comp", string)
 
 check_compute_nv12 :: proc(ctx: ^Vk_Ctx) -> bool {
 	Nv12Push :: struct {
@@ -2229,7 +2229,7 @@ check_compute_nv12 :: proc(ctx: ^Vk_Ctx) -> bool {
 		kv:          [4]i32,
 		size:        [4]u32,
 	}
-	m, errs, ok := oksl.compile(NV12_OPLAT_SRC, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	m, errs, ok := oksl.compile(NV12_OPLAT_SRC, {profile = .Glsl, stage = .Compute})
 	defer oksl.destroy(m)
 	if !ok {
 		fmt.eprint(oksl.format_errors(errs))
@@ -2429,7 +2429,7 @@ void main() {
 `
 
 check_pointee_matrices :: proc(ctx: ^Vk_Ctx) -> bool {
-	p, errs, ok := oksl.compile_pipeline({vertex = PA_VS_SRC, fragment = PA_FS_SRC}, {layout = .Oplat})
+	p, errs, ok := oksl.compile_pipeline({vertex = PA_VS_SRC, fragment = PA_FS_SRC})
 	defer oksl.destroy_pipeline(p)
 	if !ok {
 		fmt.eprint(oksl.format_errors(errs))
@@ -2531,7 +2531,7 @@ check_pointee_matrices :: proc(ctx: ^Vk_Ctx) -> bool {
 		vpos: [len(verts)][4]f32
 		vvar := make([]f32, len(verts) * p.vertex.varying_floats)
 		defer delete(vvar)
-		oksl.run_vertex(&p.vertex.program, push_bytes, nil, len(verts), vpos[:], vvar, &scratch, {spans = spans, instance = inst_id})
+		oksl.run_vertex(&p.vertex.program, push_bytes, len(verts), vpos[:], vvar, &scratch, {spans = spans, instance = inst_id})
 		x0, x1 := vpos[0].x, vpos[1].x
 		y0, y1 := vpos[0].y, vpos[2].y
 		c_vals: [4][4]f32
@@ -2599,9 +2599,9 @@ check_pointee_matrices :: proc(ctx: ^Vk_Ctx) -> bool {
 }
 
 check_pointee_handles :: proc(ctx: ^Vk_Ctx) -> bool {
-	vs_src :: #load("../../testdata/oplat/pointee_handles.vert", string)
-	fs_src :: #load("../../testdata/oplat/pointee_handles.frag", string)
-	pm, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src}, {layout = .Oplat})
+	vs_src :: #load("../../testdata/pointee_handles.vert", string)
+	fs_src :: #load("../../testdata/pointee_handles.frag", string)
+	pm, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src})
 	defer oksl.destroy_pipeline(pm)
 	if !ok {
 		fmt.eprint(oksl.format_errors(errs))
@@ -2722,7 +2722,7 @@ void main() {
 	fragColor = 0.5 * (c1 + c3) * d.mat[0].tint;
 }
 `
-	pm, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src}, {layout = .Oplat})
+	pm, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src})
 	defer oksl.destroy_pipeline(pm)
 	if !ok {
 		fmt.eprint(oksl.format_errors(errs))
@@ -2892,7 +2892,7 @@ void main() {
 	fragColor = vec4(a.x * 0.25 + b.y * 0.25 + c.z * 0.25, float(d + e + f) / 255.0, a.w, 1.0);
 }
 `
-	p, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src}, {layout = .Oplat})
+	p, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src})
 	defer oksl.destroy_pipeline(p)
 	if !ok {
 		fmt.eprint(oksl.format_errors(errs))
@@ -3009,7 +3009,7 @@ void main() {
 	fragColor = (0.4 * at(p) + 0.35 * sample_at(uv) + 0.25 * weighted(p, u.neg_i)) * u.block[0].tint;
 }
 `
-	pm, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src}, {layout = .Oplat})
+	pm, errs, ok := oksl.compile_pipeline({vertex = vs_src, fragment = fs_src})
 	defer oksl.destroy_pipeline(pm)
 	if !ok {
 		fmt.eprint(oksl.format_errors(errs))
@@ -3155,7 +3155,7 @@ void main() {
 		f16_wo, f16_rw: u32,
 		meta:           u64,
 	}
-	m, errs, ok := oksl.compile(src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	m, errs, ok := oksl.compile(src, {profile = .Glsl, stage = .Compute})
 	defer oksl.destroy(m)
 	if !ok {
 		fmt.eprint(oksl.format_errors(errs))
@@ -3265,13 +3265,13 @@ void main() {
 	}
 	imageStore(r.dst, p, texelFetch(r.src_tex, p, 0) * 2.0);
 }`
-	mm, merrs, mok := oksl.compile(mip_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	mm, merrs, mok := oksl.compile(mip_src, {profile = .Glsl, stage = .Compute})
 	defer oksl.destroy(mm)
 	if !mok {
 		fmt.eprint(oksl.format_errors(merrs))
 		return false
 	}
-	rm, rerrs, rok := oksl.compile(read_mip_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	rm, rerrs, rok := oksl.compile(read_mip_src, {profile = .Glsl, stage = .Compute})
 	defer oksl.destroy(rm)
 	if !rok {
 		fmt.eprint(oksl.format_errors(rerrs))
@@ -3399,7 +3399,7 @@ void main() {
 		imageStore(d.dst16, p, vec4(-2.0 + float(p.x) * 0.5, 4.5 - float(p.y) * 0.25, 0.25, 1.0));
 	}
 }`
-	dm, derrs, dok := oksl.compile(dual_src, {profile = .Glsl, stage = .Compute, layout = .Oplat})
+	dm, derrs, dok := oksl.compile(dual_src, {profile = .Glsl, stage = .Compute})
 	defer oksl.destroy(dm)
 	if !dok {
 		fmt.eprint(oksl.format_errors(derrs))
