@@ -104,9 +104,9 @@ main :: proc() {
 	defer oksl.scratch_destroy(&scratch)
 
 	for path in names {
-		name := filepath.stem(path)
+		name := filepath.base(path)
 		checks += 1
-		if name == "bound_channels" {
+		if name == "bound_channels.frag" {
 			detail, ok := bound_channels_oplat_check(&g, out_dir, &scratch)
 			if !ok {
 				failed += 1
@@ -138,7 +138,7 @@ main :: proc() {
 			rec_ptr = g.up_ptr
 			span_buf[0] = {base = u64(rec_ptr), bytes = g.up_cpu[:padded]}
 			spans = span_buf[:]
-		} else if name == "pointee_handles" {
+		} else if name == "pointee_handles.frag" {
 			words := slice.reinterpret([]u32, g.up_cpu[:32])
 			words[0] = u32(g.tex[0])
 			words[1] = u32(g.smp_lin_rep)

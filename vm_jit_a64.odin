@@ -52,6 +52,8 @@ Jit_A64_Tables :: struct #align(64) {
 	d_hi:      [2]f64,
 	f256:      [4]f32,
 	inv256:    [4]f32,
+	f32768:    [4]f32,
+	i256:      [4]i32,
 	// quad_level8's constants.
 	ql:        [10][4]u32,
 }
@@ -66,6 +68,8 @@ Jit_A64_Tables :: struct #align(64) {
 @(private) A64_OFF_DHI :: u32(offset_of(Jit_A64_Tables, d_hi))
 @(private) A64_OFF_F256 :: u32(offset_of(Jit_A64_Tables, f256))
 @(private) A64_OFF_INV256 :: u32(offset_of(Jit_A64_Tables, inv256))
+@(private) A64_OFF_F32768 :: u32(offset_of(Jit_A64_Tables, f32768))
+@(private) A64_OFF_I256 :: u32(offset_of(Jit_A64_Tables, i256))
 @(private) A64_OFF_QL :: u32(offset_of(Jit_A64_Tables, ql))
 @(private) A64_OFF_DEG2RAD :: u32(offset_of(Jit_A64_Tables, deg2rad))
 @(private) A64_OFF_RAD2DEG :: u32(offset_of(Jit_A64_Tables, rad2deg))
@@ -82,7 +86,11 @@ Jit_A64_Tables :: struct #align(64) {
 #assert(offset_of(Jit_A64_Tables, d_hi) % 16 == 0)
 #assert(offset_of(Jit_A64_Tables, f256) % 16 == 0)
 #assert(offset_of(Jit_A64_Tables, inv256) % 16 == 0)
+#assert(offset_of(Jit_A64_Tables, f32768) % 16 == 0)
+#assert(offset_of(Jit_A64_Tables, i256) % 16 == 0)
 #assert(offset_of(Jit_A64_Tables, ql) % 16 == 0)
+
+@(private) OFF_CI_FN512 :: i32(offset_of(Chan_Img, fn512))
 
 #assert(align_of(Jit_A64_Tables) >= 16)
 
@@ -111,6 +119,8 @@ jit_a64_init_tables :: proc "contextless" () {
 	t.d_hi = 2147483646.0
 	t.f256 = 256
 	t.inv256 = 1.0 / 256
+	t.f32768 = 32768.0
+	t.i256 = 256
 	// FLT_MIN, 2^24, sqrt(0.5)'s bits, C0..C5, 24.
 	ql := [10]u32{0x0080_0000, 0x4b80_0000, 0x3f35_04f3, 0x3FB8AA72, 0xBF38A0F9, 0x3EF5A9EC, 0xBEBBA56E, 0x3EA2EAB7, 0xBE531AE5, 0x41c0_0000}
 	for v, i in ql {
@@ -214,6 +224,7 @@ when ODIN_OS == .Darwin {
 @(private) V_FADD :: u32(0x4e20d400)
 @(private) V_FSUB :: u32(0x4ea0d400)
 @(private) V_FMUL :: u32(0x6e20dc00)
+@(private) V_FMLA :: u32(0x4e20cc00)
 @(private) V_FDIV :: u32(0x6e20fc00)
 @(private) V_FMAXNM :: u32(0x4e20c400)
 @(private) V_FMINNM :: u32(0x4ea0c400)
@@ -683,22 +694,26 @@ a_math_call :: proc(e: ^Jit_Emitter, in_ptr: ^Instr, i: i32) {
 // ---- bound channels -----------------------------------------------------------------------
 //
 // The rule of both engines (Channel_Filter, vm_run.odin), in x86's routes:
-// sample_sub (texture(), textureLod, textureGrad: one level Nearest with
-// both axes clamped in registers, else every level a lane uses, ascending,
-// its taps decoded and blended), fetch_sub (texelFetch of levels or
+// sample_sub (texture(), textureLod, textureGrad: route 1 for one-level
+// clamped Nearest in registers, route 2 for stackless one-level Rgba8 Linear
+// in v0..v15 with 64-bit ldr d interior pair loads or an inline seam path,
+// else the general path across every active level ascending, with ldr d
+// interior pair loads for Rgba8), fetch_sub (texelFetch of levels or
 // layers) and, in each texelFetch, one level inline; decode_sub reads
 // texels. A texture instruction stays in its basic block, so the
 // subroutines preserve v16..v31 (the slot cache), x17 and x19..x23, take
 // v0..v15 and x0..x16, and keep their per-lane state in those or a frame
 // on the stack.
 //
-// NEON has no gather: each lane's texel index goes to w3..w10 (umov) and
-// each lane is loaded alone, with an ldr of that register offset (the
-// element's shift applied), all eight issued before the zips that gather
-// them; ldr q of a whole texel and a 4x4 transpose for F32x4. A lane that
-// reads nothing (texelFetch out of range) takes index 0, a texel every
-// image has, and its result is masked to 0 after.
-// Coordinates scale in f64 (fcvtl), as on x86 without FMA3, exactly.
+// NEON has no gather: outside the Rgba8 linear pair-load interior paths,
+// each lane's texel index goes to a GPR (umov) and each lane is loaded
+// alone, with an ldr of that register offset (the element's shift applied);
+// ldr q of a whole texel and a 4x4 transpose for F32x4. A lane that reads
+// nothing (texelFetch out of range) takes index 0, a texel every image
+// has, and its result is masked to 0 after.
+// Linear axes scale with an f32 fmla two-product when side <= 32768 and
+// (for Repeat) |c| < 32768, falling back to f64 (fcvtl) otherwise, matching
+// x86's FMA3 path bit for bit; Nearest (outside route 1) scales in f64.
 
 @(private) V_FCVTL_2D :: u32(0x0e617800)
 @(private) V_FCVTL2_2D :: u32(0x4e617800)
@@ -790,6 +805,7 @@ a_lane_idx :: proc(e: ^Jit_Emitter, r: u8) {
 @(private) A_LDR_H :: u32(0x7c605800)
 @(private) A_LDR_S :: u32(0xbc605800)
 @(private) A_LDR_D :: u32(0xfc605800)
+@(private) A_LDR_D_UXTW :: u32(0xfc604800)
 @(private) A_LDR_Q :: u32(0x3ce05800)
 @(private) V_ZIP1_4S :: u32(0x4e803800)
 
@@ -1149,6 +1165,234 @@ a_chan_axis_i32 :: proc(e: ^Jit_Emitter) {
 	a_v2(e, V_XTN2, 13, 9)
 }
 
+// TwoProduct linear axis core (FMLA): f in pair 0 ([0, 1] Clamp, (-1, 1) Repeat),
+// N = 512 * n (f32) in q_n; outputs raw index floor(T) >> 8 in pair 4 and weight
+// in [0, 256] in pair 6. Uses ONLY v0..v15 (preserves v16..v31 and x0..x14).
+@(private)
+a_chan_lin_twoprod :: proc(e: ^Jit_Emitter, q_n: u8) {
+	p3q(e, V_FMUL, 1, 0, q_n)   // q = f * N
+	p2(e, V_FNEG, 2, 1)         // -q
+	p3q(e, V_FMLA, 2, 0, q_n)   // e = f * N - q
+	p2(e, V_FRINTM, 0, 1)       // floor(q)
+	p3(e, V_FCMEQ, 1, 1, 0)     // whole = (q == floor(q))
+	p2(e, V_FCMLT0, 4, 2)       // e < 0
+	p2(e, V_FCMEQ0, 5, 2)       // e == 0
+	p3(e, V_AND, 4, 4, 1)       // whole & (e < 0)
+	p3(e, V_AND, 5, 5, 1)       // tie = whole & (e == 0)
+	p2(e, V_FCVTZS, 0, 0)       // i32(floor(q))
+	p3(e, V_ADD, 0, 0, 4)       // floor(2x)
+	a_tab(e, 15, A64_OFF_I256)
+	p3q(e, V_SUB, 2, 0, 15)     // A = floor(2x) - 256
+	p2(e, 0x4f370400, 4, 2)     // sshr #9 -> raw index
+	a_imm(e, MOVI_ONE, 15)
+	p3q(e, V_ADD, 6, 2, 15)     // A + 1
+	p2(e, 0x4f3f0400, 6, 6)     // sshr #1 -> (A + 1) >> 1
+	p3(e, V_AND, 2, 2, 6)
+	p3(e, V_AND, 2, 2, 5)
+	p3q(e, V_AND, 2, 2, 15)     // odd A tie
+	p3(e, V_SUB, 6, 6, 2)       // round_even(T)
+	p2(e, 0x4f285400, 3, 4)     // index << 8
+	p3(e, V_SUB, 6, 6, 3)       // weight in [0, 256]
+}
+
+// One Linear axis for sample_sub general path with fmla when size <= 32768
+// and |c| < 32768, else falling back to a_chan_axis. Matches a_chan_axis output:
+// pair 6 = i0, pair 5 = i1, pair 4 = integer weight. Preserves v16..v31, w1, w11..w14, x0, x2.
+@(private)
+a_chan_axis_lin_fma :: proc(e: ^Jit_Emitter, ax: i32, f_c: i64) {
+	a_ldr_w(e, A_X16, A_X2, OFF_LV_SIZE + ax * 4)
+	ai(e, 0x7140221f) // cmp w16, #32768
+	slow_size := a_branch(e, 8) // b.hi
+
+	a_pair_mem(e, true, 0, A_SP, f_c)
+	a_ldrb(e, 15, A_X0, OFF_CI_WRAP + ax)
+	clamp_in := a_cbz(e, 15, false)
+
+	p2(e, V_FABS, 1, 0)
+	a_tab(e, 15, A64_OFF_F32768)
+	pq3(e, V_FCMGT, 1, 15, 1) // 32768 > |c|
+	a_v3(e, V_AND, 2, 2, 3)
+	a_v2(e, V_UMINV, 2, 2)
+	ai(e, 0x1e260000 | 2 << 5 | 15) // fmov w15, s2
+	ai(e, 0x310005ff)                // cmn w15, #1
+	slow_range := a_branch(e, A_NE)
+	p2(e, V_FRINTZ, 1, 0)
+	p3(e, V_FSUB, 0, 0, 1)
+	in_ready := a_branch(e, -1)
+
+	a_land(e, clamp_in)
+	p2(e, V_FCMGT0, 1, 0)
+	p3(e, V_AND, 0, 0, 1)
+	a_imm(e, FMOV_ONE, 15)
+	p3q(e, V_FMINNM, 0, 0, 15)
+
+	a_land(e, in_ready)
+	a_bcast_w(e, 14, A_X2, OFF_LV_SIZE + ax * 4)
+	ai(e, 0x4f295400 | 14 << 5 | 14) // shl v14.4s, v14.4s, #9 -> 512 * size
+	a_v2(e, V_SCVTF, 14, 14)
+	a_chan_lin_twoprod(e, 14) // pair 4 = raw_idx, pair 6 = w
+
+	a_ldrb(e, 15, A_X0, OFF_CI_WRAP + ax)
+	clamp_out := a_cbz(e, 15, false)
+	a_bcast_w(e, 14, A_X2, OFF_LV_SIZE + ax * 4)
+	for _ in 0 ..< 2 {
+		p2(e, V_CMLT0, 3, 4)
+		p3q(e, V_AND, 3, 3, 14)
+		p3(e, V_ADD, 4, 4, 3)
+	}
+	a_imm(e, MOVI_ONE, 15)
+	p3q(e, V_ADD, 5, 4, 15)
+	p3q(e, V_CMEQ, 3, 5, 14)
+	p3(e, V_BIC, 5, 5, 3)
+	pmov(e, 2, 4)
+	wrap_done := a_branch(e, -1)
+
+	a_land(e, clamp_out)
+	a_imm(e, V_ZERO, 15)
+	a_bcast_w(e, 14, A_X2, OFF_LV_MAX + ax * 4)
+	a_imm(e, MOVI_ONE, 0)
+	p3q(e, V_ADD, 5, 4, 0)
+	p3q(e, V_SMAX, 2, 4, 15)
+	p3q(e, V_SMIN, 2, 2, 14)
+	p3q(e, V_SMAX, 5, 5, 15)
+	p3q(e, V_SMIN, 5, 5, 14)
+
+	a_land(e, wrap_done)
+	pmov(e, 4, 6)
+	pmov(e, 6, 2)
+	if ax == 1 {
+		a_bcast_w(e, 14, A_X2, OFF_LV_PITCH)
+		p3q(e, V_MUL, 6, 6, 14)
+		p3q(e, V_MUL, 5, 5, 14)
+		a_ldr_w(e, A_X16, A_X0, OFF_CI_NLAYERS)
+		a_cmp_w(e, A_X16, 1)
+		one := a_branch(e, A_LS)
+		a_add_imm(e, A_X16, A_X0, OFF_CI_LPITCH)
+		ai(e, 0xb86e7a10) // ldr w16, [x16, x14, lsl #2]
+		a_dup_s(e, 14, A_X16)
+		a_pair_mem(e, true, 3, A_SP, A_SF_LAYER)
+		p3q(e, V_MUL, 3, 3, 14)
+		p3(e, V_ADD, 6, 6, 3)
+		p3(e, V_ADD, 5, 5, 3)
+		a_land(e, one)
+	}
+	done := a_branch(e, -1)
+
+	a_land(e, slow_size)
+	a_land(e, slow_range)
+	a_chan_axis(e, ax, f_c, false, true)
+	a_land(e, done)
+}
+
+// One 1-level Linear axis in registers v0..v15 for sample_sub route == 2:
+// `ax == 0` reads coord from pair 0; `ax == 1` loads from [sp + c_off].
+// Leaves pair 4 = wrapped/raw idx, pair 6 = weight, w15 bit 31 = seam flag.
+@(private)
+a_chan_axis_1lvl :: proc(e: ^Jit_Emitter, ax: i32, c_off: i64, slow_ranges: ^[dynamic]int) {
+	if ax == 1 {
+		a_pair_mem(e, true, 0, A_SP, c_off)
+	}
+	a_ldrb(e, 15, A_X0, OFF_CI_WRAP + ax)
+	clamp_in := a_cbz(e, 15, false)
+
+	p2(e, V_FABS, 1, 0)
+	a_tab(e, 15, A64_OFF_F32768)
+	pq3(e, V_FCMGT, 1, 15, 1)
+	a_v3(e, V_AND, 2, 2, 3)
+	a_v2(e, V_UMINV, 2, 2)
+	ai(e, 0x1e260000 | 2 << 5 | 15) // fmov w15, s2
+	ai(e, 0x310005ff)                // cmn w15, #1
+	append(slow_ranges, a_branch(e, A_NE))
+	p2(e, V_FRINTZ, 1, 0)
+	p3(e, V_FSUB, 0, 0, 1)
+	a_bcast_w(e, 14, A_X0, OFF_CI_FN512 + ax * 4)
+	a_chan_lin_twoprod(e, 14)
+	a_bcast_w(e, 14, A_X2, OFF_LV_SIZE + ax * 4)
+	for _ in 0 ..< 2 {
+		p2(e, V_CMLT0, 3, 4)
+		p3q(e, V_AND, 3, 3, 14)
+		p3(e, V_ADD, 4, 4, 3)
+	}
+	done := a_branch(e, -1)
+
+	a_land(e, clamp_in)
+	p2(e, V_FCMGT0, 1, 0)
+	p3(e, V_AND, 0, 0, 1)
+	a_imm(e, FMOV_ONE, 15)
+	p3q(e, V_FMINNM, 0, 0, 15)
+	a_bcast_w(e, 14, A_X0, OFF_CI_FN512 + ax * 4)
+	a_chan_lin_twoprod(e, 14)
+
+	a_land(e, done)
+	a_bcast_w(e, 14, A_X2, OFF_LV_MAX + ax * 4)
+	a_imm(e, MOVI_ONE, 15)
+	a_v3(e, V_SUB, 14, 14, 15) // size - 2
+	pq3(e, V_SUB, 0, 14, 4)
+	p3(e, V_ORR, 0, 0, 4)
+	a_or_lanes(e, 15, 0, 1)
+}
+
+// Transposes 8 blended RGBA lanes in v4..v11 -> pairs 0..3 (v0..v7) using ONLY v0..v15.
+@(private)
+a_emit_rgba8_transpose :: proc(e: ^Jit_Emitter) {
+	// Transpose h=1 (v8..v11) -> v1, v3, v8 (ch2_hi), v9 (ch3_hi), then h=0 (v4..v7) -> v0, v2, v4, v6.
+	a_v3(e, V_TRN1, 12, 8, 9)
+	a_v3(e, V_TRN2, 13, 8, 9)
+	a_v3(e, V_TRN1, 14, 10, 11)
+	a_v3(e, V_TRN2, 15, 10, 11)
+	a_v3(e, V_TRN1_2D, 1, 12, 14)
+	a_v3(e, V_TRN2_2D, 8, 12, 14)
+	a_v3(e, V_TRN1_2D, 3, 13, 15)
+	a_v3(e, V_TRN2_2D, 9, 13, 15)
+
+	a_v3(e, V_TRN1, 12, 4, 5)
+	a_v3(e, V_TRN2, 13, 4, 5)
+	a_v3(e, V_TRN1, 14, 6, 7)
+	a_v3(e, V_TRN2, 15, 6, 7)
+	a_v3(e, V_TRN1_2D, 0, 12, 14)
+	a_v3(e, V_TRN2_2D, 4, 12, 14)
+	a_v3(e, V_TRN1_2D, 2, 13, 15)
+	a_v3(e, V_TRN2_2D, 6, 13, 15)
+
+	a_v3(e, V_ORR, 5, 8, 8)
+	a_v3(e, V_ORR, 7, 9, 9)
+}
+
+// Interior 64-bit ldr-d Rgba8 load + vertical/horizontal bilinear blend (into v4..v11)
+// without transpose, using ONLY v0..v15 (preserves v16..v31, x0..x2, w11).
+// Expects: v0=wx.8h, v1=(256-wx).8h, v2=wy.8h, v3=(256-wy).8h,
+//          v8..v9 (pair 4) = idx00_bytes, x15 = row0 ptr, x16 = row1 ptr.
+@(private)
+a_emit_rgba8_interior_core :: proc(e: ^Jit_Emitter) {
+	ai(e, 0x4e083d03) // umov x3, v8.d[0]
+	ai(e, 0xd360fc64) // lsr x4, x3, #32
+	ai(e, 0x4e183d05) // umov x5, v8.d[1]
+	ai(e, 0xd360fca6) // lsr x6, x5, #32
+	ai(e, 0x4e083d27) // umov x7, v9.d[0]
+	ai(e, 0xd360fce8) // lsr x8, x7, #32
+	ai(e, 0x4e183d29) // umov x9, v9.d[1]
+	ai(e, 0xd360fd2a) // lsr x10, x9, #32
+
+	for l in u32(0) ..< 8 {
+		widx := 3 + l
+		ai(e, A_LDR_D_UXTW | widx << 16 | 15 << 5 | 12) // ldr d12, [x15, w(3+l), uxtw] = {c00, c10}
+		ai(e, A_LDR_D_UXTW | widx << 16 | 16 << 5 | 13) // ldr d13, [x16, w(3+l), uxtw] = {c01, c11}
+		a_v2(e, V_UXTL_8H, 12, 12)
+		a_v2(e, V_UXTL_8H, 13, 13)
+		a_elem_h(e, V_MUL_8H_E, 12, 12, 3, l)   // c_row0 * (256 - wy)
+		a_elem_h(e, V_MLA_8H_E, 12, 13, 2, l)   // + c_row1 * wy = {col0, col1}
+		a_elem_h(e, V_UMULL_4S_E, 14, 12, 1, l) // col0 * (256 - wx)
+		a_elem_h(e, V_UMLAL2_4S_E, 14, 12, 0, l)
+		a_v2(e, V_UCVTF_F16, 4 + u8(l), 14)     // lane l -> v(4 + l)
+	}
+}
+
+@(private)
+a_emit_rgba8_interior_blend :: proc(e: ^Jit_Emitter) {
+	a_emit_rgba8_interior_core(e)
+	a_emit_rgba8_transpose(e)
+}
+
 // fmul by element: d = n * m.s[i], 4 lanes (q) or 2.
 @(private)
 a_fmul_elem :: #force_inline proc(e: ^Jit_Emitter, d, n, m: u8, i: u32, q: bool) {
@@ -1409,7 +1653,7 @@ a_emit_sample_sub :: proc(e: ^Jit_Emitter) {
 	a_live_held(e)
 	// One level, Nearest, both axes clamped: the indexes in registers.
 	a_ldrb(e, 15, A_X0, OFF_CI_ROUTE)
-	general := a_cbz(e, 15, true)
+	not_nearest := a_cbz(e, 15, true)
 	a_add_imm(e, A_X2, A_X0, OFF_CI_LEVELS)
 	a_chan_nearest_xy(e)
 	a_bcast_w(e, 14, A_X2, OFF_LV_PITCH)
@@ -1418,7 +1662,170 @@ a_emit_sample_sub :: proc(e: ^Jit_Emitter) {
 	a_bl(e, &e.decode_calls)
 	short_done := a_branch(e, -1)
 
-	a_land(e, general)
+	a_land(e, not_nearest)
+	a_cmp_w(e, 15, 2)
+	not_lin_1lvl := a_branch(e, 1) // b.ne
+	a_ldrb(e, A_X16, A_X0, OFF_CI_FORMAT)
+	a_cmp_w(e, A_X16, u32(Channel_Format.Rgba8))
+	not_rgba8_1lvl := a_branch(e, 1) // b.ne
+	fast_dead := a_cbz(e, A_X1, false)
+
+	A_LF_U :: i64(0)
+	A_LF_V :: i64(32)
+	A_LF_X0 :: i64(64)
+	A_LF_WX :: i64(96)
+	A_LF_FRAME :: u32(128)
+	ai(e, 0xd10003ff | A_LF_FRAME << 10) // sub sp, sp, #A_LF_FRAME
+	a_pair_mem(e, false, 0, A_SP, A_LF_U)
+	a_pair_mem(e, false, 1, A_SP, A_LF_V)
+	a_add_imm(e, A_X2, A_X0, OFF_CI_LEVELS)
+
+	slow_ranges := make([dynamic]int)
+	defer delete(slow_ranges)
+	a_chan_axis_1lvl(e, 0, A_LF_U, &slow_ranges)
+	a_mov_ww(e, 14, 15)
+	a_pair_mem(e, false, 4, A_SP, A_LF_X0)
+	a_pair_mem(e, false, 6, A_SP, A_LF_WX)
+	a_chan_axis_1lvl(e, 1, A_LF_V, &slow_ranges)
+	ai(e, 0x2a0f01ce) // orr w14, w14, w15
+	seam_1lvl := a_tbz(e, 14, 31, true)
+
+	// Interior Rgba8 fast path in v0..v15 (no v16..v31 spill/restore):
+	a_bcast_w(e, 14, A_X2, OFF_LV_PITCH)
+	p3q(e, V_MUL, 4, 4, 14)
+	a_pair_mem(e, true, 0, A_SP, A_LF_X0)
+	p3(e, V_ADD, 4, 4, 0)
+	p2(e, 0x4f225400, 4, 4) // idx00_bytes in pair 4 (v8..v9)
+	a_pair_mem(e, true, 0, A_SP, A_LF_WX)
+	a_imm(e, MOVI_256_8H, 14)
+	a_v2(e, V_XTN_4H, 0, 0)
+	a_v2(e, V_XTN2_8H, 0, 1)
+	a_v3(e, V_SUB_8H, 1, 14, 0)
+	a_v2(e, V_XTN_4H, 2, 12)
+	a_v2(e, V_XTN2_8H, 2, 13)
+	a_v3(e, V_SUB_8H, 3, 14, 2)
+	a_ldr_x(e, 15, A_X2, OFF_LV_PTR)
+	a_ldr_w(e, A_X16, A_X2, OFF_LV_PITCH)
+	ai(e, 0x8b3049f0) // add x16, x15, w16, uxtw #2
+	a_emit_rgba8_interior_core(e)
+	seam_done := a_branch(e, -1)
+
+	// Seam Rgba8 path inline in v0..v15 (avoids double-computing X/Y or spilling v16..v31):
+	a_land(e, seam_1lvl)
+	a_pair_mem(e, false, 6, A_SP, A_LF_U) // save wy (LF_U..LF_X0 dead once past seam branch)
+	a_ldrb(e, 15, A_X0, OFF_CI_WRAP + 1)
+	y_clamp := a_cbz(e, 15, false)
+	a_imm(e, MOVI_ONE, 15)
+	a_bcast_w(e, 14, A_X2, OFF_LV_SIZE + 4)
+	p3q(e, V_ADD, 5, 4, 15)
+	p3q(e, V_CMEQ, 3, 5, 14)
+	p3(e, V_BIC, 5, 5, 3)
+	y_done := a_branch(e, -1)
+	a_land(e, y_clamp)
+	a_imm(e, V_ZERO, 15)
+	a_bcast_w(e, 14, A_X2, OFF_LV_MAX + 4)
+	a_imm(e, MOVI_ONE, 12)
+	p3q(e, V_ADD, 5, 4, 12)
+	p3q(e, V_SMAX, 4, 4, 15)
+	p3q(e, V_SMIN, 4, 4, 14)
+	p3q(e, V_SMAX, 5, 5, 15)
+	p3q(e, V_SMIN, 5, 5, 14)
+	a_land(e, y_done)
+	a_bcast_w(e, 14, A_X2, OFF_LV_PITCH)
+	p3q(e, V_MUL, 2, 4, 14) // y0 * pitch in pair 2 (v4, v5)
+	p3q(e, V_MUL, 3, 5, 14) // y1 * pitch in pair 3 (v6, v7)
+
+	a_pair_mem(e, true, 4, A_SP, A_LF_X0)
+	a_ldrb(e, 15, A_X0, OFF_CI_WRAP)
+	x_clamp := a_cbz(e, 15, false)
+	pmov(e, 0, 4)
+	a_imm(e, MOVI_ONE, 15)
+	a_bcast_w(e, 14, A_X2, OFF_LV_SIZE)
+	p3q(e, V_ADD, 1, 0, 15)
+	p3q(e, V_CMEQ, 5, 1, 14)
+	p3(e, V_BIC, 1, 1, 5)
+	x_done := a_branch(e, -1)
+	a_land(e, x_clamp)
+	a_imm(e, V_ZERO, 15)
+	a_bcast_w(e, 14, A_X2, OFF_LV_MAX)
+	a_imm(e, MOVI_ONE, 12)
+	p3q(e, V_ADD, 1, 4, 12)
+	p3q(e, V_SMAX, 0, 4, 15)
+	p3q(e, V_SMIN, 0, 0, 14)
+	p3q(e, V_SMAX, 1, 1, 15)
+	p3q(e, V_SMIN, 1, 1, 14)
+	a_land(e, x_done)
+
+	// Half 1 {x0, x1, y0*p, y1*p} stored 128-bit wide -> matching ldr q (no store-forward stall);
+	// half 0 goes directly into x3..x10 for width-matched GPR index adds.
+	hi_vecs := [4]u8{1, 3, 5, 7}
+	for vi in 0 ..< 4 {
+		ai(e, 0x3d800000 | u32((32 + vi * 16) / 16) << 10 | u32(A_SP) << 5 | u32(hi_vecs[vi])) // str q, [sp + off]
+		ai(e, 0x4e083c00 | u32(2 * vi) << 5 | u32(3 + 2 * vi)) // umov x(3+2*vi), v(2*vi).d[0]
+		ai(e, 0x4e183c00 | u32(2 * vi) << 5 | u32(4 + 2 * vi)) // umov x(4+2*vi), v(2*vi).d[1]
+	}
+
+	a_pair_mem(e, true, 4, A_SP, A_LF_WX)
+	a_pair_mem(e, true, 5, A_SP, A_LF_U)
+	a_imm(e, MOVI_256_8H, 14)
+	a_v2(e, V_XTN_4H, 0, 8)
+	a_v2(e, V_XTN2_8H, 0, 9)
+	a_v3(e, V_SUB_8H, 1, 14, 0)
+	a_v2(e, V_XTN_4H, 2, 10)
+	a_v2(e, V_XTN2_8H, 2, 11)
+	a_v3(e, V_SUB_8H, 3, 14, 2)
+	a_ldr_x(e, 15, A_X2, OFF_LV_PTR)
+	for h in u32(0) ..< 2 {
+		if h == 1 {
+			for vi in 0 ..< 4 {
+				a_ldr_q(e, u8(12 + vi), A_SP, i32(32 + vi * 16))
+				ai(e, 0x4e083c00 | u32(12 + vi) << 5 | u32(3 + 2 * vi))
+				ai(e, 0x4e183c00 | u32(12 + vi) << 5 | u32(4 + 2 * vi))
+			}
+		}
+		for i in u32(0) ..< 4 {
+			l := 4 * h + i
+			p := u8(i / 2)
+			rx0, rx1, ry0, ry1 := 3 + p, 5 + p, 7 + p, 9 + p
+			if i & 1 != 0 {
+				for r in ([4]u8{rx0, rx1, ry0, ry1}) {
+					ai(e, 0xd360fc00 | u32(r) << 5 | u32(r)) // lsr xr, xr, #32
+				}
+			}
+			ai(e, 0x0b000000 | u32(rx0) << 16 | u32(ry0) << 5 | 12) // add w12, w_y0, w_x0
+			ai(e, 0x0b000000 | u32(rx1) << 16 | u32(ry0) << 5 | 13) // add w13, w_y0, w_x1
+			ai(e, 0x0b000000 | u32(rx0) << 16 | u32(ry1) << 5 | 14) // add w14, w_y1, w_x0
+			ai(e, 0x0b000000 | u32(rx1) << 16 | u32(ry1) << 5 | 16) // add w16, w_y1, w_x1
+			ai(e, A_LDR_S | 12 << 16 | 15 << 5 | 12)
+			ai(e, A_LDR_S | 13 << 16 | 15 << 5 | 13)
+			ai(e, A_LDR_S | 14 << 16 | 15 << 5 | 14)
+			ai(e, A_LDR_S | 16 << 16 | 15 << 5 | 15)
+			ai(e, 0x6e0c0400 | 14 << 5 | 12) // ins v12.s[1], v14.s[0] -> {c00, c10}
+			ai(e, 0x6e0c0400 | 15 << 5 | 13) // ins v13.s[1], v15.s[0] -> {c01, c11}
+			a_v2(e, V_UXTL_8H, 12, 12)
+			a_v2(e, V_UXTL_8H, 13, 13)
+			a_elem_h(e, V_MUL_8H_E, 12, 12, 1, l)
+			a_elem_h(e, V_MLA_8H_E, 12, 13, 0, l)
+			a_elem_h(e, V_UMULL_4S_E, 14, 12, 3, l)
+			a_elem_h(e, V_UMLAL2_4S_E, 14, 12, 2, l)
+			a_v2(e, V_UCVTF_F16, 4 + u8(l), 14)
+		}
+	}
+
+	a_land(e, seam_done)
+	a_emit_rgba8_transpose(e)
+	ai(e, 0x910003ff | A_LF_FRAME << 10) // add sp, sp, #A_LF_FRAME
+	fast_done := a_branch(e, -1)
+
+	for at in slow_ranges {
+		a_land(e, at)
+	}
+	a_pair_mem(e, true, 0, A_SP, A_LF_U)
+	a_pair_mem(e, true, 1, A_SP, A_LF_V)
+	ai(e, 0x910003ff | A_LF_FRAME << 10) // add sp, sp, #A_LF_FRAME
+
+	a_land(e, not_lin_1lvl)
+	a_land(e, not_rgba8_1lvl)
 	ai(e, 0xd10003ff | A_SF_GEN << 10) // sub sp, sp, #A_SF_GEN
 	for r in u8(8) ..< 16 {
 		a_pair_mem(e, false, r, A_SP, A_SF_Q + i64(r - 8) * 32)
@@ -1482,11 +1889,11 @@ a_emit_sample_sub :: proc(e: ^Jit_Emitter) {
 	a_land(e, linear)
 	// Linear in registers: axis 0 -> (X0=8, X1=9, WX=10), axis 1 -> (Y0=6, Y1=5, WY=11),
 	// then four corner indices (c00=4, c10=7, c01=8, c11=9).
-	a_chan_axis(e, 0, A_SF_U, false, true)
+	a_chan_axis_lin_fma(e, 0, A_SF_U)
 	pmov(e, 8, 6)
 	pmov(e, 9, 5)
 	pmov(e, 10, 4)
-	a_chan_axis(e, 1, A_SF_V, false, true)
+	a_chan_axis_lin_fma(e, 1, A_SF_V)
 	pmov(e, 11, 4)
 	p3(e, V_ADD, 4, 6, 8)  // c00
 	p3(e, V_ADD, 7, 6, 9)  // c10
@@ -1497,6 +1904,35 @@ a_emit_sample_sub :: proc(e: ^Jit_Emitter) {
 	not_rgba8 := a_branch(e, 1) // b.ne
 	// Rgba8 per-level linear tap: integer bilinear via uxtw loads and ucvtf #16.
 	rgba8_dead := a_cbz(e, A_X1, false)
+	// Check interior: c00 + 1 == c10 && c00 + pitch == c01 across all 8 lanes.
+	a_imm(e, MOVI_ONE, 12)
+	p3q(e, V_ADD, 0, 4, 12)
+	p3(e, V_CMEQ, 0, 0, 7)
+	a_bcast_w(e, 12, A_X2, OFF_LV_PITCH)
+	p3q(e, V_ADD, 1, 4, 12)
+	p3(e, V_CMEQ, 1, 1, 8)
+	p3(e, V_AND, 0, 0, 1)
+	a_v3(e, V_AND, 2, 0, 1)
+	a_v2(e, V_UMINV, 2, 2)
+	ai(e, 0x1e260000 | 2 << 5 | 15) // fmov w15, s2
+	ai(e, 0x310005ff)                // cmn w15, #1
+	gen_seam := a_branch(e, A_NE)
+
+	p2(e, 0x4f225400, 4, 4) // idx00_bytes in pair 4 (v8..v9)
+	a_imm(e, MOVI_256_8H, 12)
+	a_v2(e, V_XTN_4H, 0, 20)
+	a_v2(e, V_XTN2_8H, 0, 21)
+	a_v3(e, V_SUB_8H, 1, 12, 0)
+	a_v2(e, V_XTN_4H, 2, 22)
+	a_v2(e, V_XTN2_8H, 2, 23)
+	a_v3(e, V_SUB_8H, 3, 12, 2)
+	a_ldr_x(e, 15, A_X2, OFF_LV_PTR)
+	a_ldr_w(e, A_X16, A_X2, OFF_LV_PITCH)
+	ai(e, 0x8b3049f0) // add x16, x15, w16, uxtw #2
+	a_emit_rgba8_interior_blend(e)
+	gen_int_done := a_branch(e, -1)
+
+	a_land(e, gen_seam)
 	a_ldr_x(e, 15, A_X2, OFF_LV_PTR)
 	a_v2(e, V_XTN_4H, 0, 20)
 	a_v2(e, V_XTN2_8H, 0, 21)
@@ -1537,6 +1973,7 @@ a_emit_sample_sub :: proc(e: ^Jit_Emitter) {
 		a_v3(e, V_TRN2_2D, 6 + h, 21, 23)
 	}
 	a_land(e, rgba8_dead)
+	a_land(e, gen_int_done)
 	rgba8_done := a_branch(e, -1)
 
 	a_land(e, not_rgba8)
@@ -1713,6 +2150,8 @@ a_emit_sample_sub :: proc(e: ^Jit_Emitter) {
 	}
 	ai(e, 0x910003ff | A_SF_GEN << 10) // add sp, sp, #A_SF_GEN
 	a_land(e, short_done)
+	a_land(e, fast_dead)
+	a_land(e, fast_done)
 	a_chan_finish(e)
 	a_ldr_x(e, 30, A_SP, 0)
 	ai(e, 0x910043ff) // add sp, sp, #16

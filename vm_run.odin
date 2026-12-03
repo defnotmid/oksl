@@ -740,7 +740,7 @@ fill_chan_imgs :: proc "contextless" (dst: []Chan_Img, images: []Channel_Image) 
 		// Layers take the general paths (sample_sub and fetch_sub in the JIT).
 		layers := max(im.layers, 1)
 		one := layers == 1
-		d.route = 0 if one && n == 1 && im.filter == .Nearest && im.wrap == {.Clamp, .Clamp} else 1
+		d.route = 0 if one && n == 1 && im.filter == .Nearest && im.wrap == {.Clamp, .Clamp} else (2 if one && n == 1 && im.filter == .Linear && im.width <= 1 << 15 && im.height <= 1 << 15 else 1)
 		d.fetch_route = u8(im.format) if one && n == 1 else FETCH_GENERAL
 		d.near_route = 2
 		if d.route == 0 && im.width < 1 << 24 && im.height < 1 << 24 {

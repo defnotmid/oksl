@@ -114,15 +114,16 @@ Module :: struct {
 	block_size:     int,
 	// The inputs (INPUTS rows) the shader reads.
 	inputs_used:    Inputs,
-	// Channels the module binds: every declared `uniform shader` or
-	// `uniform sampler2D`, used or not, and each iChannelN reachable code
-	// names; bind at least `num_samplers` samplers.
+	// Channels the module binds: every declared `uniform shader`,
+	// `uniform sampler2D` or `uniform sampler2DArray`, used or not, and
+	// each iChannelN reachable code names; bind at least `num_samplers`
+	// samplers.
 	channels_used:  bit_set[0 ..< SAMPLER_COUNT],
 	// The channels that are sampler2DArrays: bind 2D array textures.
 	channel_arrays: bit_set[0 ..< SAMPLER_COUNT],
 	num_samplers:   int,
-	// The name each channel binds by: a `uniform shader` child, "iChannelN"
-	// or a `uniform sampler2D` ("" when unused).
+	// The name each channel binds by: a `uniform shader` child, "iChannelN",
+	// a `uniform sampler2D` or a `uniform sampler2DArray` ("" when unbound).
 	channel_names:  [SAMPLER_COUNT]string,
 	// Where the source first names each channel (for diagnostics).
 	channel_pos:    [SAMPLER_COUNT]Pos,

@@ -160,7 +160,9 @@ GLSL ES 3, through the same parser, checker and backends as SkSL:
   `iChannelResolution[4]`, `iChannel0..3`. Redeclaring one with its own
   type (`uniform vec3 iResolution;`, common in code from other hosts) is
   allowed. A shader uses (and compiles into `inputs_used`, `channels_used`,
-  and `channel_pos`) only the inputs reachable functions read.
+  and `channel_pos`) only the predeclared inputs (`iChannelN` included)
+  reachable functions read; an explicitly declared `uniform sampler2D`
+  binds a channel whether used or not.
 - **Sampling:** `texture(iChannelN, uv)` takes 0..1 uv with the origin at
   the bottom left, like Shadertoy; `textureLod`, `texelFetch` (integer
   texels from the bottom left of their level; see texelFetch below) and
@@ -500,7 +502,7 @@ one of the host's inputs by id, or nothing).
   order, then the Image pass, which runs last. Buffer passes return
   `mainImage`'s colour unclamped with its alpha (render them into float
   targets); the Image pass is clamped and opaque like `compile_shadertoy`.
-- **Edges** are one flat array, for the channels each pass samples, sorted
+- **Edges** are one flat array, for every channel each pass binds (`channels_used`), sorted
   by pass then channel (`Pass.edges` is a pass's range): `Buffer` reads
   this frame's output of an earlier pass, `Previous` the previous frame's
   output of itself or a later pass (Shadertoy's feedback; the host binds
@@ -540,10 +542,11 @@ fixed-rule records are stored as 4-byte `b32` (`0` / `1`).
 `write_builtins`, `write_input` (one row, by index) and `set_uniform`
 fill a block. `inputs_used` says what reachable code reads.
 `channels_used` / `num_samplers` say which channels the module binds:
-every declared `uniform shader` or `uniform sampler2D`, used or not, and
-each `iChannelN` reachable code names. `channel_names[n]` names what
-channel `n` binds (a `uniform shader`, `iChannelN` or a
-`uniform sampler2D`).
+every declared `uniform shader`, `uniform sampler2D` or
+`uniform sampler2DArray`, used or not, and each `iChannelN` reachable
+code names. `channel_names[n]` names what channel `n` binds (a
+`uniform shader`, `iChannelN`, a `uniform sampler2D` or a
+`uniform sampler2DArray`; `""` when unbound).
 
 ## CPU runtime (interpreter & JIT)
 

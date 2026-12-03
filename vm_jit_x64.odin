@@ -74,9 +74,12 @@ Jit_Tables :: struct #align(32) {
 	ql_24:         [8]f32,
 	ql_half:       [8]f32,
 	ql_neg_inf:    [8]u32,
-	// Packed u16 0x00FF and 2^-16 scale for RGBA8/Gray8 integer bilinear.
+	// Packed u16 0x00FF and 2^-16 scale for RGBA8/Gray8 integer bilinear,
+	// plus 32768.0 (Repeat FMA bound) and 65280.0 (256 * 255 exact 1-level Rgba8 scale).
 	w_00ff:        [8]u32,
 	inv65536:      [8]f32,
+	f32768:        [8]f32,
+	f65280:        [8]f32,
 }
 
 #assert(offset_of(Jit_Tables, sign_mask) % 32 == 0)
@@ -161,6 +164,8 @@ jit_x64_init :: proc "contextless" () -> bool {
 	jit_tables.ql_neg_inf = 0xff80_0000
 	jit_tables.w_00ff = 0x00FF_00FF
 	jit_tables.inv65536 = 1.0 / 65536.0
+	jit_tables.f32768 = 32768.0
+	jit_tables.f65280 = 65280.0
 
 	max_id, _, _, _ := intrinsics.x86_cpuid(0, 0)
 	if max_id < 7 {
@@ -214,6 +219,8 @@ jit_x64_init :: proc "contextless" () -> bool {
 @(private) OFF_TAB_QL_NEG_INF :: i32(offset_of(Jit_Tables, ql_neg_inf))
 @(private) OFF_TAB_W00FF :: i32(offset_of(Jit_Tables, w_00ff))
 @(private) OFF_TAB_INV65536 :: i32(offset_of(Jit_Tables, inv65536))
+@(private) OFF_TAB_F32768 :: i32(offset_of(Jit_Tables, f32768))
+@(private) OFF_TAB_F65280 :: i32(offset_of(Jit_Tables, f65280))
 
 @(private) OFF_CI_NEAR_ROUTE :: i32(offset_of(Chan_Img, near_route))
 @(private) OFF_CI_FS32 :: i32(offset_of(Chan_Img, fs32))
@@ -500,9 +507,16 @@ vpbroadcastd_mem :: #force_inline proc(buf: ^[dynamic]u8, dst, base: u8, disp: i
 
 // ---- bound channels: the sampling subroutines ------------------------------------------
 //
-// One rule in both engines (Channel_Filter): sample_sub taps each level some
-// lane uses (ascending), for every lane, and keeps each lane's l0 and l0 + 1
-// taps to blend; a tap's coordinates are scaled in f64, its blends f32.
+// One rule in both engines (Channel_Filter, vm_run.odin): sample_sub takes
+// route 1 (one-level clamped Nearest in registers), route 2 (with FMA3:
+// one-level Rgba8 Linear with side <= 32768, using 64-bit interior pair
+// loads or an inline seam path), or the general path across every level
+// some lane uses ascending (keeping each lane's l0 and l0 + 1 taps to blend,
+// with 64-bit interior pair loads for Rgba8). Linear axes use an f32 FMA3
+// two-product when FMA3 is enabled, side <= 32768, and (for Repeat)
+// |c| < 32768, falling back to f64 otherwise (and f64 for Nearest outside
+// route 1 or with FMA3 off); Rgba8 blends are 16-bit integer horizontally
+// and f32 vertically.
 
 @(private) OFF_TAB_ZERO :: i32(offset_of(Jit_Tables, zero_f))
 @(private) OFF_TAB_I256 :: i32(offset_of(Jit_Tables, i256))
@@ -555,11 +569,37 @@ vpbroadcastd_mem :: #force_inline proc(buf: ^[dynamic]u8, dst, base: u8, disp: i
 	emit_vex_rr(buf, 1, 1, 0, 0, 0x6E, dst, 0, gpr)
 	emit_vex_rr(buf, 2, 1, 1, 0, 0x58, dst, 0, dst)
 }
-// Gathers dwords [base + idx << scale + disp] for every lane (mask: all ones).
-@(private) x_gather :: #force_inline proc(buf: ^[dynamic]u8, dst, base, idx, mask, scale: u8, disp: i32) {
-	vop_d(buf, 0x76, mask, mask, mask)
-	vzero(buf, dst)
-	emit_vex_sib(buf, 2, 1, 1, 0, 0x90, dst, mask, base, idx, scale, disp)
+// Gathers 8 dwords from [base + idx[l] << scale + disp] via scalar loads
+// into ymm(dst), avoiding slow vpgatherdd microcode. `dst` must differ from
+// `idx`, `tmp1`, and `tmp2`; clobbers rcx, `tmp1`, and `tmp2`. When `keep_idx`
+// is false, high lanes build directly in `idx` (clobbering it; `tmp2` unused).
+@(private)
+x_gather_scalar :: proc(buf: ^[dynamic]u8, dst, base, idx, tmp1, tmp2, scale: u8, disp: i32, keep_idx: bool) {
+	hi_dst := tmp2 if keep_idx else idx
+	emit_vex_rr(buf, 3, 1, 1, 0, 0x39, idx, 0, tmp1) // vextracti128 xmm(tmp1), ymm(idx), 1
+	append(buf, 1)
+	for half in 0 ..< 2 {
+		src_x := tmp1 if half == 1 else idx
+		dst_x := hi_dst if half == 1 else dst
+		emit_vex_rr(buf, 1, 1, 0, 0, 0x7E, src_x, 0, GPR_RCX) // vmovd ecx, xmm(src_x)
+		emit_vex_sib(buf, 1, 1, 0, 0, 0x6E, dst_x, 0, base, GPR_RCX, scale, disp) // vmovd xmm(dst_x), [base + rcx<<scale + disp]
+		for l in u8(1) ..< 4 {
+			emit_vex_rr(buf, 3, 1, 0, 0, 0x16, src_x, 0, GPR_RCX) // vpextrd ecx, xmm(src_x), l
+			append(buf, l)
+			emit_vex_sib(buf, 3, 1, 0, 0, 0x22, dst_x, dst_x, base, GPR_RCX, scale, disp) // vpinsrd xmm(dst_x), ..., l
+			append(buf, l)
+		}
+	}
+	emit_vex_rr(buf, 3, 1, 1, 0, 0x38, dst, dst, hi_dst) // vinserti128 ymm(dst), ymm(dst), xmm(hi_dst), 1
+	append(buf, 1)
+}
+
+@(private) x_gather_clobber :: #force_inline proc(buf: ^[dynamic]u8, dst, base, idx, tmp, scale: u8, disp: i32) {
+	x_gather_scalar(buf, dst, base, idx, tmp, 0, scale, disp, false)
+}
+
+@(private) x_gather_keep :: #force_inline proc(buf: ^[dynamic]u8, dst, base, idx, tmp1, tmp2, scale: u8, disp: i32) {
+	x_gather_scalar(buf, dst, base, idx, tmp1, tmp2, scale, disp, true)
 }
 @(private) x_call :: #force_inline proc(buf: ^[dynamic]u8, calls: ^[dynamic]int) {
 	emit_b(buf, 0xE8)
@@ -586,6 +626,11 @@ x_shufps :: #force_inline proc(buf: ^[dynamic]u8, dst, a, b, imm: u8) {
 	emit_vex_rr(buf, 1, 0, 1, 0, 0xC6, dst, a, b)
 	append(buf, imm)
 }
+@(private) x_vmovq_gpr_xmm :: #force_inline proc(buf: ^[dynamic]u8, gpr, xmm: u8) {emit_vex_rr(buf, 1, 1, 0, 1, 0x7E, xmm, 0, gpr)}
+@(private) x_vpextrq1 :: #force_inline proc(buf: ^[dynamic]u8, gpr, xmm: u8) {emit_vex_rr(buf, 3, 1, 0, 1, 0x16, xmm, 0, gpr); append(buf, 1)}
+@(private) x_vmovq_sib :: #force_inline proc(buf: ^[dynamic]u8, dst, base, idx: u8) {emit_vex_sib(buf, 1, 2, 0, 0, 0x7E, dst, 0, base, idx, 2, 0)}
+@(private) x_vpunpcklqdq :: #force_inline proc(buf: ^[dynamic]u8, dst, a, b: u8) {emit_vex_rr(buf, 1, 1, 0, 0, 0x6C, dst, a, b)}
+@(private) x_vfmadd231ps :: #force_inline proc(buf: ^[dynamic]u8, dst, a, b: u8) {emit_vex_rr(buf, 2, 1, 1, 0, 0xB8, dst, a, b)}
 
 @(private) JCC_JB :: u8(0x82)
 @(private) JCC_JE :: u8(0x84)
@@ -707,7 +752,7 @@ emit_chan_decode_sub :: proc(buf: ^[dynamic]u8) {
 	vop38_d(buf, 0x47, 5, 4, 5)
 	for k in 0 ..< 4 {
 		s0, s1 := x_if_comp(buf, k, true)
-		x_gather(buf, u8(k), GPR_RAX, 5, 7, 2, i32(k * 4))
+		x_gather_keep(buf, u8(k), GPR_RAX, 5, 7, 4, 2, i32(k * 4))
 		x_end_if(buf, s0, s1)
 	}
 	emit_b(buf, 0xC3)
@@ -715,7 +760,7 @@ emit_chan_decode_sub :: proc(buf: ^[dynamic]u8) {
 	x_land(buf, not_f32)
 	emit_bytes(buf, 0x83, 0xF9, u8(Channel_Format.Rgba8)) // cmp ecx, Rgba8
 	not_rgba8 := x_jump(buf, JCC_JNE)
-	x_gather(buf, 6, GPR_RAX, 4, 7, 2, 0)
+	x_gather_clobber(buf, 6, GPR_RAX, 4, 7, 2, 0)
 	for k in 0 ..< 4 {
 		s0, s1 := x_if_comp(buf, k, false)
 		vshift_imm(buf, 2, u8(k), 6, u8(8 * k))
@@ -729,8 +774,8 @@ emit_chan_decode_sub :: proc(buf: ^[dynamic]u8) {
 	emit_bytes(buf, 0x83, 0xF9, u8(Channel_Format.Rgba16f))
 	not_half := x_jump(buf, JCC_JNE)
 	// Rgba16f: the texel's two words, ymm6 (halves 0, 1) and ymm5 (2, 3).
-	x_gather(buf, 6, GPR_RAX, 4, 7, 3, 0)
-	x_gather(buf, 5, GPR_RAX, 4, 7, 3, 4)
+	x_gather_keep(buf, 6, GPR_RAX, 4, 7, 0, 3, 0)
+	x_gather_clobber(buf, 5, GPR_RAX, 4, 7, 3, 4)
 	for k := 3; k >= 0; k -= 1 {
 		s0, s1 := x_if_comp(buf, k, false)
 		x_half_comp(buf, k)
@@ -753,9 +798,9 @@ emit_chan_decode_sub :: proc(buf: ^[dynamic]u8) {
 	vop_d_tab(buf, 0xDB, 6, 5, OFF_TAB_THREE_U)
 	vshift_imm(buf, 6, 6, 6, 3)
 	vop_d_tab(buf, 0xDB, 5, 5, OFF_TAB_NOT3)
-	x_gather(buf, 0, GPR_RAX, 5, 7, 0, 0)
+	x_gather_clobber(buf, 0, GPR_RAX, 5, 7, 0, 0)
 	vop38_d(buf, 0x45, 0, 0, 6) // vpsrlvd
-	emit_bytes(buf, 0x83, 0xF9, u8(Channel_Format.Gray16))
+	x_cmp_b(buf, GPR_RDI, OFF_CI_FORMAT, u8(Channel_Format.Gray16))
 	m16 := x_jump(buf, JCC_JE)
 	vop_d_tab(buf, 0xDB, 0, 0, OFF_TAB_BYTE)
 	cvt := x_jump(buf, 0)
@@ -1077,6 +1122,110 @@ emit_chan_nearest_xy_fma :: proc(buf: ^[dynamic]u8, base: u8, disp: i32) {
 	}
 }
 
+// FMA TwoProduct linear axis core: takes f in ymm0 (in [0, 1] for Clamp or
+// (-1, 1) for Repeat) and N = 512 * n (as f32) in ymm(n_reg); produces the
+// raw texel index floor(T) >> 8 in ymm4 and integer weight in [0, 256] in ymm6.
+@(private)
+emit_chan_lin_twoprod :: proc(buf: ^[dynamic]u8, n_reg: u8) {
+	vop_ps(buf, 0x59, 1, 0, n_reg)                  // q = f * N
+	emit_vex_rr(buf, 2, 1, 1, 0, 0xAA, 0, n_reg, 1) // vfmsub213ps: e = N * f - q
+	vroundps(buf, 2, 1, 0x09)                       // floor(q)
+	vcmpps(buf, 1, 1, 2, 0x00)                      // q whole
+	vzero(buf, 3)
+	vcmpps(buf, 4, 0, 3, 0x11)                      // e < 0
+	vcmpps(buf, 5, 0, 3, 0x00)                      // e = 0
+	vop_ps(buf, 0x54, 4, 4, 1)
+	vop_ps(buf, 0x54, 5, 5, 1)                      // whole, e = 0: a tie where A is odd
+	vop_ps_tab(buf, 0x54, 4, 4, OFF_TAB_NEG1_F)
+	vop_ps(buf, 0x58, 2, 2, 4)                      // floor(2x)
+	x_ps2dq_t(buf, 2, 2)
+	vop_d_tab(buf, 0xFA, 2, 2, OFF_TAB_I256)        // A = floor(2T)
+	vshift_imm(buf, 4, 4, 2, 9)                     // index = A >> 9
+	vop_d_tab(buf, 0xFE, 6, 2, OFF_TAB_ONE_U)
+	vshift_imm(buf, 4, 6, 6, 1)                     // (A + 1) >> 1
+	vop_d(buf, 0xDB, 2, 2, 6)
+	vop_d(buf, 0xDB, 2, 2, 5)
+	vop_d_tab(buf, 0xDB, 2, 2, OFF_TAB_ONE_U)
+	vop_d(buf, 0xFA, 6, 6, 2)                       // round_even(T)
+	vshift_imm(buf, 6, 5, 4, 8)
+	vop_d(buf, 0xFA, 6, 6, 5)                       // weight
+}
+
+// One Linear axis for sample_sub with FMA3 (Clamp or Repeat), matching
+// emit_chan_axis bit for bit when size <= 32768 (and |c| < 32768 for Repeat),
+// else falling back to emit_chan_axis.
+@(private)
+emit_chan_axis_lin_fma :: proc(buf: ^[dynamic]u8, ax: i32, f_c, f_i0, f_i1, f_w: i32) {
+	emit_b(buf, 0x81) // cmp dword [rsi + size], 32768
+	emit_modrm_mem(buf, 7, GPR_RSI, OFF_LV_SIZE + ax * 4)
+	emit_u32(buf, 32768)
+	slow_size := x_jump(buf, JCC_JA)
+
+	x_ld(buf, 0, GPR_RSP, f_c)
+	x_cmp_b(buf, GPR_RDI, OFF_CI_WRAP + ax, u8(Channel_Wrap.Clamp))
+	clamp_in := x_jump(buf, JCC_JE)
+
+	// Repeat: check |c| < 32768 across all lanes, then f = c - trunc(c).
+	vop_ps_tab(buf, 0x54, 1, 0, OFF_TAB_ABS)
+	vcmpps_tab(buf, 1, 1, OFF_TAB_F32768, 0x11)
+	emit_vex_rr(buf, 1, 0, 1, 0, 0x50, GPR_RAX, 0, 1) // vmovmskps eax, ymm1
+	emit_b(buf, 0x3D)                                  // cmp eax, 0xff
+	emit_u32(buf, 0xFF)
+	slow_range := x_jump(buf, JCC_JNE)
+	vroundps(buf, 1, 0, 0x0B) // trunc(c)
+	vop_ps(buf, 0x5C, 0, 0, 1)
+	in_ready := x_jump(buf, 0)
+
+	x_land(buf, clamp_in)
+	vzero(buf, 1)
+	vop_ps(buf, 0x5F, 0, 0, 1)
+	vop_ps_tab(buf, 0x5D, 0, 0, OFF_TAB_ONE_F)
+
+	x_land(buf, in_ready)
+	vpbroadcastd_mem(buf, 3, GPR_RSI, OFF_LV_SIZE + ax * 4)
+	vshift_imm(buf, 6, 3, 3, 9) // 512 * size
+	x_dq2ps(buf, 3, 3)
+	emit_chan_lin_twoprod(buf, 3)
+	x_st(buf, GPR_RSP, f_w, 6)
+
+	x_cmp_b(buf, GPR_RDI, OFF_CI_WRAP + ax, u8(Channel_Wrap.Clamp))
+	clamp_out := x_jump(buf, JCC_JE)
+	// Repeat wrap: idx is in [-n - 1, n - 1], so two conditional +n wrap into [0, n - 1].
+	vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_SIZE + ax * 4)
+	for _ in 0 ..< 2 {
+		vshift_imm(buf, 4, 3, 4, 31)
+		vop_d(buf, 0xDB, 3, 3, 0)
+		vop_d(buf, 0xFE, 4, 4, 3)
+	}
+	vop_d_tab(buf, 0xFE, 5, 4, OFF_TAB_ONE_U)
+	vop_d(buf, 0x76, 0, 5, 0)
+	vop_d(buf, 0xDF, 5, 0, 5)
+	wrap_done := x_jump(buf, 0)
+
+	x_land(buf, clamp_out)
+	vzero(buf, 3)
+	vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_MAX + ax * 4)
+	vop_d_tab(buf, 0xFE, 5, 4, OFF_TAB_ONE_U)
+	vop38_d(buf, 0x3D, 4, 4, 3)
+	vop38_d(buf, 0x39, 5, 5, 0)
+
+	x_land(buf, wrap_done)
+	if ax == 1 {
+		vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_PITCH)
+		vop38_d(buf, 0x40, 4, 4, 0)
+		vop38_d(buf, 0x40, 5, 5, 0)
+		emit_chan_layer_rows(buf, SF_LAYER, 4, 5, 0)
+	}
+	x_st(buf, GPR_RSP, f_i0, 4)
+	x_st(buf, GPR_RSP, f_i1, 5)
+	done := x_jump(buf, 0)
+
+	x_land(buf, slow_size)
+	x_land(buf, slow_range)
+	emit_chan_axis(buf, ax, f_c, f_i0, f_i1, f_w, false, true)
+	x_land(buf, done)
+}
+
 // One clamped Linear axis for bilinear_sub. Clamped to the edge, a
 // coordinate outside [0, 1] (or NaN) reads the edge texel twice, as one at
 // 0 or 1 does, whatever the weight: so c = clamp(c, 0, 1) (NaN as 0), then T
@@ -1095,39 +1244,14 @@ emit_chan_nearest_xy_fma :: proc(buf: ^[dynamic]u8, base: u8, disp: i32) {
 // (checked over all 2^32 f32 c for 19 sizes from 1 to 32768), so output
 // stays identical across platforms, FMA or not.
 @(private)
-emit_chan_axis_clamp_lin :: proc(buf: ^[dynamic]u8, ax: i32, f_c, f_i0, f_i1, f_t: i32, fma: bool, from_level := false, int_weight := false) {
+emit_chan_axis_clamp_lin :: proc(buf: ^[dynamic]u8, ax: i32, f_c, f_i0, f_i1, f_t: i32, fma: bool) {
 	x_ld(buf, 0, GPR_RSP, f_c)
 	vzero(buf, 1)
 	vop_ps(buf, 0x5F, 0, 0, 1)
 	vop_ps_tab(buf, 0x5D, 0, 0, OFF_TAB_ONE_F)
 	if fma {
-		if from_level {
-			vpbroadcastd_mem(buf, 3, GPR_RSI, OFF_LV_SIZE + ax * 4)
-			vshift_imm(buf, 6, 3, 3, 9) // 512 * size (exact in f32 for size <= 32768)
-			x_dq2ps(buf, 3, 3)
-		} else {
-			vbroadcastss_mem(buf, 3, GPR_RDI, OFF_CI_FN512 + ax * 4)
-		}
-		vop_ps(buf, 0x59, 1, 0, 3)                    // q = c * N
-		emit_vex_rr(buf, 2, 1, 1, 0, 0xAA, 0, 3, 1)   // vfmsub213ps: e = N * c - q
-		vroundps(buf, 2, 1, 0x09)                     // floor(q)
-		vcmpps(buf, 1, 1, 2, 0x00)                    // q whole
-		vzero(buf, 3)
-		vcmpps(buf, 4, 0, 3, 0x11)                    // e < 0
-		vcmpps(buf, 5, 0, 3, 0x00)                    // e = 0
-		vop_ps(buf, 0x54, 4, 4, 1)
-		vop_ps(buf, 0x54, 5, 5, 1)                    // whole, e = 0: a tie where A is odd
-		vop_ps_tab(buf, 0x54, 4, 4, OFF_TAB_NEG1_F)
-		vop_ps(buf, 0x58, 2, 2, 4)                    // floor(2x)
-		x_ps2dq_t(buf, 2, 2)
-		vop_d_tab(buf, 0xFA, 2, 2, OFF_TAB_I256)      // A = floor(2T)
-		vshift_imm(buf, 4, 4, 2, 9)                   // index = A >> 9
-		vop_d_tab(buf, 0xFE, 6, 2, OFF_TAB_ONE_U)
-		vshift_imm(buf, 4, 6, 6, 1)                   // (A + 1) >> 1
-		vop_d(buf, 0xDB, 2, 2, 6)
-		vop_d(buf, 0xDB, 2, 2, 5)
-		vop_d_tab(buf, 0xDB, 2, 2, OFF_TAB_ONE_U)
-		vop_d(buf, 0xFA, 6, 6, 2)                     // round_even(T)
+		vbroadcastss_mem(buf, 3, GPR_RDI, OFF_CI_FN512 + ax * 4)
+		emit_chan_lin_twoprod(buf, 3)
 	} else {
 		x_bcast_sd(buf, 3, GPR_RSI, OFF_LV_FS + ax * 8)
 		x_pd_m(buf, 0x59, 3, 3, GPR_R14, OFF_TAB_D256)
@@ -1148,13 +1272,11 @@ emit_chan_axis_clamp_lin :: proc(buf: ^[dynamic]u8, ax: i32, f_c, f_i0, f_i1, f_
 		}
 		x_ins128(buf, 4, 4, 5)
 		vshift_imm(buf, 4, 4, 4, 8)  // index = floor(T) >> 8
+		vshift_imm(buf, 6, 5, 4, 8)
+		vop_d(buf, 0xFA, 6, 6, 5)    // weight
 	}
-	vshift_imm(buf, 6, 5, 4, 8)
-	vop_d(buf, 0xFA, 6, 6, 5)    // weight
-	if !int_weight {
-		x_dq2ps(buf, 6, 6)
-		vop_ps_tab(buf, 0x59, 6, 6, OFF_TAB_INV256)
-	}
+	x_dq2ps(buf, 6, 6)
+	vop_ps_tab(buf, 0x59, 6, 6, OFF_TAB_INV256)
 	x_st(buf, GPR_RSP, f_t, 6)
 	vzero(buf, 3)
 	vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_MAX + ax * 4)
@@ -1165,12 +1287,178 @@ emit_chan_axis_clamp_lin :: proc(buf: ^[dynamic]u8, ax: i32, f_c, f_i0, f_i1, f_
 		vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_PITCH)
 		vop38_d(buf, 0x40, 4, 4, 0)
 		vop38_d(buf, 0x40, 5, 5, 0)
-		if from_level {
-			emit_chan_layer_rows(buf, SF_LAYER, 4, 5, 0)
-		}
 	}
 	x_st(buf, GPR_RSP, f_i0, 4)
 	x_st(buf, GPR_RSP, f_i1, 5)
+}
+
+// Loads 8 interior Rgba8 2x2 texel corners as four packed u8x4 ymm vectors:
+// ymm4=c00, ymm5=c10, ymm0=c01, ymm1=c11, from ymm7=idx00, rax=base, r8=base+pitch*4.
+// Preserves ymm6 (wx_pair), rax, r8, rdx, r11, rsi, rdi; clobbers rcx, r9, ymm2, ymm3, ymm7.
+@(private)
+emit_rgba8_pair_load :: proc(buf: ^[dynamic]u8) {
+	load_pair :: proc(buf: ^[dynamic]u8, extract_hi: bool, dst_top, dst_bot, tmp_a, tmp_b: u8, insert_into: bool) {
+		if extract_hi {
+			x_vpextrq1(buf, GPR_RCX, 7)
+		} else {
+			x_vmovq_gpr_xmm(buf, GPR_RCX, 7)
+		}
+		emit_bytes(buf, 0x41, 0x89, 0xC9)       // mov r9d, ecx
+		emit_bytes(buf, 0x48, 0xC1, 0xE9, 0x20) // shr rcx, 32
+		if insert_into {
+			x_vmovq_sib(buf, tmp_a, GPR_RAX, 9)
+			x_vmovq_sib(buf, tmp_b, GPR_RAX, GPR_RCX)
+			x_vpunpcklqdq(buf, tmp_a, tmp_a, tmp_b)
+			x_ins128(buf, dst_top, dst_top, tmp_a)
+			x_vmovq_sib(buf, tmp_a, 8, 9)
+			x_vmovq_sib(buf, tmp_b, 8, GPR_RCX)
+			x_vpunpcklqdq(buf, tmp_a, tmp_a, tmp_b)
+			x_ins128(buf, dst_bot, dst_bot, tmp_a)
+		} else {
+			x_vmovq_sib(buf, dst_top, GPR_RAX, 9)
+			x_vmovq_sib(buf, tmp_a, GPR_RAX, GPR_RCX)
+			x_vpunpcklqdq(buf, dst_top, dst_top, tmp_a)
+			x_vmovq_sib(buf, dst_bot, 8, 9)
+			x_vmovq_sib(buf, tmp_a, 8, GPR_RCX)
+			x_vpunpcklqdq(buf, dst_bot, dst_bot, tmp_a)
+		}
+	}
+	load_pair(buf, false, 0, 2, 4, 5, false)
+	load_pair(buf, true, 1, 3, 4, 5, false)
+	emit_vex_rr(buf, 3, 1, 1, 0, 0x39, 7, 0, 7) // vextracti128 xmm7, ymm7, 1
+	append(buf, 1)
+	load_pair(buf, false, 0, 2, 4, 5, true)
+	load_pair(buf, true, 1, 3, 4, 5, true)
+	x_shufps(buf, 4, 0, 1, 0x88) // c00
+	x_shufps(buf, 5, 0, 1, 0xDD) // c10
+	x_shufps(buf, 0, 2, 3, 0x88) // c01
+	x_shufps(buf, 1, 2, 3, 0xDD) // c11
+}
+
+// Horizontal 16-bit integer + vertical exact f32 Rgba8 blend from
+// ymm4=c00, ymm5=c10, ymm0=c01, ymm1=c11, ymm6=wx_pair, [rsp+wy_off]=wy -> ymm0..3.
+@(private)
+emit_rgba8_blend_h_v :: proc(buf: ^[dynamic]u8, wy_off: i32, fma, div_65280: bool) {
+	// Horizontal 16-bit blend: T_rb->ymm2, T_ga->ymm3, B_rb->ymm4, B_ga->ymm5.
+	vop_d_tab(buf, 0xDB, 7, 4, OFF_TAB_W00FF)
+	vop_d_tab(buf, 0xDB, 2, 5, OFF_TAB_W00FF)
+	vop_w(buf, 0xF9, 2, 2, 7)
+	vop_w(buf, 0xD5, 2, 2, 6)
+	vshift_w_imm(buf, 6, 7, 7, 8)
+	vop_w(buf, 0xFD, 2, 7, 2)
+
+	vshift_w_imm(buf, 2, 4, 4, 8)
+	vshift_w_imm(buf, 2, 5, 5, 8)
+	vop_w(buf, 0xF9, 5, 5, 4)
+	vop_w(buf, 0xD5, 5, 5, 6)
+	vshift_w_imm(buf, 6, 4, 4, 8)
+	vop_w(buf, 0xFD, 3, 4, 5)
+
+	vop_d_tab(buf, 0xDB, 7, 0, OFF_TAB_W00FF)
+	vop_d_tab(buf, 0xDB, 4, 1, OFF_TAB_W00FF)
+	vop_w(buf, 0xF9, 4, 4, 7)
+	vop_w(buf, 0xD5, 4, 4, 6)
+	vshift_w_imm(buf, 6, 7, 7, 8)
+	vop_w(buf, 0xFD, 4, 7, 4)
+
+	vshift_w_imm(buf, 2, 0, 0, 8)
+	vshift_w_imm(buf, 2, 1, 1, 8)
+	vop_w(buf, 0xF9, 1, 1, 0)
+	vop_w(buf, 0xD5, 1, 1, 6)
+	vshift_w_imm(buf, 6, 0, 0, 8)
+	vop_w(buf, 0xFD, 5, 0, 1)
+
+	x_ld(buf, 6, GPR_RSP, wy_off)
+	x_dq2ps(buf, 6, 6)
+	vop_ps_tab(buf, 0x59, 6, 6, OFF_TAB_INV256)
+
+	Rgba8_Comp :: struct {
+		dst, t_src, b_src: u8,
+		hi:                bool,
+	}
+	comps := [4]Rgba8_Comp{{0, 2, 4, false}, {2, 2, 4, true}, {1, 3, 5, false}, {3, 3, 5, true}}
+	emit_comp :: proc(buf: ^[dynamic]u8, rc: Rgba8_Comp, fma, div_65280: bool) {
+		if rc.hi {
+			vshift_imm(buf, 2, rc.dst, rc.t_src, 16)
+			vshift_imm(buf, 2, 7, rc.b_src, 16)
+		} else {
+			vop_d_tab(buf, 0xDB, rc.dst, rc.t_src, OFF_TAB_U16)
+			vop_d_tab(buf, 0xDB, 7, rc.b_src, OFF_TAB_U16)
+		}
+		x_dq2ps(buf, rc.dst, rc.dst)
+		x_dq2ps(buf, 7, 7)
+		vop_ps(buf, 0x5C, 7, 7, rc.dst)
+		if fma {
+			x_vfmadd231ps(buf, rc.dst, 7, 6)
+		} else {
+			vop_ps(buf, 0x59, 7, 7, 6)
+			vop_ps(buf, 0x58, rc.dst, rc.dst, 7)
+		}
+		if div_65280 {
+			vop_ps_tab(buf, 0x5E, rc.dst, rc.dst, OFF_TAB_F65280)
+		} else {
+			vop_ps_tab(buf, 0x59, rc.dst, rc.dst, OFF_TAB_INV256)
+		}
+	}
+
+	emit_bytes(buf, 0x80, 0xFA, 0x0F) // cmp dl, 0x0F
+	partial := x_jump(buf, JCC_JNE)
+	for rc in comps {
+		emit_comp(buf, rc, fma, div_65280)
+	}
+	all_done := x_jump(buf, 0)
+	x_land(buf, partial)
+	for rc in comps {
+		s0, s1 := x_if_comp(buf, int(rc.dst), false)
+		emit_comp(buf, rc, fma, div_65280)
+		x_end_if(buf, s0, s1)
+	}
+	x_land(buf, all_done)
+}
+
+// One 1-level Linear axis in registers for sample_sub with FMA3:
+// `ax == 0` expects coord in ymm0; `ax == 1` loads coord from [rsp + c_off].
+// Leaves ymm4 = wrapped x0 (Repeat) or raw_idx (Clamp), ymm6 = w, ymm0 = chk mask
+// (sign bit clear across all 8 lanes iff interior: 0 <= idx <= size - 2);
+// preserves ymm7 across emit_chan_lin_twoprod.
+@(private)
+emit_chan_axis_1lvl :: proc(buf: ^[dynamic]u8, ax: i32, c_off: i32, slow_ranges: ^[dynamic]int) {
+	if ax == 1 {
+		x_ld(buf, 0, GPR_RSP, c_off)
+	}
+	x_cmp_b(buf, GPR_RDI, OFF_CI_WRAP + ax, u8(Channel_Wrap.Clamp))
+	clamp_in := x_jump(buf, JCC_JE)
+
+	vop_ps_tab(buf, 0x54, 1, 0, OFF_TAB_ABS)
+	vcmpps_tab(buf, 1, 1, OFF_TAB_F32768, 0x11)
+	emit_vex_rr(buf, 1, 0, 1, 0, 0x50, GPR_RAX, 0, 1) // vmovmskps eax, ymm1
+	emit_b(buf, 0x3D)
+	emit_u32(buf, 0xFF)
+	append(slow_ranges, x_jump(buf, JCC_JNE))
+	vroundps(buf, 1, 0, 0x0B)
+	vop_ps(buf, 0x5C, 0, 0, 1)
+	vbroadcastss_mem(buf, 3, GPR_RDI, OFF_CI_FN512 + ax * 4)
+	emit_chan_lin_twoprod(buf, 3)
+	vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_SIZE + ax * 4)
+	for _ in 0 ..< 2 {
+		vshift_imm(buf, 4, 3, 4, 31)
+		vop_d(buf, 0xDB, 3, 3, 0)
+		vop_d(buf, 0xFE, 4, 4, 3)
+	}
+	done := x_jump(buf, 0)
+
+	x_land(buf, clamp_in)
+	vzero(buf, 1)
+	vop_ps(buf, 0x5F, 0, 0, 1)
+	vop_ps_tab(buf, 0x5D, 0, 0, OFF_TAB_ONE_F)
+	vbroadcastss_mem(buf, 3, GPR_RDI, OFF_CI_FN512 + ax * 4)
+	emit_chan_lin_twoprod(buf, 3)
+
+	x_land(buf, done)
+	vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_MAX + ax * 4)
+	vop_d_tab(buf, 0xFA, 0, 0, OFF_TAB_ONE_U)
+	vop_d(buf, 0xFA, 0, 0, 4)
+	vop_d(buf, 0xEB, 0, 0, 4)
 }
 
 // The live components the image lacks: 0, 1 for alpha (r11d = the live
@@ -1304,16 +1592,16 @@ emit_chan_bilinear_sub :: proc(buf: ^[dynamic]u8, fma: bool) {
 		yk := u8(k)
 		d := i32(k) * 4
 		x_ld(buf, 6, GPR_RSP, BF_E)
-		x_gather(buf, yk, GPR_RAX, 6, 7, 2, d)
+		x_gather_clobber(buf, yk, GPR_RAX, 6, 7, 2, d)
 		x_ld(buf, 6, GPR_RSP, BF_E + 32)
-		x_gather(buf, 4, GPR_RAX, 6, 7, 2, d)
+		x_gather_clobber(buf, 4, GPR_RAX, 6, 7, 2, d)
 		vop_ps(buf, 0x5C, 4, 4, yk)
 		emit_vex_rm(buf, 1, 0, 1, 0, 0x59, 4, 4, GPR_RSP, BF_TX)
 		vop_ps(buf, 0x58, yk, yk, 4) // top = c00 + (c10 - c00) * tx
 		x_ld(buf, 6, GPR_RSP, BF_E + 64)
-		x_gather(buf, 4, GPR_RAX, 6, 7, 2, d)
+		x_gather_clobber(buf, 4, GPR_RAX, 6, 7, 2, d)
 		x_ld(buf, 6, GPR_RSP, BF_E + 96)
-		x_gather(buf, 5, GPR_RAX, 6, 7, 2, d)
+		x_gather_clobber(buf, 5, GPR_RAX, 6, 7, 2, d)
 		vop_ps(buf, 0x5C, 5, 5, 4)
 		emit_vex_rm(buf, 1, 0, 1, 0, 0x59, 5, 5, GPR_RSP, BF_TX)
 		vop_ps(buf, 0x58, 4, 4, 5)   // bottom
@@ -1340,7 +1628,7 @@ emit_chan_sample_sub :: proc(buf: ^[dynamic]u8, decode_calls: ^[dynamic]int, fma
 	// One level, Nearest, both axes clamped: floor(f64(c) * n) clamped, in
 	// registers, the texel decoded.
 	x_cmp_b(buf, GPR_RDI, OFF_CI_ROUTE, 0)
-	general := x_jump(buf, JCC_JNE)
+	not_nearest := x_jump(buf, JCC_JNE)
 	emit_b(buf, 0x48) // lea rsi, [rdi + levels]
 	emit_b(buf, 0x8D)
 	emit_modrm_mem(buf, GPR_RSI, GPR_RDI, OFF_CI_LEVELS)
@@ -1360,7 +1648,132 @@ emit_chan_sample_sub :: proc(buf: ^[dynamic]u8, decode_calls: ^[dynamic]int, fma
 	vop_d(buf, 0xFE, 4, 4, 0)
 	x_call(buf, decode_calls)
 	short_done := x_jump(buf, 0)
-	x_land(buf, general)
+
+	x_land(buf, not_nearest)
+	rgba8_1lvl_dead := -1
+	rgba8_1lvl_done := -1
+	general := -1
+	not_rgba8_1lvl := -1
+	if fma {
+		x_cmp_b(buf, GPR_RDI, OFF_CI_ROUTE, 2)
+		general = x_jump(buf, JCC_JNE)
+		x_cmp_b(buf, GPR_RDI, OFF_CI_FORMAT, u8(Channel_Format.Rgba8))
+		not_rgba8_1lvl = x_jump(buf, JCC_JNE)
+		emit_bytes(buf, 0x84, 0xD2) // test dl, dl
+		rgba8_1lvl_dead = x_jump(buf, JCC_JE)
+
+		LF_U :: i32(0)
+		LF_V :: i32(32)
+		LF_X0 :: i32(64)
+		LF_WX :: i32(96)
+		LF_FRAME :: i32(128)
+		emit_bytes(buf, 0x48, 0x81, 0xEC) // sub rsp, LF_FRAME
+		emit_i32(buf, LF_FRAME)
+		x_st(buf, GPR_RSP, LF_U, 0)
+		x_st(buf, GPR_RSP, LF_V, 1)
+		emit_bytes(buf, 0x48, 0x8D) // lea rsi, [rdi + levels]
+		emit_modrm_mem(buf, GPR_RSI, GPR_RDI, OFF_CI_LEVELS)
+
+		slow_ranges := make([dynamic]int)
+		defer delete(slow_ranges)
+		emit_chan_axis_1lvl(buf, 0, LF_U, &slow_ranges)
+		x_st(buf, GPR_RSP, LF_X0, 4)
+		x_st(buf, GPR_RSP, LF_WX, 6)
+		vmovaps_rr(buf, 7, 0)
+		emit_chan_axis_1lvl(buf, 1, LF_V, &slow_ranges)
+		vop_d(buf, 0xEB, 7, 7, 0) // chk_x | chk_y
+		emit_vex_rr(buf, 1, 0, 1, 0, 0x50, GPR_RAX, 0, 7)
+		x_st(buf, GPR_RSP, LF_U, 6) // wy
+		emit_bytes(buf, 0x85, 0xC0) // test eax, eax
+		seam_1lvl := x_jump(buf, JCC_JNE)
+
+		// Interior: all 8 lanes satisfy 0 <= x0 < max_x && 0 <= y0 < max_y.
+		vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_PITCH)
+		vop38_d(buf, 0x40, 7, 4, 0)
+		x_d_m(buf, 0xFE, 7, 7, GPR_RSP, LF_X0)
+		x_ld(buf, 6, GPR_RSP, LF_WX)
+		vshift_imm(buf, 6, 3, 6, 16)
+		vop_d(buf, 0xEB, 6, 6, 3)
+		emit_bytes(buf, 0x48, 0x8B) // mov rax, [rsi + OFF_LV_PTR]
+		emit_modrm_mem(buf, GPR_RAX, GPR_RSI, OFF_LV_PTR)
+		emit_bytes(buf, 0x44, 0x8B) // mov r8d, [rsi + OFF_LV_PITCH]
+		emit_modrm_mem(buf, 8, GPR_RSI, OFF_LV_PITCH)
+		emit_bytes(buf, 0x4E, 0x8D, 0x04, 0x80) // lea r8, [rax + r8 * 4]
+		emit_rgba8_pair_load(buf)
+		blend_1lvl := x_jump(buf, 0)
+
+		// Seam: finalize y and x wraps/clamps and scalar-gather 4 corners.
+		x_land(buf, seam_1lvl)
+		x_cmp_b(buf, GPR_RDI, OFF_CI_WRAP + 1, u8(Channel_Wrap.Clamp))
+		y_clamp := x_jump(buf, JCC_JE)
+		vop_d_tab(buf, 0xFE, 5, 4, OFF_TAB_ONE_U)
+		vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_SIZE + 4)
+		vop_d(buf, 0x76, 0, 5, 0)
+		vop_d(buf, 0xDF, 5, 0, 5)
+		y_done := x_jump(buf, 0)
+		x_land(buf, y_clamp)
+		vzero(buf, 3)
+		vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_MAX + 4)
+		vop_d_tab(buf, 0xFE, 5, 4, OFF_TAB_ONE_U)
+		vop38_d(buf, 0x3D, 4, 4, 3)
+		vop38_d(buf, 0x39, 5, 5, 0)
+		x_land(buf, y_done)
+		vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_PITCH)
+		vop38_d(buf, 0x40, 2, 4, 0)
+		vop38_d(buf, 0x40, 3, 5, 0)
+		x_st(buf, GPR_RSP, LF_V, 2)
+		x_ld(buf, 4, GPR_RSP, LF_X0)
+		x_st(buf, GPR_RSP, LF_X0, 3)
+
+		x_cmp_b(buf, GPR_RDI, OFF_CI_WRAP, u8(Channel_Wrap.Clamp))
+		x_clamp := x_jump(buf, JCC_JE)
+		vop_d_tab(buf, 0xFE, 3, 4, OFF_TAB_ONE_U)
+		vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_SIZE)
+		vop_d(buf, 0x76, 0, 3, 0)
+		vop_d(buf, 0xDF, 3, 0, 3)
+		vmovaps_rr(buf, 2, 4)
+		x_done := x_jump(buf, 0)
+		x_land(buf, x_clamp)
+		vzero(buf, 3)
+		vpbroadcastd_mem(buf, 0, GPR_RSI, OFF_LV_MAX)
+		vop_d_tab(buf, 0xFE, 5, 4, OFF_TAB_ONE_U)
+		vop38_d(buf, 0x3D, 2, 4, 3)
+		vop38_d(buf, 0x39, 3, 5, 0)
+		x_land(buf, x_done)
+
+		emit_bytes(buf, 0x48, 0x8B) // mov rax, [rsi + OFF_LV_PTR]
+		emit_modrm_mem(buf, GPR_RAX, GPR_RSI, OFF_LV_PTR)
+		x_d_m(buf, 0xFE, 6, 2, GPR_RSP, LF_V)
+		x_gather_clobber(buf, 4, GPR_RAX, 6, 7, 2, 0)
+		x_d_m(buf, 0xFE, 6, 3, GPR_RSP, LF_V)
+		x_gather_clobber(buf, 5, GPR_RAX, 6, 7, 2, 0)
+		x_d_m(buf, 0xFE, 6, 2, GPR_RSP, LF_X0)
+		x_gather_clobber(buf, 0, GPR_RAX, 6, 7, 2, 0)
+		x_d_m(buf, 0xFE, 6, 3, GPR_RSP, LF_X0)
+		x_gather_clobber(buf, 1, GPR_RAX, 6, 7, 2, 0)
+		x_ld(buf, 6, GPR_RSP, LF_WX)
+		vshift_imm(buf, 6, 7, 6, 16)
+		vop_d(buf, 0xEB, 6, 6, 7)
+
+		x_land(buf, blend_1lvl)
+		emit_rgba8_blend_h_v(buf, LF_U, true, true)
+		emit_bytes(buf, 0x48, 0x81, 0xC4) // add rsp, LF_FRAME
+		emit_i32(buf, LF_FRAME)
+		rgba8_1lvl_done = x_jump(buf, 0)
+
+		for at in slow_ranges {
+			x_land(buf, at)
+		}
+		x_ld(buf, 0, GPR_RSP, LF_U)
+		x_ld(buf, 1, GPR_RSP, LF_V)
+		emit_bytes(buf, 0x48, 0x81, 0xC4) // add rsp, LF_FRAME
+		emit_i32(buf, LF_FRAME)
+	}
+
+	if fma {
+		x_land(buf, general)
+		x_land(buf, not_rgba8_1lvl)
+	}
 	emit_bytes(buf, 0x48, 0x81, 0xEC) // sub rsp, frame
 	emit_i32(buf, SF_FRAME)
 	x_st(buf, GPR_RSP, SF_U, 0)
@@ -1424,28 +1837,8 @@ emit_chan_sample_sub :: proc(buf: ^[dynamic]u8, decode_calls: ^[dynamic]int, fma
 
 	x_land(buf, linear)
 	if fma {
-		emit_b(buf, 0x66) // cmp word [rdi + wrap], 0 ({.Clamp, .Clamp})
-		emit_b(buf, 0x83)
-		emit_modrm_mem(buf, 7, GPR_RDI, OFF_CI_WRAP)
-		emit_b(buf, 0)
-		f64_ax0 := x_jump(buf, JCC_JNE)
-		emit_b(buf, 0x81) // cmp dword [rsi + size.x], 32768
-		emit_modrm_mem(buf, 7, GPR_RSI, OFF_LV_SIZE)
-		emit_u32(buf, 32768)
-		f64_ax1 := x_jump(buf, JCC_JA)
-		emit_b(buf, 0x81) // cmp dword [rsi + size.y], 32768
-		emit_modrm_mem(buf, 7, GPR_RSI, OFF_LV_SIZE + 4)
-		emit_u32(buf, 32768)
-		f64_ax2 := x_jump(buf, JCC_JA)
-		emit_chan_axis_clamp_lin(buf, 0, SF_U, SF_X0, SF_X1, SF_TX, true, true, true)
-		emit_chan_axis_clamp_lin(buf, 1, SF_V, SF_Y0, SF_Y1, SF_TY, true, true, true)
-		axes_done := x_jump(buf, 0)
-		x_land(buf, f64_ax0)
-		x_land(buf, f64_ax1)
-		x_land(buf, f64_ax2)
-		emit_chan_axis(buf, 0, SF_U, SF_X0, SF_X1, SF_TX, false, true)
-		emit_chan_axis(buf, 1, SF_V, SF_Y0, SF_Y1, SF_TY, false, true)
-		x_land(buf, axes_done)
+		emit_chan_axis_lin_fma(buf, 0, SF_U, SF_X0, SF_X1, SF_TX)
+		emit_chan_axis_lin_fma(buf, 1, SF_V, SF_Y0, SF_Y1, SF_TY)
 	} else {
 		emit_chan_axis(buf, 0, SF_U, SF_X0, SF_X1, SF_TX, false, true)
 		emit_chan_axis(buf, 1, SF_V, SF_Y0, SF_Y1, SF_TY, false, true)
@@ -1453,75 +1846,66 @@ emit_chan_sample_sub :: proc(buf: ^[dynamic]u8, decode_calls: ^[dynamic]int, fma
 
 	x_cmp_b(buf, GPR_RDI, OFF_CI_FORMAT, u8(Channel_Format.Rgba8))
 	not_rgba8 := x_jump(buf, JCC_JNE)
-	// Rgba8 per-level linear tap: integer bilinear in 16/32 bits, exact to f32.
+	// Rgba8 per-level linear tap: pair-load interior or scalar gather seams,
+	// then 16-bit integer horizontal + f32 vertical bilinear blend.
 	emit_bytes(buf, 0x84, 0xD2) // test dl, dl
 	rgba8_dead := x_jump(buf, JCC_JE)
-	emit_bytes(buf, 0x48, 0x8B) // mov rax, [rsi + ptr]
+
+	x_ld(buf, 4, GPR_RSP, SF_X0)
+	vop_d_tab(buf, 0xFE, 4, 4, OFF_TAB_ONE_U)
+	x_d_m(buf, 0x76, 4, 4, GPR_RSP, SF_X1) // vpcmpeqd x0 + 1 == x1?
+	x_ld(buf, 5, GPR_RSP, SF_Y0)
+	vpbroadcastd_mem(buf, 7, GPR_RSI, OFF_LV_PITCH)
+	vop_d(buf, 0xFE, 5, 5, 7)
+	x_d_m(buf, 0x76, 5, 5, GPR_RSP, SF_Y1) // vpcmpeqd y0 + pitch == y1?
+	vop_d(buf, 0xDB, 4, 4, 5)
+	emit_vex_rr(buf, 1, 0, 1, 0, 0x50, GPR_RAX, 0, 4)
+	emit_b(buf, 0x3D)
+	emit_u32(buf, 0xFF)
+	gen_seam := x_jump(buf, JCC_JNE)
+
+	emit_bytes(buf, 0x4C, 0x89, 0x84, 0x24) // mov [rsp + SF_A], r8
+	emit_i32(buf, SF_A)
+	emit_bytes(buf, 0x4C, 0x89, 0x8C, 0x24) // mov [rsp + SF_A + 8], r9
+	emit_i32(buf, SF_A + 8)
+	x_ld(buf, 7, GPR_RSP, SF_Y0)
+	x_d_m(buf, 0xFE, 7, 7, GPR_RSP, SF_X0)
+	x_ld(buf, 6, GPR_RSP, SF_TX)
+	vshift_imm(buf, 6, 3, 6, 16)
+	vop_d(buf, 0xEB, 6, 6, 3)
+	emit_bytes(buf, 0x48, 0x8B) // mov rax, [rsi + OFF_LV_PTR]
 	emit_modrm_mem(buf, GPR_RAX, GPR_RSI, OFF_LV_PTR)
+	emit_bytes(buf, 0x44, 0x8B) // mov r8d, [rsi + OFF_LV_PITCH]
+	emit_modrm_mem(buf, 8, GPR_RSI, OFF_LV_PITCH)
+	emit_bytes(buf, 0x4E, 0x8D, 0x04, 0x80) // lea r8, [rax + r8 * 4]
+	emit_rgba8_pair_load(buf)
+	emit_bytes(buf, 0x4C, 0x8B, 0x84, 0x24) // mov r8, [rsp + SF_A]
+	emit_i32(buf, SF_A)
+	emit_bytes(buf, 0x4C, 0x8B, 0x8C, 0x24) // mov r9, [rsp + SF_A + 8]
+	emit_i32(buf, SF_A + 8)
+	gen_blend := x_jump(buf, 0)
+
+	x_land(buf, gen_seam)
+	emit_bytes(buf, 0x48, 0x8B) // mov rax, [rsi + OFF_LV_PTR]
+	emit_modrm_mem(buf, GPR_RAX, GPR_RSI, OFF_LV_PTR)
+	x_ld(buf, 6, GPR_RSP, SF_Y0)
+	x_d_m(buf, 0xFE, 6, 6, GPR_RSP, SF_X0)
+	x_gather_clobber(buf, 4, GPR_RAX, 6, 7, 2, 0)
+	x_ld(buf, 6, GPR_RSP, SF_Y0)
+	x_d_m(buf, 0xFE, 6, 6, GPR_RSP, SF_X1)
+	x_gather_clobber(buf, 5, GPR_RAX, 6, 7, 2, 0)
+	x_ld(buf, 6, GPR_RSP, SF_Y1)
+	x_d_m(buf, 0xFE, 6, 6, GPR_RSP, SF_X0)
+	x_gather_clobber(buf, 0, GPR_RAX, 6, 7, 2, 0)
+	x_ld(buf, 6, GPR_RSP, SF_Y1)
+	x_d_m(buf, 0xFE, 6, 6, GPR_RSP, SF_X1)
+	x_gather_clobber(buf, 1, GPR_RAX, 6, 7, 2, 0)
 	x_ld(buf, 6, GPR_RSP, SF_TX)
 	vshift_imm(buf, 6, 7, 6, 16)
-	vop_d(buf, 0xEB, 6, 6, 7) // wx_pair = (wx << 16) | wx
-	for pair in 0 ..< 2 {
-		fy := SF_Y0 if pair == 0 else SF_Y1
-		x_ld(buf, 4, GPR_RSP, fy)
-		x_d_m(buf, 0xFE, 4, 4, GPR_RSP, SF_X0)
-		x_gather(buf, 0, GPR_RAX, 4, 7, 2, 0)
-		x_ld(buf, 4, GPR_RSP, fy)
-		x_d_m(buf, 0xFE, 4, 4, GPR_RSP, SF_X1)
-		x_gather(buf, 1, GPR_RAX, 4, 7, 2, 0)
-		if pair == 0 {
-			// T_rb -> ymm2, T_ga -> ymm3
-			vop_d_tab(buf, 0xDB, 4, 0, OFF_TAB_W00FF)
-			vop_d_tab(buf, 0xDB, 5, 1, OFF_TAB_W00FF)
-			vop_w(buf, 0xF9, 5, 5, 4)
-			vop_w(buf, 0xD5, 5, 5, 6)
-			vshift_w_imm(buf, 6, 4, 4, 8)
-			vop_w(buf, 0xFD, 2, 4, 5)
-			vshift_w_imm(buf, 2, 4, 0, 8)
-			vshift_w_imm(buf, 2, 5, 1, 8)
-			vop_w(buf, 0xF9, 5, 5, 4)
-			vop_w(buf, 0xD5, 5, 5, 6)
-			vshift_w_imm(buf, 6, 4, 4, 8)
-			vop_w(buf, 0xFD, 3, 4, 5)
-		} else {
-			// B_rb -> ymm4, B_ga -> ymm5 (preserve ymm2, ymm3)
-			vop_d_tab(buf, 0xDB, 4, 0, OFF_TAB_W00FF)
-			vop_d_tab(buf, 0xDB, 5, 1, OFF_TAB_W00FF)
-			vop_w(buf, 0xF9, 5, 5, 4)
-			vop_w(buf, 0xD5, 5, 5, 6)
-			vshift_w_imm(buf, 6, 4, 4, 8)
-			vop_w(buf, 0xFD, 4, 4, 5)
-			vshift_w_imm(buf, 2, 0, 0, 8)
-			vshift_w_imm(buf, 2, 1, 1, 8)
-			vop_w(buf, 0xF9, 1, 1, 0)
-			vop_w(buf, 0xD5, 1, 1, 6)
-			vshift_w_imm(buf, 6, 0, 0, 8)
-			vop_w(buf, 0xFD, 5, 0, 1)
-		}
-	}
-	x_ld(buf, 6, GPR_RSP, SF_TY)
-	// Vertical blend in order R (0), B (2), G (1), A (3) so ymm2/ymm3 stay valid until both halves are read.
-	Rgba8_Comp :: struct {
-		dst, t_src, b_src: u8,
-		hi:                bool,
-	}
-	for rc in ([4]Rgba8_Comp{{0, 2, 4, false}, {2, 2, 4, true}, {1, 3, 5, false}, {3, 3, 5, true}}) {
-		s0, s1 := x_if_comp(buf, int(rc.dst), false)
-		if rc.hi {
-			vshift_imm(buf, 2, rc.dst, rc.t_src, 16)
-			vshift_imm(buf, 2, 7, rc.b_src, 16)
-		} else {
-			vop_d_tab(buf, 0xDB, rc.dst, rc.t_src, OFF_TAB_U16)
-			vop_d_tab(buf, 0xDB, 7, rc.b_src, OFF_TAB_U16)
-		}
-		vop_d(buf, 0xFA, 7, 7, rc.dst)
-		vop38_d(buf, 0x40, 7, 7, 6)
-		vshift_imm(buf, 6, rc.dst, rc.dst, 8)
-		vop_d(buf, 0xFE, rc.dst, rc.dst, 7)
-		x_dq2ps(buf, rc.dst, rc.dst)
-		vop_ps_tab(buf, 0x59, rc.dst, rc.dst, OFF_TAB_INV65536)
-		x_end_if(buf, s0, s1)
-	}
+	vop_d(buf, 0xEB, 6, 6, 7)
+
+	x_land(buf, gen_blend)
+	emit_rgba8_blend_h_v(buf, SF_TY, fma, false)
 	x_land(buf, rgba8_dead)
 	rgba8_done := x_jump(buf, 0)
 
@@ -1542,7 +1926,7 @@ emit_chan_sample_sub :: proc(buf: ^[dynamic]u8, decode_calls: ^[dynamic]int, fma
 		vop_d_tab(buf, 0xDB, 5, 4, OFF_TAB_THREE_U)
 		vshift_imm(buf, 6, 5, 5, 3)
 		vop_d_tab(buf, 0xDB, 4, 4, OFF_TAB_NOT3)
-		x_gather(buf, u8(ci), GPR_RAX, 4, 7, 0, 0)
+		x_gather_clobber(buf, u8(ci), GPR_RAX, 4, 7, 0, 0)
 		vop38_d(buf, 0x45, u8(ci), u8(ci), 5)
 		vop_d_tab(buf, 0xDB, u8(ci), u8(ci), OFF_TAB_BYTE)
 	}
@@ -1688,6 +2072,10 @@ emit_chan_sample_sub :: proc(buf: ^[dynamic]u8, decode_calls: ^[dynamic]int, fma
 		x_end_if(buf, s0, s1)
 	}
 	x_land(buf, float)
+	if fma {
+		x_land(buf, rgba8_1lvl_dead)
+		x_land(buf, rgba8_1lvl_done)
+	}
 	emit_chan_lacking(buf)
 	emit_b(buf, 0xC3)
 }

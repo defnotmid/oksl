@@ -6675,6 +6675,386 @@ test_bound_channel_fast_routes :: proc(t: ^testing.T) {
 	}
 }
 
+// Holds JIT (fma=false and fma=true) bit-identical to the interpreter across
+// every linear-sampling branch: route 2 (interior pair-load vs seam, x/y
+// slow_range triggers, partial comp_mask, lane masking, 1/2/3+ mips, layers,
+// 32768/32769 size boundary, TwoProduct rounding edges, and padded/misaligned
+// non-Rgba8 formats).
+@(test)
+test_bound_channel_linear_paths :: proc(t: ^testing.T) {
+	W :: 4
+	GROUPS :: 12
+	H :: 2 * GROUPS
+	N :: W * H
+	LIN_MOD :: u32(1664525)
+
+	Lin_Path_Push :: struct {
+		q:    u64,
+		s:    u32,
+		smp:  u32,
+		mode: u32,
+	}
+
+	find_crit :: proc(n: int, slot: int) -> f32 {
+		nf := f64(256 * n)
+		base_m := ((slot * 97 + 13) * max(n, 1)) / 257
+		for step in 0 ..< 64 {
+			mm := (base_m + step) % max(n + 1, 1)
+			K := f64(256 * mm + 128)
+			c0 := transmute(u32)f32(K / nf)
+			for d in u32(0) ..< 4 {
+				c := transmute(f32)(c0 - d)
+				if c * f32(nf) == f32(K) && f64(c) * nf < K {
+					return c
+				}
+			}
+		}
+		return f32((f64(slot * 3 + 1) + 0.5) / f64(max(n, 1)))
+	}
+
+	interior_coord :: proc(lane, n: int) -> f32 {
+		if n <= 1 {
+			fr := [8]f32{0.002, 0.25, 0.498, 0.5, 0.502, 0.75, 0.996, 0.998}
+			return fr[lane & 7]
+		}
+		// Place floor(c * n - 0.5) inside [0, n - 2] with weights near 0, 1, 128, 255, 256.
+		idx := ((lane * 5) % max(n - 1, 1))
+		fr := [8]f64{0.001, 0.004, 0.498, 0.5, 0.502, 0.996, 0.999, 0.25}
+		return f32((f64(idx) + 0.5 + fr[lane & 7]) / f64(n))
+	}
+
+	fill_queries :: proc(q: [][4]f32, w, h, nlay: int) {
+		shifts := [8]f64{-3, 17, -100, 3276, -3276, 1, -1, 0}
+		near_thresh := [8]u32{
+			transmute(u32)f32(32767.998),
+			transmute(u32)f32(-32767.998),
+			0xb3d6bf95, // -1e-7
+			0x80000000, // -0.0
+			0x8e000000, // tiny negative
+			0x0e000000, // tiny positive
+			0xbf7fffff, // -0.99999994
+			0x3f7fffff, //  0.99999994
+		}
+		slow_vals := [8]u32{
+			transmute(u32)f32(32768.0),
+			transmute(u32)f32(-32768.0),
+			transmute(u32)f32(32768.5),
+			0x4b189680, // 1e7
+			0x7fc00000, // qNaN
+			0xffc00001, // -qNaN
+			0x7f800000, // +inf
+			0xff800000, // -inf
+		}
+		seam_vals := [8]f32{-0.0, 0.0, 1.0, -5.25, 5.25, -0.25 / f32(max(w, 1)), 1.0 - 0.1 / f32(max(w, 1)), 0.1 / f32(max(w, 1))}
+		lods_2 := [8]f32{0.0, 0.25, 0.5, 0.75, 0.99, 0.00390625, 0.99609375, 0.0}
+		lods_3 := [8]f32{0.0, 0.3, 1.4, 2.7, 0.5, 1.0, 2.0, 3.2}
+		for g in 0 ..< GROUPS {
+			for dy in 0 ..< 2 {
+				y := 2 * g + dy
+				for x in 0 ..< W {
+					px := y * W + x
+					lane := ((x >> 1) << 2) + (dy << 1) + (x & 1)
+					u := interior_coord(lane, w)
+					v := interior_coord(lane + 3, h)
+					lod := f32(0.0)
+					layer := f32((lane % max(nlay + 2, 2)) - 1) + f32(lane - 3) * 0.15
+					switch g {
+					case 0: // Strict [0, 1] interior on all 8 lanes.
+					case 1: // .Repeat shifted interior (stays |c| < 32768).
+						u = f32(f64(u) + shifts[lane])
+						v = f32(f64(v) + shifts[(lane + 3) & 7])
+					case 2: // X-only seam in both SIMD halves (lanes 2 and 5).
+						if lane == 2 {
+							u = (f32(w) - 0.1) / f32(w)
+						} else if lane == 5 {
+							u = -0.1 / f32(w)
+						} else if lane == 7 {
+							u = 1.0
+						}
+					case 3: // Y-only seam in both SIMD halves (lanes 1 and 6).
+						if lane == 1 {
+							v = (f32(h) - 0.1) / f32(h)
+						} else if lane == 6 {
+							v = -0.1 / f32(h)
+						} else if lane == 4 {
+							v = 0.0
+						}
+					case 4: // Combined seam & clamp out-of-range (< 32768).
+						u = seam_vals[lane]
+						v = seam_vals[(lane * 3 + 1) & 7]
+					case 5: // ax == 0 slow_range trigger while Y stays interior.
+						u = transmute(f32)slow_vals[lane]
+					case 6: // ax == 1 slow_range trigger after X succeeded.
+						v = transmute(f32)slow_vals[lane]
+					case 7: // TwoProduct exact critical points + +/-1 ulp + sign flips.
+						cu := find_crit(w, lane)
+						cv := find_crit(h, lane + 2)
+						if (lane & 1) != 0 {
+							cu = transmute(f32)(transmute(u32)cu + 1)
+						}
+						if (lane & 2) != 0 {
+							cu = -cu
+						}
+						if (lane & 4) != 0 {
+							cv = 1.0 - cv
+						}
+						u, v = cu, cv
+					case 8: // Near-threshold Repeat & signed zero / denormal wraps.
+						u = transmute(f32)near_thresh[lane]
+						v = transmute(f32)near_thresh[(lane + 1) & 7]
+					case 9: // Single-level mip 0 interior on multi-level images.
+						lod = 0.0
+					case 10: // 2-level mix, strictly interior even at L1 when w,h >= 4.
+						u = interior_coord(lane, max(w / 2, 2))
+						v = interior_coord(lane + 2, max(h / 2, 2))
+						lod = lods_2[lane]
+					case 11: // 3+ divergent mip levels with mixed interior and seams.
+						lod = lods_3[lane]
+						if (lane & 1) != 0 {
+							u = seam_vals[lane]
+						}
+					}
+					q[px] = {u, v, lod, layer}
+				}
+			}
+		}
+	}
+
+	fill_pixels :: proc(buf: []u8, f: Channel_Format, s: ^u32) {
+		ext := [6]u8{0, 1, 127, 128, 254, 255}
+		if f == .Rgba16f {
+			h := slice.reinterpret([]u16, buf)
+			for &v, i in h {
+				s^ = s^ * LIN_MOD + 1013904223
+				mag := u16((s^ >> 16) & 0x3FFF) // finite exponent <= 15
+				v = mag | u16((s^ & 1) << 15)
+				if i < 12 {
+					v = 0x3C00 if (i & 1) == 0 else 0xBC00
+				}
+			}
+			return
+		}
+		if len(buf) >= 256 {
+			words := slice.reinterpret([]u32, buf[:len(buf) &~ 3])
+			for &w in words {
+				s^ = s^ * LIN_MOD + 1013904223
+				w = s^
+			}
+		} else {
+			for &b, i in buf {
+				s^ = s^ * LIN_MOD + 1013904223
+				b = ext[i % len(ext)] if i < 24 else u8(s^ >> 24)
+			}
+		}
+	}
+
+	make_img :: proc(f: Channel_Format, comps, w, h, nlev, nlay, pad_tx, mis: int, wrap: [2]Channel_Wrap, s: ^u32, alloc := context.temp_allocator) -> (im: Channel_Image, backing: []u8) {
+		tb := 4 if f == .Rgba8 else (1 if f == .Gray8 else (2 if f == .Gray16 else (8 if f == .Rgba16f else 4 * comps)))
+		stride := w * tb + pad_tx * tb
+		total_bytes := stride * h * max(nlay, 1)
+		raw := make([]u8, mis + total_bytes + 16, alloc)
+		if f == .F32 {
+			im.stride = stride
+			im.layer_stride = stride * h if nlay > 1 else 0
+			fl := make([]f32, total_bytes / 4, alloc)
+			for &v, i in fl {
+				s^ = s^ * LIN_MOD + 1013904223
+				v = f32(int(s^ >> 16) - 32768) / 4096.0
+				if i == 0 {
+					v = -0.0
+				}
+			}
+			im.data = fl
+			backing = slice.to_bytes(fl)
+		} else {
+			backing = raw
+			px := raw[mis:][:total_bytes]
+			fill_pixels(px, f, s)
+			im.pixels = px
+			im.stride = stride
+			im.layer_stride = stride * h if nlay > 1 else 0
+		}
+		im.width = w
+		im.height = h
+		im.components = comps
+		im.format = f
+		im.filter = .Linear
+		im.wrap = wrap
+		im.layers = nlay if nlay > 1 else 0
+		if nlev > 1 {
+			lvs := make([]Channel_Level, nlev - 1, context.temp_allocator)
+			lw, lh := w, h
+			for l in 0 ..< nlev - 1 {
+				lw, lh = max(lw >> 1, 1), max(lh >> 1, 1)
+				lpad := (l + 1) & 1
+				lstr := lw * tb + lpad * tb
+				lmis := (mis + l + 1) & 3 if f == .Gray8 else ((mis + 2) & 2 if f == .Gray16 else 0)
+				lraw := make([]u8, lmis + lstr * lh * max(nlay, 1) + 16, context.temp_allocator)
+				lpx := lraw[lmis:][:lstr * lh * max(nlay, 1)]
+				fill_pixels(lpx, f, s)
+				lvs[l] = {
+					texels       = lpx,
+					width        = lw,
+					height       = lh,
+					stride       = lstr,
+					layer_stride = lstr * lh if nlay > 1 else 0,
+				}
+			}
+			im.levels = lvs
+		}
+		return im, backing
+	}
+
+	Mask_Case :: struct {
+		name, swiz: string,
+	}
+	masks := [?]Mask_Case{
+		{"rgba", "t"},
+		{"r", "vec4(t.r, 0.0, 0.0, 1.0)"},
+		{"ga", "vec4(0.0, t.g, 0.0, t.a)"},
+		{"b", "vec4(0.0, 0.0, t.b, 1.0)"},
+		{"rgb", "vec4(t.rgb, 1.0)"},
+	}
+	mods: [len(masks)]^Module
+	defer for m in mods {
+		if m != nil {
+			destroy(m)
+		}
+	}
+	for mc, mi in masks {
+		src := fmt.tprintf("#version 310 es\nprecision highp float;\npush P {{\n    readonly vec4* q;\n    texture2D s;\n    sampler smp;\n    uint mode;\n}} p;\nlayout(location = 0) out vec4 o;\nvoid main() {{\n    ivec2 px = ivec2(gl_FragCoord.xy);\n    vec4 c = p.q[px.y * %d + px.x];\n    vec4 t = vec4(-3.0);\n    if (p.mode == 0u || (uint(px.x) & 1u) != 0u) {{\n        t = textureLod(p.s, p.smp, c.xy, c.z);\n    }}\n    o = %s;\n}}", W, mc.swiz)
+		m, errs, ok := compile(src, {profile = .Glsl, stage = .Fragment, no_spirv = true, no_msl = true})
+		if !testing.expectf(t, ok, "%s: %s", mc.name, format_errors(errs, context.temp_allocator)) {
+			return
+		}
+		mods[mi] = m
+	}
+
+	arr_src := fmt.tprintf("#version 310 es\nprecision highp float;\npush P {{\n    readonly vec4* q;\n    texture2DArray s;\n    sampler smp;\n    uint mode;\n}} p;\nlayout(location = 0) out vec4 o;\nvoid main() {{\n    ivec2 px = ivec2(gl_FragCoord.xy);\n    vec4 c = p.q[px.y * %d + px.x];\n    o = textureLod(p.s, p.smp, vec3(c.xy, c.w), c.z);\n}}", W)
+	arr_m, arr_errs, arr_ok := compile(arr_src, {profile = .Glsl, stage = .Fragment, no_spirv = true, no_msl = true})
+	defer destroy(arr_m)
+	if !testing.expectf(t, arr_ok, "arr: %s", format_errors(arr_errs, context.temp_allocator)) {
+		return
+	}
+
+	queries := make([][4]f32, N, context.temp_allocator)
+	out_jit := make([][4]f32, N, context.temp_allocator)
+	out_vm := make([][4]f32, N, context.temp_allocator)
+
+	cmp_case :: proc(t: ^testing.T, m: ^Module, im: Channel_Image, q: [][4]f32, out_jit, out_vm: [][4]f32, mode: u32, label: string, loc := #caller_location) -> bool {
+		fill_queries(q, im.width, im.height, max(im.layers, 1))
+		qp, qsp := span_of(q)
+		fpush := Lin_Path_Push{q = qp, s = 0, smp = oplat_sampler_index(im.filter, im.wrap), mode = mode}
+		opts := Run_Options{textures = {im}, samplers = OPLAT_SAMPLERS[:], spans = {qsp}}
+		for fma in ([2]bool{false, true}) {
+			jit_destroy(&m.program)
+			jit_compile(&m.program, fma)
+			run_f32(&m.program, mem.ptr_to_bytes(&fpush), W, H, out_jit, temp_scratch(), opts)
+			run_f32_interp(&m.program, mem.ptr_to_bytes(&fpush), W, H, out_vm, temp_scratch(), opts)
+			a, b := slice.reinterpret([]u32, out_jit), slice.reinterpret([]u32, out_vm)
+			for i in 0 ..< len(a) {
+				if a[i] != b[i] {
+					testing.expectf(t, false, "%s (fma=%v mode=%d) word %d (px %d coords %v): jit %08x != vm %08x", label, fma, mode, i, i / 4, q[i / 4], a[i], b[i], loc = loc)
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	seed := u32(0x13572468)
+	wraps4 := [4][2]Channel_Wrap{{.Clamp, .Clamp}, {.Repeat, .Clamp}, {.Clamp, .Repeat}, {.Repeat, .Repeat}}
+	wraps2 := [2][2]Channel_Wrap{{.Clamp, .Clamp}, {.Repeat, .Repeat}}
+
+	// 1. Rgba8 route 2: small/odd sizes + padded stride across all 4 wraps.
+	for sz in ([6][2]int{{1, 1}, {1, 5}, {5, 1}, {2, 2}, {7, 5}, {16, 16}}) {
+		pad := 3 if sz.x >= 7 else 0
+		for w in wraps4 {
+			im, _ := make_img(.Rgba8, 4, sz.x, sz.y, 1, 1, pad, 0, w, &seed)
+			if !cmp_case(t, mods[0], im, queries, out_jit, out_vm, 0, fmt.tprintf("rgba8_%dx%d_%v", sz.x, sz.y, w)) {
+				return
+			}
+		}
+	}
+
+	// 2. Partial component masks & masked lanes (mode=1) on Rgba8 7x5 padded route 2.
+	for mi in 1 ..< len(mods) {
+		for w in wraps4 {
+			im, _ := make_img(.Rgba8, 4, 7, 5, 1, 1, 3, 0, w, &seed)
+			if !cmp_case(t, mods[mi], im, queries, out_jit, out_vm, 0, fmt.tprintf("rgba8_mask_%s_%v", masks[mi].name, w)) {
+				return
+			}
+		}
+	}
+	for w in wraps4 {
+		im, _ := make_img(.Rgba8, 4, 7, 5, 1, 1, 3, 0, w, &seed)
+		if !cmp_case(t, mods[0], im, queries, out_jit, out_vm, 1, fmt.tprintf("rgba8_pred_%v", w)) {
+			return
+		}
+	}
+
+	// 3. Rgba8 general path: 16x16 full mip chain (full + partial mask), and 2D array (1 & 3 mips).
+	for w in wraps4 {
+		im, _ := make_img(.Rgba8, 4, 16, 16, 5, 1, 3, 0, w, &seed)
+		if !cmp_case(t, mods[0], im, queries, out_jit, out_vm, 0, fmt.tprintf("rgba8_mips_%v", w)) {
+			return
+		}
+	}
+	for w in wraps2 {
+		im_ga, _ := make_img(.Rgba8, 4, 16, 16, 5, 1, 3, 0, w, &seed)
+		if !cmp_case(t, mods[2], im_ga, queries, out_jit, out_vm, 0, fmt.tprintf("rgba8_mips_ga_%v", w)) {
+			return
+		}
+		for nlev in ([2]int{1, 3}) {
+			im_arr, _ := make_img(.Rgba8, 4, 16, 16, nlev, 3, 2, 0, w, &seed)
+			if !cmp_case(t, arr_m, im_arr, queries, out_jit, out_vm, 0, fmt.tprintf("rgba8_arr_lev%d_%v", nlev, w)) {
+				return
+			}
+		}
+	}
+
+	// 4. Size boundary 32768 (route 2 / f32 FMA) vs 32769 (route 0 / f64 fallback) on Rgba8 & Gray8.
+	for f in ([2]Channel_Format{.Rgba8, .Gray8}) {
+		comps := 4 if f == .Rgba8 else 1
+		for sz in ([4][2]int{{32768, 2}, {2, 32768}, {32769, 2}, {2, 32769}}) {
+			for w in wraps2 {
+				im, backing := make_img(f, comps, sz.x, sz.y, 1, 1, 1, 1 if f == .Gray8 else 0, w, &seed, context.allocator)
+				ok_c := cmp_case(t, mods[0], im, queries, out_jit, out_vm, 0, fmt.tprintf("%v_%dx%d_%v", f, sz.x, sz.y, w))
+				delete(backing, context.allocator)
+				if !ok_c {
+					return
+				}
+			}
+		}
+	}
+
+	// 5. Non-Rgba8 formats (route != Rgba8 + general f32 FMA / f64 axes, padded & misaligned).
+	for w in wraps4 {
+		for mis in ([2]int{1, 3}) {
+			im_g8, _ := make_img(.Gray8, 1, 7, 5, 1, 1, 2, mis, w, &seed)
+			if !cmp_case(t, mods[0], im_g8, queries, out_jit, out_vm, 0, fmt.tprintf("gray8_mis%d_%v", mis, w)) {
+				return
+			}
+		}
+	}
+	for w in wraps2 {
+		im_g16, _ := make_img(.Gray16, 1, 7, 5, 1, 1, 2, 2, w, &seed)
+		if !cmp_case(t, mods[0], im_g16, queries, out_jit, out_vm, 0, fmt.tprintf("gray16_%v", w)) {
+			return
+		}
+		im_f16, _ := make_img(.Rgba16f, 4, 7, 5, 1, 1, 1, 0, w, &seed)
+		if !cmp_case(t, mods[0], im_f16, queries, out_jit, out_vm, 0, fmt.tprintf("rgba16f_%v", w)) {
+			return
+		}
+		for comps in ([3]int{1, 2, 4}) {
+			im_f32, _ := make_img(.F32, comps, 7, 5, 1, 1, 2, 0, w, &seed)
+			if !cmp_case(t, mods[0], im_f32, queries, out_jit, out_vm, 0, fmt.tprintf("f32x%d_%v", comps, w)) {
+				return
+			}
+		}
+	}
+}
+
 // A signaling NaN coordinate reads what a quiet one does (the rule: any
 // NaN is index -2^31), on every bound path, in both engines. v0.0.22's
 // interpreter clamped one to 1 for F32 Linear images on arm64 at
