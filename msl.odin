@@ -32,6 +32,8 @@ Msl :: struct {
 	array_helpers: bit_set[Builtin],
 	// texelFetch's helpers written to `helpers` (msl_fetch_helper).
 	fetch_helpers: bit_set[Msl_Fetch],
+	// Math helpers from MSL_PRELUDE_HELPERS referenced by emitted code.
+	prelude:       bit_set[Msl_Prelude_Helper],
 	sh_words:      int,
 	sh_off:        []int,
 	has_cas:       bool,
@@ -218,7 +220,15 @@ emit_msl :: proc(u: ^Unit, c: ^Checked) -> string {
 	out := strings.builder_make()
 	tmp := strings.builder_make()
 	defer strings.builder_destroy(&tmp)
-	strings.write_string(&tmp, MSL_PRELUDE)
+	strings.write_string(&tmp, MSL_PRELUDE_HEADER)
+	for h in Msl_Prelude_Helper {
+		if h in m.prelude {
+			strings.write_string(&tmp, MSL_PRELUDE_HELPERS[h])
+		}
+	}
+	if (m.prelude - {.Mod}) != {} {
+		strings.write_byte(&tmp, '\n')
+	}
 	if m.uses_tables {
 		strings.write_string(&tmp, MSL_OPLAT_TABLES)
 	}
@@ -308,77 +318,111 @@ tabs :: proc(m: ^Msl) {
 }
 
 @(private)
-MSL_PRELUDE :: `#include <metal_stdlib>
-using namespace metal;
+Msl_Prelude_Helper :: enum u8 {
+	Mod,
+	Comp_Mult,
+	Comp_Div,
+	Add_S,
+	Sub_S,
+	S_Sub,
+	Div_S,
+	S_Div,
+	Meq,
+	Outer,
+	Diag,
+	Resize,
+	Inverse2,
+	Inverse3,
+	Inverse4,
+}
 
-// GLSL semantics: x - y * floor(x / y) (Metal's fmod truncates).
+@(private)
+MSL_PRELUDE_HEADER :: "#include <metal_stdlib>\nusing namespace metal;\n\n"
+
+@(private, rodata)
+MSL_PRELUDE_HELPERS := [Msl_Prelude_Helper]string{
+	.Mod = `// GLSL semantics: x - y * floor(x / y) (Metal's fmod truncates).
 template<typename T, typename U> inline T oksl_mod(T x, U y) { return x - y * floor(x / y); }
 
-template<int C, int R> inline matrix<float, C, R> oksl_comp_mult(matrix<float, C, R> a, matrix<float, C, R> b) {
+`,
+	.Comp_Mult = `template<int C, int R> inline matrix<float, C, R> oksl_comp_mult(matrix<float, C, R> a, matrix<float, C, R> b) {
 	matrix<float, C, R> m;
 	for (int i = 0; i < C; i++) m[i] = a[i] * b[i];
 	return m;
 }
-template<int C, int R> inline matrix<float, C, R> oksl_comp_div(matrix<float, C, R> a, matrix<float, C, R> b) {
+`,
+	.Comp_Div = `template<int C, int R> inline matrix<float, C, R> oksl_comp_div(matrix<float, C, R> a, matrix<float, C, R> b) {
 	matrix<float, C, R> m;
 	for (int i = 0; i < C; i++) m[i] = a[i] / b[i];
 	return m;
 }
-template<int C, int R> inline matrix<float, C, R> oksl_add_s(matrix<float, C, R> a, float s) {
+`,
+	.Add_S = `template<int C, int R> inline matrix<float, C, R> oksl_add_s(matrix<float, C, R> a, float s) {
 	matrix<float, C, R> m;
 	for (int i = 0; i < C; i++) m[i] = a[i] + s;
 	return m;
 }
-template<int C, int R> inline matrix<float, C, R> oksl_sub_s(matrix<float, C, R> a, float s) {
+`,
+	.Sub_S = `template<int C, int R> inline matrix<float, C, R> oksl_sub_s(matrix<float, C, R> a, float s) {
 	matrix<float, C, R> m;
 	for (int i = 0; i < C; i++) m[i] = a[i] - s;
 	return m;
 }
-template<int C, int R> inline matrix<float, C, R> oksl_s_sub(float s, matrix<float, C, R> a) {
+`,
+	.S_Sub = `template<int C, int R> inline matrix<float, C, R> oksl_s_sub(float s, matrix<float, C, R> a) {
 	matrix<float, C, R> m;
 	for (int i = 0; i < C; i++) m[i] = s - a[i];
 	return m;
 }
-template<int C, int R> inline matrix<float, C, R> oksl_div_s(matrix<float, C, R> a, float s) {
+`,
+	.Div_S = `template<int C, int R> inline matrix<float, C, R> oksl_div_s(matrix<float, C, R> a, float s) {
 	matrix<float, C, R> m;
 	for (int i = 0; i < C; i++) m[i] = a[i] / s;
 	return m;
 }
-template<int C, int R> inline matrix<float, C, R> oksl_s_div(float s, matrix<float, C, R> a) {
+`,
+	.S_Div = `template<int C, int R> inline matrix<float, C, R> oksl_s_div(float s, matrix<float, C, R> a) {
 	matrix<float, C, R> m;
 	for (int i = 0; i < C; i++) m[i] = s / a[i];
 	return m;
 }
-template<int C, int R> inline bool oksl_meq(matrix<float, C, R> a, matrix<float, C, R> b) {
+`,
+	.Meq = `template<int C, int R> inline bool oksl_meq(matrix<float, C, R> a, matrix<float, C, R> b) {
 	for (int i = 0; i < C; i++) if (any(a[i] != b[i])) return false;
 	return true;
 }
-template<int C, int R> inline matrix<float, C, R> oksl_outer(vec<float, R> c, vec<float, C> r) {
+`,
+	.Outer = `template<int C, int R> inline matrix<float, C, R> oksl_outer(vec<float, R> c, vec<float, C> r) {
 	matrix<float, C, R> m;
 	for (int i = 0; i < C; i++) m[i] = c * r[i];
 	return m;
 }
-template<int C, int R> inline matrix<float, C, R> oksl_diag(float s) {
+`,
+	.Diag = `template<int C, int R> inline matrix<float, C, R> oksl_diag(float s) {
 	matrix<float, C, R> m;
 	for (int i = 0; i < C; i++) for (int j = 0; j < R; j++) m[i][j] = i == j ? s : 0.0f;
 	return m;
 }
-template<int C, int R, int C2, int R2> inline matrix<float, C, R> oksl_resize(matrix<float, C2, R2> a) {
+`,
+	.Resize = `template<int C, int R, int C2, int R2> inline matrix<float, C, R> oksl_resize(matrix<float, C2, R2> a) {
 	matrix<float, C, R> m;
 	for (int i = 0; i < C; i++) for (int j = 0; j < R; j++) m[i][j] = (i < C2 && j < R2) ? a[i][j] : (i == j ? 1.0f : 0.0f);
 	return m;
 }
-inline float2x2 oksl_inverse(float2x2 m) {
+`,
+	.Inverse2 = `inline float2x2 oksl_inverse(float2x2 m) {
 	float d = 1.0f / determinant(m);
 	return float2x2(float2(m[1][1], -m[0][1]) * d, float2(-m[1][0], m[0][0]) * d);
 }
-inline float3x3 oksl_inverse(float3x3 m) {
+`,
+	.Inverse3 = `inline float3x3 oksl_inverse(float3x3 m) {
 	float3 a = m[0], b = m[1], c = m[2];
 	float3 r0 = cross(b, c), r1 = cross(c, a), r2 = cross(a, b);
 	float d = 1.0f / dot(a, r0);
 	return transpose(float3x3(r0, r1, r2)) * d;
 }
-inline float4x4 oksl_inverse(float4x4 m) {
+`,
+	.Inverse4 = `inline float4x4 oksl_inverse(float4x4 m) {
 	float4x4 r;
 	float d = 0.0f;
 	for (int c = 0; c < 4; c++) for (int k = 0; k < 4; k++) {
@@ -390,8 +434,8 @@ inline float4x4 oksl_inverse(float4x4 m) {
 	for (int i = 0; i < 4; i++) d += m[0][i] * r[i][0];
 	return r * (1.0f / d);
 }
-
-`
+`,
+}
 
 // ---- types ------------------------------------------------------------------------------
 
@@ -2111,6 +2155,7 @@ msl_binary :: proc(m: ^Msl, op: Token_Kind, a: string, ta: Type, b: string, tb: 
 	case .Eq_Eq, .Not_Eq:
 		eq := op == .Eq_Eq
 		if is_matrix(ta) {
+			m.prelude += {.Meq}
 			return fmt.aprintf("(%soksl_meq(%s, %s))", "" if eq else "!", a, b)
 		}
 		if is_vector(ta) {
@@ -2121,18 +2166,24 @@ msl_binary :: proc(m: ^Msl, op: Token_Kind, a: string, ta: Type, b: string, tb: 
 			switch {
 			case is_matrix(ta) && is_matrix(tb):
 				if op == .Slash {
+					m.prelude += {.Comp_Div}
 					return fmt.aprintf("oksl_comp_div(%s, %s)", a, b)
 				}
 			case is_matrix(ta):
+				h: Msl_Prelude_Helper = .Add_S if op == .Plus else (.Sub_S if op == .Minus else .Div_S)
+				m.prelude += {h}
 				name := "oksl_add_s" if op == .Plus else ("oksl_sub_s" if op == .Minus else "oksl_div_s")
 				return fmt.aprintf("%s(%s, %s)", name, a, b)
 			case:
 				#partial switch op {
 				case .Plus:
+					m.prelude += {.Add_S}
 					return fmt.aprintf("oksl_add_s(%s, %s)", b, a)
 				case .Minus:
+					m.prelude += {.S_Sub}
 					return fmt.aprintf("oksl_s_sub(%s, %s)", a, b)
 				case:
+					m.prelude += {.S_Div}
 					return fmt.aprintf("oksl_s_div(%s, %s)", a, b)
 				}
 			}
@@ -2372,8 +2423,10 @@ msl_constructor :: proc(m: ^Msl, id: Expr_Id) -> string {
 			if t == at {
 				return wrap_pre(pre[:], texts[0])
 			}
+			m.prelude += {.Resize}
 			return wrap_pre(pre[:], fmt.aprintf("oksl_resize<%d, %d>(%s)", t.cols, t.rows, texts[0]))
 		case is_matrix(t) && is_scalar(at):
+			m.prelude += {.Diag}
 			return wrap_pre(pre[:], fmt.aprintf("oksl_diag<%d, %d>(float(%s))", t.cols, t.rows, texts[0]))
 		case is_scalar(at) || is_scalar(t):
 			if is_scalar(t) && !is_scalar(at) {
@@ -2529,6 +2582,16 @@ msl_builtin :: proc(m: ^Msl, id: Expr_Id, discard := false) -> string {
 		return wrap_pre(pre[:], fmt.aprintf("oksl_powi<%d>(%s)", k, a[0]))
 	}
 	if form := MSL_BUILTINS[b]; form != "" {
+		#partial switch b {
+		case .Mod:
+			m.prelude += {.Mod}
+		case .Matrix_Comp_Mult:
+			m.prelude += {.Comp_Mult}
+		case .Outer_Product:
+			m.prelude += {.Outer}
+		case .Inverse:
+			m.prelude += {.Inverse2 if t.cols == 2 else (.Inverse3 if t.cols == 3 else .Inverse4)}
+		}
 		if strings.contains_rune(form, '%') {
 			vals := make([]any, len(a), context.temp_allocator)
 			for &v, i in vals {

@@ -17619,3 +17619,116 @@ void main() {
 		testing.expectf(t, bad == 0, "fragment interp=%v: %d mismatches", interp, bad)
 	}
 }
+
+@(test)
+test_msl_prelude_helpers :: proc(t: ^testing.T) {
+	PRE :: `#version 310 es
+precision highp float;
+uniform float uS;
+uniform vec2 uV2;
+uniform vec3 uV3;
+uniform mat2 uM2;
+uniform mat2 uM2b;
+uniform mat3 uM3;
+uniform mat4 uM4;
+layout(location = 0) out vec4 o;
+`
+	SIGNATURES :: [15]string {
+		"oksl_mod(",
+		"oksl_comp_mult(",
+		"oksl_comp_div(",
+		"oksl_add_s(",
+		"oksl_sub_s(",
+		"oksl_s_sub(",
+		"oksl_div_s(",
+		"oksl_s_div(",
+		"oksl_meq(",
+		"oksl_outer(",
+		"oksl_diag(",
+		"oksl_resize(",
+		"oksl_inverse(float2x2",
+		"oksl_inverse(float3x3",
+		"oksl_inverse(float4x4",
+	}
+
+	// Minimal shader: header only, no prelude helpers.
+	{
+		m, errs, ok := compile(strings.concatenate({PRE, "void main() { o = vec4(uS); }"}, context.temp_allocator), {profile = .Glsl, stage = .Fragment, no_spirv = true, no_cpu = true})
+		defer destroy(m)
+		testing.expectf(t, ok, "minimal failed: %s", format_errors(errs, context.temp_allocator))
+		testing.expect(t, strings.contains(m.msl, "#include <metal_stdlib>\nusing namespace metal;\n\n"), "missing MSL header")
+		for sig in SIGNATURES {
+			testing.expectf(t, !strings.contains(m.msl, sig), "minimal shader should omit %s", sig)
+		}
+	}
+
+	// Each helper present only when called; also test s+m, !=, and compound ops.
+	Case :: struct {
+		idx:  int,
+		body: string,
+	}
+	cases := [?]Case {
+		{0, "void main() { o = vec4(mod(uS, 2.0)); }"},
+		{1, "void main() { o = vec4(matrixCompMult(uM2, uM2b)[0][0]); }"},
+		{2, "void main() { o = vec4((uM2 / uM2b)[0][0]); }"},
+		{2, "void main() { mat2 m = uM2; m /= uM2b; o = vec4(m[0][0]); }"},
+		{3, "void main() { o = vec4((uM2 + uS)[0][0]); }"},
+		{3, "void main() { o = vec4((uS + uM2)[0][0]); }"},
+		{3, "void main() { mat2 m = uM2; m += uS; o = vec4(m[0][0]); }"},
+		{4, "void main() { o = vec4((uM2 - uS)[0][0]); }"},
+		{5, "void main() { o = vec4((uS - uM2)[0][0]); }"},
+		{6, "void main() { o = vec4((uM2 / uS)[0][0]); }"},
+		{7, "void main() { o = vec4((uS / uM2)[0][0]); }"},
+		{8, "void main() { o = vec4(uM2 == uM2b ? 1.0 : 0.0); }"},
+		{8, "void main() { o = vec4(uM2 != uM2b ? 1.0 : 0.0); }"},
+		{9, "void main() { o = vec4(outerProduct(uV2, uV3)[0][0]); }"},
+		{10, "void main() { o = vec4(mat2(uS)[0][0]); }"},
+		{11, "void main() { o = vec4(mat3(uM2)[0][0]); }"},
+		{12, "void main() { o = vec4(inverse(uM2)[0][0]); }"},
+		{13, "void main() { o = vec4(inverse(uM3)[0][0]); }"},
+		{14, "void main() { o = vec4(inverse(uM4)[0][0]); }"},
+	}
+	sigs := SIGNATURES
+	for c in cases {
+		m, errs, ok := compile(strings.concatenate({PRE, c.body}, context.temp_allocator), {profile = .Glsl, stage = .Fragment, no_spirv = true, no_cpu = true})
+		defer destroy(m)
+		if !testing.expectf(t, ok, "case %s failed: %s", sigs[c.idx], format_errors(errs, context.temp_allocator)) {
+			continue
+		}
+		for s, si in sigs {
+			has := strings.contains(m.msl, s)
+			testing.expectf(t, has == (si == c.idx), "case %s (%s): contains %s = %v", sigs[c.idx], c.body, s, has)
+		}
+		testing.expectf(t, strings.contains(m.msl, "__attribute__((always_inline)) inline "), "case %s missing always_inline on helper", sigs[c.idx])
+	}
+
+	// Unreachable helper calls must emit nothing and leave output byte-identical.
+	DEAD_FN :: `
+float dead_all() {
+	float a = mod(uS, 2.0);
+	mat2 b = matrixCompMult(uM2, uM2b) / (uM2 + uS) - (uS - uM2) / uS + (uS / uM2) + (uM2 - uS);
+	mat3 c = mat3(b) + mat3(outerProduct(uV2, uV3));
+	float d = (b == uM2 ? 1.0 : 0.0) + mat2(uS)[0][0] + inverse(uM2)[0][0] + inverse(c)[0][0] + inverse(uM4)[0][0];
+	return a + d;
+}
+`
+	{
+		mb, eb, okb := compile(strings.concatenate({PRE, "void main() { o = vec4(uS); }"}, context.temp_allocator), {profile = .Glsl, stage = .Fragment})
+		defer destroy(mb)
+		md, ed, okd := compile(strings.concatenate({PRE, DEAD_FN, "void main() { o = vec4(uS); }"}, context.temp_allocator), {profile = .Glsl, stage = .Fragment})
+		defer destroy(md)
+		testing.expectf(t, okb && okd, "unreachable empty failed: %s / %s", format_errors(eb, context.temp_allocator), format_errors(ed, context.temp_allocator))
+		testing.expect(t, slice.equal(md.spirv, mb.spirv), "unreachable prelude calls changed spirv")
+		testing.expect_value(t, md.msl, mb.msl)
+	}
+	{
+		mb, eb, okb := compile(strings.concatenate({PRE, "void main() { o = vec4(mod(uS, 2.0)); }"}, context.temp_allocator), {profile = .Glsl, stage = .Fragment})
+		defer destroy(mb)
+		md, ed, okd := compile(strings.concatenate({PRE, "float dead_inv() { return inverse(uM4)[0][0]; }\nvoid main() { o = vec4(mod(uS, 2.0)); }"}, context.temp_allocator), {profile = .Glsl, stage = .Fragment})
+		defer destroy(md)
+		testing.expectf(t, okb && okd, "unreachable mod+inv failed: %s / %s", format_errors(eb, context.temp_allocator), format_errors(ed, context.temp_allocator))
+		testing.expect(t, slice.equal(md.spirv, mb.spirv), "unreachable inverse changed spirv")
+		testing.expect_value(t, md.msl, mb.msl)
+		testing.expect(t, strings.contains(md.msl, "oksl_mod(") && !strings.contains(md.msl, "oksl_inverse("), "expected only oksl_mod")
+	}
+}

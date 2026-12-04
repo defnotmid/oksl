@@ -6796,7 +6796,7 @@ void mainImage(out vec4 c, in vec2 p) {
 
 @(test)
 test_oplat_always_inline_msl :: proc(t: ^testing.T) {
-	check_all_non_entry_always_inline :: proc(t: ^testing.T, label, msl: string) {
+	check_all_non_entry_always_inline :: proc(t: ^testing.T, label, msl: string, min_non_entries: int) {
 		entries := 0
 		non_entries := 0
 		lines := strings.split_lines(msl, context.temp_allocator)
@@ -6826,7 +6826,7 @@ test_oplat_always_inline_msl :: proc(t: ^testing.T) {
 			non_entries += 1
 		}
 		testing.expectf(t, entries == 1, "%s expected 1 entry point, got %d", label, entries)
-		testing.expectf(t, non_entries >= 20, "%s expected >= 20 non-entry functions, got %d", label, non_entries)
+		testing.expectf(t, non_entries >= min_non_entries, "%s expected >= %d non-entry functions, got %d", label, min_non_entries, non_entries)
 	}
 
 	frag_src := `#version 300 es
@@ -6856,9 +6856,8 @@ void main() {
 	defer destroy(mf)
 	if fok {
 		expect_spirv_v13(t, "always_inline_frag", mf.spirv)
-		check_all_non_entry_always_inline(t, "oplat_frag", mf.msl)
+		check_all_non_entry_always_inline(t, "oplat_frag", mf.msl, 11)
 		for sub in ([?]string{
-			"template<typename T, typename U> __attribute__((always_inline)) inline T oksl_mod(",
 			"__attribute__((always_inline)) inline uint oksl_layer(",
 			"__attribute__((always_inline)) inline float4 oksl_sample_level(",
 			"__attribute__((always_inline)) inline float4 oksl_fetch_array(",
@@ -6894,7 +6893,7 @@ void main() {
 	defer destroy(mc)
 	if cok {
 		expect_spirv_v13(t, "always_inline_comp", mc.spirv)
-		check_all_non_entry_always_inline(t, "oplat_comp", mc.msl)
+		check_all_non_entry_always_inline(t, "oplat_comp", mc.msl, 5)
 		for sub in ([?]string{
 			"template<typename T> __attribute__((always_inline)) inline void oksl_fence(",
 			"template<typename P, typename T> __attribute__((always_inline)) inline T oksl_cas(",
