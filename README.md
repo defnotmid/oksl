@@ -1032,7 +1032,7 @@ odin test . -vet -strict-style                      # SkSL, GLSL/Shadertoy, the 
                                                     # uniforms, children and channels, push blocks, programs,
                                                     # corpus (+ spirv-val when installed)
 odin test . -vet -strict-style -define:OKSL_JIT=false # force the portable interpreter
-odin run tools/gpu_parity -collection:oplat=/path/to/oplat-v0.1.17 -- out_dir # oplat:gpu vs CPU VM on testdata/
+odin run tools/gpu_parity -collection:oplat=/path/to/oplat-v0.1.18 -- out_dir # oplat:gpu vs CPU VM on testdata/
 odin run tools/okslc -- a.sksl b.glsl ...           # compile (by extension: SOURCE_EXTENSIONS); -o prefix writes .spv and .metal
 odin run tools/okslc -- --odin-asserts a.frag       # print Odin offset_of/size_of/align_of #asserts
 odin run tools/cpu_render -- shader.sksl out.png    # CPU render
