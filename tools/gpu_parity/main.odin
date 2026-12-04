@@ -3,8 +3,8 @@
 // compute shaders with oplat's gpu/ package (Vulkan 1.3 or Metal 3)
 // against oksl's CPU VM, and compares the results.
 //
-// Pinned against oplat tag v0.1.7 (commit c2f49a6):
-//     odin run tools/gpu_parity -collection:oplat=/path/to/oplat-v0.1.7 -- [out_dir] [testdata_dir]
+// Pinned against oplat tag v0.1.17 (commit 87178a7):
+//     odin run tools/gpu_parity -collection:oplat=/path/to/oplat-v0.1.17 -- [out_dir] [testdata_dir]
 package gpu_parity
 
 import "core:fmt"
@@ -24,8 +24,8 @@ LAYERS :: parity.LAYERS
 LEVELS :: parity.LEVELS
 IS_METAL :: ODIN_OS == .Darwin
 
-// Pinned oplat v0.1.7 dependency documented in output & header.
-OPLAT_TAG :: "v0.1.7"
+// Pinned oplat v0.1.17 dependency documented in output & header.
+OPLAT_TAG :: "v0.1.17"
 
 // Private pulled-vertex layer shader: corners from gl_VertexID, no push block
 // so every fragment shader owns the push block layout without conflict, mapping
@@ -240,6 +240,7 @@ upload_texture_levels :: proc(g: ^Gpu, tex: gpu.Texture, fmt_size: int, w0, h0, 
 		}
 	}
 	gpu.begin(&g.rec)
+	gpu.texture_init(&g.rec, tex)
 	off = 0
 	for layer in 0 ..< layers {
 		for l in 0 ..< levels {
@@ -294,6 +295,12 @@ gpu_init :: proc(g: ^Gpu) -> bool {
 	if !ok_t(g.target_msaa, err, "target_msaa") {return false}
 	g.target_resolve, err = gpu.texture_create(&g.dev, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
 	if !ok_t(g.target_resolve, err, "target_resolve") {return false}
+	gpu.begin(&g.rec)
+	gpu.texture_init(&g.rec, g.target_rgba8)
+	gpu.texture_init(&g.rec, g.target_r32f)
+	gpu.texture_init(&g.rec, g.target_msaa)
+	gpu.texture_init(&g.rec, g.target_resolve)
+	gpu.wait(&g.dev, gpu.submit(&g.rec))
 
 	for &t in g.tex {
 		t, err = gpu.texture_create(&g.dev, {width = TEX, height = TEX, format = .RGBA8_Unorm, usage = {.Sampled}, levels = LEVELS})
@@ -528,6 +535,7 @@ render_rgba8_with_pipe :: proc(g: ^Gpu, pipe: gpu.Graphics_Pipeline, push: []u8)
 	gpu.pass_end(&g.rec)
 	gpu.barrier(&g.rec, {.Color_Output}, {.Copy})
 	gpu.copy_texture_to_buffer(&g.rec, g.target_rgba8, g.down_ptr)
+	gpu.barrier(&g.rec, {.Copy}, {.Host})
 	t := gpu.submit(&g.rec)
 	gpu.wait(&g.dev, t)
 	px := make([]u8, W * H * 4)
@@ -581,6 +589,7 @@ render_f32_4pass :: proc(g: ^Gpu, pipe: gpu.Graphics_Pipeline, push: []u8, comp_
 			gpu.barrier(&g.rec, {.Copy}, {.Color_Output})
 		}
 	}
+	gpu.barrier(&g.rec, {.Copy}, {.Host})
 	t := gpu.submit(&g.rec)
 	gpu.wait(&g.dev, t)
 	out := make([][4]f32, W * H, context.temp_allocator)
@@ -757,6 +766,7 @@ vertex_id_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
 	gpu.pass_end(&g.rec)
 	gpu.barrier(&g.rec, {.Color_Output}, {.Copy})
 	gpu.copy_texture_to_buffer(&g.rec, g.target_rgba8, g.down_ptr)
+	gpu.barrier(&g.rec, {.Copy}, {.Host})
 	t := gpu.submit(&g.rec)
 	gpu.wait(&g.dev, t)
 	gpu_px := g.down_cpu[:W * H * 4]
@@ -813,6 +823,7 @@ vertex_id_indexed_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
 	gpu.pass_end(&g.rec)
 	gpu.barrier(&g.rec, {.Color_Output}, {.Copy})
 	gpu.copy_texture_to_buffer(&g.rec, g.target_rgba8, g.down_ptr)
+	gpu.barrier(&g.rec, {.Copy}, {.Host})
 	t := gpu.submit(&g.rec)
 	gpu.wait(&g.dev, t)
 	gpu_px := g.down_cpu[:W * H * 4]
@@ -908,6 +919,7 @@ instance_id_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
 	gpu.pass_end(&g.rec)
 	gpu.barrier(&g.rec, {.Color_Output}, {.Copy})
 	gpu.copy_texture_to_buffer(&g.rec, g.target_rgba8, g.down_ptr)
+	gpu.barrier(&g.rec, {.Copy}, {.Host})
 	t := gpu.submit(&g.rec)
 	gpu.wait(&g.dev, t)
 	gpu_px := g.down_cpu[:W * H * 4]
@@ -975,6 +987,7 @@ sample_mask_check :: proc(g: ^Gpu) -> (max_d: int, ok: bool) {
 	gpu.pass_end(&g.rec)
 	gpu.barrier(&g.rec, {.Color_Output}, {.Copy})
 	gpu.copy_texture_to_buffer(&g.rec, g.target_resolve, g.down_ptr)
+	gpu.barrier(&g.rec, {.Copy}, {.Host})
 	t := gpu.submit(&g.rec)
 	gpu.wait(&g.dev, t)
 	return parity.sample_mask_compare(m, g.down_cpu[:W * H * 4]), true

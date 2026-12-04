@@ -191,6 +191,7 @@ compute_oplat_check :: proc(g: ^Gpu, name, src: string, shape: parity.Compute_Sh
 			up_off += nbytes
 
 			gpu.begin(&g.rec)
+			gpu.texture_init(&g.rec, tex)
 			gpu.copy_buffer_to_texture(&g.rec, up_src, tex)
 			gpu.barrier(&g.rec, {.Copy}, {.Compute})
 			gpu.wait(&g.dev, gpu.submit(&g.rec))
@@ -223,6 +224,7 @@ compute_oplat_check :: proc(g: ^Gpu, name, src: string, shape: parity.Compute_Sh
 				up_off = (up_off + 15) &~ 15
 				copy(g.up_cpu[up_off:], src_d)
 				gpu.begin(&g.rec)
+				gpu.texture_init(&g.rec, ntex)
 				gpu.copy_buffer_to_texture(&g.rec, gpu.Gpu_Ptr(u64(g.up_ptr) + u64(up_off)), ntex)
 				gpu.barrier(&g.rec, {.Copy}, {.Compute})
 				gpu.wait(&g.dev, gpu.submit(&g.rec))
@@ -258,6 +260,7 @@ compute_oplat_check :: proc(g: ^Gpu, name, src: string, shape: parity.Compute_Sh
 		gpu.copy_texture_to_buffer(&g.rec, im.tex, gpu.Gpu_Ptr(u64(g.down_ptr) + u64(down_off)))
 		down_off += im.nbytes
 	}
+	gpu.barrier(&g.rec, {.Copy}, {.Host})
 	gpu.wait(&g.dev, gpu.submit(&g.rec))
 
 	// Run CPU compute across 3 threads matching parity.compute_cpu.
