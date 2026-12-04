@@ -3,8 +3,8 @@
 // compute shaders with oplat's gpu/ package (Vulkan 1.3 or Metal 3)
 // against oksl's CPU VM, and compares the results.
 //
-// Pinned against oplat tag v0.1.22 (commit 928ed88):
-//     odin run tools/gpu_parity -collection:oplat=/path/to/oplat-v0.1.22 -- [out_dir] [testdata_dir]
+// Pinned against oplat tag v0.1.23 (commit c39ec1d):
+//     odin run tools/gpu_parity -collection:oplat=/path/to/oplat-v0.1.23 -- [out_dir] [testdata_dir]
 package gpu_parity
 
 import "core:fmt"
@@ -24,8 +24,8 @@ LAYERS :: parity.LAYERS
 LEVELS :: parity.LEVELS
 IS_METAL :: ODIN_OS == .Darwin
 
-// Pinned oplat v0.1.22 dependency documented in output & header.
-OPLAT_TAG :: "v0.1.22"
+// Pinned oplat v0.1.23 dependency documented in output & header.
+OPLAT_TAG :: "v0.1.23"
 
 // Private pulled-vertex layer shader: corners from gl_VertexID, no push block
 // so every fragment shader owns the push block layout without conflict, mapping

@@ -17,7 +17,7 @@ env:
 
 # The library imports no sibling repositories and no vendor C libraries. The tests
 # cover the compiler and the CPU VM; tools/gpu_parity imports oplat:gpu
-# (pinned v0.1.22) and needs a GPU, so it is not run in CI. Linux only (no
+# (pinned v0.1.23) and needs a GPU, so it is not run in CI. Linux only (no
 # hosted macOS runner): the macOS target is type-checked from Linux, and the
 # Metal path is verified on a local Mac with tools/gpu_parity and metal_push.
 
