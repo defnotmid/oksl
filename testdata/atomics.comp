@@ -100,7 +100,7 @@ void main() {
         atomicAdd(sh_cas_wins, 1u);
     }
     if (tid < 8u) {
-        int expect_s = sh_pack.s_cas;
+        int expect_s = atomicOr(sh_pack.s_cas, 0);
         for (int iter = 0; iter < 64; ++iter) {
             int got_s = atomicCompSwap(sh_pack.s_cas, expect_s, expect_s + int(tid) - 3);
             if (got_s == expect_s) {
@@ -133,7 +133,7 @@ void main() {
     }
 
     if (tid < 8u) {
-        int bexp_s = ap.iwords[bbase + 8u];
+        int bexp_s = atomicOr(ap.iwords[bbase + 8u], 0);
         for (int iter = 0; iter < 64; ++iter) {
             int bgot_s = atomicCompSwap(ap.iwords[bbase + 8u], bexp_s, bexp_s + int(tid) + 1);
             if (bgot_s == bexp_s) {
@@ -141,7 +141,7 @@ void main() {
             }
             bexp_s = bgot_s;
         }
-        uint bexp_u = ap.uwords[bbase + 10u];
+        uint bexp_u = atomicOr(ap.uwords[bbase + 10u], 0u);
         for (int iter = 0; iter < 64; ++iter) {
             uint bgot_u = atomicCompSwap(ap.uwords[bbase + 10u], bexp_u, bexp_u + tid + 2u);
             if (bgot_u == bexp_u) {

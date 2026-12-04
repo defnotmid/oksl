@@ -29,9 +29,9 @@ void shade()
 
 void main()
 {
+    shade();
     if (uv.x > 0.95) {
         discard;
     }
-    shade();
     color.b += uSpeed * 0.1;
 }

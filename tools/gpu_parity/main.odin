@@ -8,6 +8,7 @@
 package gpu_parity
 
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
@@ -69,6 +70,89 @@ Gpu :: struct {
 	down_ptr:       gpu.Gpu_Ptr,
 	cpu_texs:       [MAX_CPU_TEXS]oksl.Channel_Image,
 	bound_rgba16:   []u16,
+	limits:         Sampling_Limits,
+}
+
+Sampling_Limits :: struct {
+	sub_texel_bits: u32,
+	mipmap_bits:    u32,
+}
+
+// Vulkan 1.3 spec-derived sampling error bound against oksl's CPU sampler:
+//  - VkPhysicalDeviceLimits.subTexelPrecisionBits / mipmapPrecisionBits
+//    (Vulkan 1.3 §47.1, Table "Required Limits": minimum 4 bits): sub-texel
+//    weights and mipmap LOD fractions (Vulkan 1.3 §16.8.2 "Texel Linear
+//    Filtering", §16.6 "Level-of-Detail Operation") snap to 2^b divisions
+//    without mandating rounding vs truncation or f64 coordinate scaling.
+//    Against oksl's 2^-8 round-to-nearest-even grid (within 2^-9 of exact),
+//    a conforming snap differs by at most 2^-b when b <= 8, or 2^-9 + 2^-b.
+//  - Fixed-point UNORM decoding (Vulkan 1.3 §3.9.1 "Conversion from
+//    Normalized Fixed-Point to Floating-Point": c / (2^b - 1), plus SPIR-V
+//    Appendix A division precision <= 2.5 ULP for unfiltered reads) and
+//    filtering / binary16 / binary32 representation (Vulkan 1.3 §3.10.2,
+//    §16.8: half an LSB for filtered UNORM, 0.5 ULP for f16 at max_mag).
+//  - On Metal (IS_METAL), Metal 3 exposes no precision-bit limits; we keep
+//    the measured Apple Silicon tolerances paired with parity.metal_lod.
+snap_weight_err :: proc(bits: u32) -> f32 {
+	b := clamp(bits, 4, 24)
+	step := math.ldexp(f32(1), -int(b))
+	return step if b <= 8 else f32(1.0 / 512.0) + step
+}
+
+f16_ulp :: proc(mag: f32) -> f32 {
+	if !(mag > 0) {
+		return 0
+	}
+	return math.ldexp(f32(1), int(math.floor(math.log2(mag))) - 10)
+}
+
+f32_ulp :: proc(mag: f32) -> f32 {
+	if !(mag > 0) {
+		return 0
+	}
+	return math.ldexp(f32(1), int(math.floor(math.log2(mag))) - 23)
+}
+
+format_filter_err :: proc(format: oksl.Channel_Format, filtered: bool, max_mag: f32) -> f32 {
+	if !filtered {
+		#partial switch format {
+		case .Rgba8, .Gray8, .Gray16:
+			return 3e-7
+		case .Rgba16f, .F32:
+			return 0
+		}
+		return 0
+	}
+	#partial switch format {
+	case .Rgba8, .Gray8:
+		return 0.5 / 255.0
+	case .Gray16:
+		return 0.5 / 65535.0
+	case .Rgba16f:
+		return 0.5 * f16_ulp(max_mag)
+	case .F32:
+		return 4 * f32_ulp(max_mag)
+	}
+	return 0
+}
+
+sampling_tolerance :: proc(lim: Sampling_Limits, format: oksl.Channel_Format, filter: oksl.Channel_Filter, has_mips: bool, span, max_mag: f32) -> f32 {
+	if IS_METAL {
+		#partial switch format {
+		case .Rgba8, .Gray8:
+			return 4.1e-3 if filter == .Linear else 1.3e-4
+		case .Gray16:
+			return 4.1e-3 if filter == .Linear else 8e-6
+		case .Rgba16f:
+			return 0.033 if filter == .Linear else 1e-3
+		case .F32:
+			return 1e-6
+		}
+		return 1e-6
+	}
+	e_s := snap_weight_err(lim.sub_texel_bits) if filter == .Linear else 0
+	e_m := snap_weight_err(lim.mipmap_bits) if has_mips else 0
+	return span * (2 * e_s + e_m) + format_filter_err(format, filter == .Linear || has_mips, max_mag)
 }
 
 UP_SLAB_SIZE :: 4 << 20
@@ -87,7 +171,11 @@ main :: proc() {
 		os.exit(2)
 	}
 	defer gpu_destroy(&g)
-	fmt.printfln("oplat:gpu (%s): %s (software=%v)", OPLAT_TAG, g.dev.name, g.dev.software)
+	if IS_METAL {
+		fmt.printfln("oplat:gpu (%s): %s (software=%v)", OPLAT_TAG, g.dev.name, g.dev.software)
+	} else {
+		fmt.printfln("oplat:gpu (%s): %s (software=%v, subTexel=%d, mipmap=%d)", OPLAT_TAG, g.dev.name, g.dev.software, g.limits.sub_texel_bits, g.limits.mipmap_bits)
+	}
 
 	infos, _ := os.read_all_directory_by_path(data_dir, context.allocator)
 	names := make([dynamic]string)
@@ -261,6 +349,7 @@ gpu_init :: proc(g: ^Gpu) -> bool {
 		fmt.eprintfln("gpu.device_init: %v (%s)", err, g.dev.missing)
 		return false
 	}
+	g.limits = query_sampling_limits(&g.dev)
 	if err := gpu.recorder_init(&g.dev, &g.rec); err != .None {
 		fmt.eprintfln("gpu.recorder_init: %v", err)
 		return false
@@ -683,7 +772,7 @@ void main() {
 		}
 	}
 
-	lin_tol: f32 = 0.033 if IS_METAL else 2e-3
+	lin_tol := sampling_tolerance(g.limits, .Rgba16f, .Linear, false, 3.0, 2.0)
 	near_err, lin_err: f32
 	mismatches := 0
 	for y in 0 ..< H {
@@ -1342,14 +1431,9 @@ bound_formats_check :: proc(g: ^Gpu, scratch: ^oksl.Scratch, failed: ^int) -> in
 				smp := to_gpu_sampler(filter, wrap)
 				gpu_f := query_draw(g, pipe, q_ptr, texs[fi], smp)
 				cpu_f := query_cpu(g, m, q_ptr, slice.to_bytes(q_cpu), texs[fi], smp, scratch)
-				tol: f32 = 2e-3 if filter == .Linear && formats[fi] == .Rgba16f else 1e-6
-				if IS_METAL {
-					#partial switch formats[fi] {
-					case .Rgba8, .Gray8: tol = 4.1e-3 if filter == .Linear else 1.3e-4
-					case .Gray16:        tol = 4.1e-3 if filter == .Linear else 8e-6
-					case .Rgba16f:       tol = 0.033 if filter == .Linear else 1e-3
-					}
-				}
+				span: f32 = 8.0 if formats[fi] == .Rgba16f else 1.0
+				max_mag: f32 = 4.0 if formats[fi] == .Rgba16f else 1.0
+				tol := sampling_tolerance(g.limits, formats[fi], filter, true, span, max_mag)
 				detail, bf_ok := compare_bound(gpu_f, cpu_f, tol)
 				if !bf_ok {failed^ += 1}
 				checks += 1
@@ -1363,7 +1447,8 @@ bound_formats_check :: proc(g: ^Gpu, scratch: ^oksl.Scratch, failed: ^int) -> in
 			smp := to_gpu_sampler(.Nearest, wrap)
 			gpu_f := query_draw(g, pipe, q_ptr, texs[4], smp)
 			cpu_f := query_cpu(g, m, q_ptr, slice.to_bytes(q_cpu), texs[4], smp, scratch)
-			detail, bf_ok := compare_bound(gpu_f, cpu_f, 1e-6)
+			r32_tol := sampling_tolerance(g.limits, .F32, .Nearest, true, 8.0, 4.0)
+			detail, bf_ok := compare_bound(gpu_f, cpu_f, r32_tol)
 			if !bf_ok {failed^ += 1}
 			checks += 1
 			fmt.printfln("%-20s R32F Nearest %v: %s  %s", "bound_formats", wrap, detail, "ok" if bf_ok else "MISMATCH")
@@ -1529,14 +1614,9 @@ bound_layers_check :: proc(g: ^Gpu, scratch: ^oksl.Scratch, failed: ^int) -> int
 				smp := to_gpu_sampler(filter, wrap)
 				gpu_f := query_draw(g, pipe, q_ptr, tex, smp)
 				cpu_f := query_cpu(g, m, q_ptr, slice.to_bytes(q_cpu), tex, smp, scratch)
-				tol: f32 = 2e-3 if filter == .Linear && formats[fi] == .Rgba16f else 1e-6
-				if IS_METAL {
-					#partial switch formats[fi] {
-					case .Rgba8, .Gray8: tol = 4.1e-3 if filter == .Linear else 1.3e-4
-					case .Gray16:        tol = 4.1e-3 if filter == .Linear else 8e-6
-					case .Rgba16f:       tol = 0.033 if filter == .Linear else 1e-3
-					}
-				}
+				span: f32 = 8.0 if formats[fi] == .Rgba16f else 1.0
+				max_mag: f32 = 4.0 if formats[fi] == .Rgba16f else 1.0
+				tol := sampling_tolerance(g.limits, formats[fi], filter, true, span, max_mag)
 				detail, bl_ok := compare_bound(gpu_f, cpu_f, tol)
 				if !bl_ok {failed^ += 1}
 				checks += 1

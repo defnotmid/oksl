@@ -133,6 +133,7 @@ compute_oplat_check :: proc(g: ^Gpu, name, src: string, shape: parity.Compute_Sh
 
 	cpu_imgs_table := make([]oksl.Storage_Image, 64, context.temp_allocator)
 	spans := make([dynamic]oksl.Gpu_Span, context.temp_allocator)
+	has_sampler := false
 	up_off := 0
 
 	for f, fi in m.push.fields {
@@ -236,6 +237,7 @@ compute_oplat_check :: proc(g: ^Gpu, name, src: string, shape: parity.Compute_Sh
 			copy(push[f.offset:f.offset + 4], slice.bytes_from_ptr(&tv, 4))
 
 		case .Sampler:
+			has_sampler = true
 			sv := u32(g.smp_lin_rep)
 			copy(push[f.offset:f.offset + 4], slice.bytes_from_ptr(&sv, 4))
 
@@ -298,6 +300,7 @@ compute_oplat_check :: proc(g: ^Gpu, name, src: string, shape: parity.Compute_Sh
 	// Compare readback data against CPU.
 	max_f_err: f32 = 0
 	mismatches := 0
+	float_tol := max(f32(1e-4), sampling_tolerance(g.limits, .Rgba8, .Linear, true, 1.0, 1.0)) if has_sampler else f32(1e-4)
 	off := 0
 	for pb, pi in ptrs {
 		off = (off + 15) &~ 15
@@ -317,7 +320,7 @@ compute_oplat_check :: proc(g: ^Gpu, name, src: string, shape: parity.Compute_Sh
 			if parity.same_float(gf, cf) {continue}
 			d := abs(gf - cf)
 			max_f_err = max(max_f_err, d)
-			if !(d <= 1e-4) {
+			if !(d <= float_tol) {
 				if mismatches < 4 {
 					fmt.printfln("  buffer %d [%d]: gpu %v (0x%08x), cpu %v (0x%08x)", pi, k, gf, gw[k], cf, cw[k])
 				}
